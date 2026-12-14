@@ -21,5 +21,4 @@ void paintButton(const DRAWITEMSTRUCT& item, HFONT font, UINT dpi, bool primary,
 void drawIcon(HDC dc, RECT rect, UINT dpi, Icon icon, COLORREF color);
 void paintIconButton(const DRAWITEMSTRUCT& item, UINT dpi, Icon icon, COLORREF background,
                      int iconWidth = 0);
-HIMAGELIST createVaultIcons(UINT dpi);
 } // namespace ui

@@ -16,6 +16,7 @@
 #include "ui.h"
 #include "updater.h"
 #include "version.h"
+#include "vault_tree_view.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -276,7 +277,6 @@ public:
     HFONT headingFont{};
     HFONT editorFont{};
     HFONT titleFont{};
-    HIMAGELIST vaultIcons{};
     fs::path root;
     struct TreeEntry { fs::path path; HTREEITEM item; std::wstring label; bool folder; };
     std::vector<TreeEntry> treeEntries;
@@ -289,12 +289,11 @@ public:
     TabStrip tabStrip;
     SidebarSplitter splitter;
     ScrollRail treeRail;
+    VaultTreeView treeView;
     ScrollRail editorRail;
     WheelScroll wheel;
     WheelScroll treeWheel;
-    int treeOffset = 0;
-    int treeTopRow = 0;
-    int treeShift = 0;
+    double treeOffset = 0;
     HANDLE frameClock{};
     bool frameClockArmed = false;
     bool frameTimerArmed = false;
@@ -326,7 +325,6 @@ public:
 
     ~App() {
         if (frameClock) CloseHandle(frameClock);
-        if (vaultIcons) ImageList_Destroy(vaultIcons);
         for (auto font : {uiFont, headingFont, editorFont, titleFont}) {
             if (font) DeleteObject(font);
         }
@@ -415,7 +413,8 @@ public:
                 else if (index < tabs.size()) visit(tabs[index]->path);
             }, [this] { chooseNote(); }))
             return false;
-        if (!splitter.attach(window, instance, [this](int x, bool commit) { resizeSidebar(x, commit); }) ||
+        if (!treeView.initialize() ||
+            !splitter.attach(window, instance, [this](int x, bool commit) { resizeSidebar(x, commit); }) ||
             !treeRail.attach(window, instance, true) || !editorRail.attach(window, instance, false) ||
             !SetWindowSubclass(treeViewport, treeViewportProc, 1, 0) ||
             !SetWindowSubclass(tree, treeProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
@@ -456,14 +455,6 @@ public:
         return true;
     }
 
-    void setVaultIcons(UINT dpi) {
-        if (const auto icons = ui::createVaultIcons(dpi)) {
-            TreeView_SetImageList(tree, icons, TVSIL_NORMAL);
-            if (vaultIcons) ImageList_Destroy(vaultIcons);
-            vaultIcons = icons;
-        }
-    }
-
     void setFonts() {
         const auto dpi = GetDpiForWindow(window);
         const auto makeFont = [dpi](int points, int weight, const wchar_t* face) {
@@ -490,7 +481,6 @@ public:
         SendMessageW(title, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
         TreeView_SetItemHeight(tree, MulDiv(31, dpi, 96));
         TreeView_SetIndent(tree, MulDiv(20, dpi, 96));
-        setVaultIcons(dpi);
         for (auto font : {oldUi, oldHeading, oldEditor, oldTitle}) if (font) DeleteObject(font);
     }
 
@@ -541,10 +531,7 @@ public:
         RECT oldViewport{};
         GetClientRect(treeViewport, &oldViewport);
         const auto resizeTree = [&] {
-            // The viewport clips the extra pixels needed for partial rows.
-            // Its top item stays native for keyboard navigation and accessibility.
-            SetWindowPos(tree, nullptr, 0, -treeShift, treeWidth,
-                         treeHeight + std::max(0, TreeView_GetItemHeight(tree) - 1),
+            SetWindowPos(tree, nullptr, 0, 0, treeWidth, treeHeight,
                          SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW);
         };
         // The tree's system scrollbar always lies outside its parent's visible
@@ -782,13 +769,13 @@ public:
         if (treeWheel.active()) {
             double offset = 0;
             const bool next = treeWheel.advanceView(offset);
-            setTreeOffset(static_cast<int>(offset + 0.5));
+            setTreeOffset(offset, !next);
             if (!next) stopFrameClockIfIdle();
         }
     }
 
     struct TreeScroll {
-        int row, page, nativeTop, maximum;
+        int row, page, maximum;
         RECT rail;
     };
 
@@ -798,13 +785,12 @@ public:
         MapWindowPoints(treeViewport, window, reinterpret_cast<POINT*>(&area), 2);
         const int page = area.bottom - area.top;
         const int row = std::max(1, TreeView_GetItemHeight(tree));
-        SCROLLINFO scroll{sizeof(scroll), SIF_RANGE | SIF_PAGE | SIF_POS, 0, 0, 0, 0, 0};
-        const bool hasRange = GetScrollInfo(tree, SB_VERT, &scroll) && scroll.nPage != 0 &&
-                              TreeView_GetCount(tree) != 0;
-        const int maximum = hasRange ? std::max(0, (scroll.nMax + 1) * row - page) : 0;
+        const auto contentHeight = static_cast<long long>(treeView.rows.size()) * row;
+        const auto maximum = static_cast<int>(std::clamp(contentHeight - page, 0LL,
+                                                        static_cast<long long>(INT_MAX)));
         area.left = area.right;
         area.right += GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(tree));
-        return {row, page, scroll.nPos, maximum, area};
+        return {row, page, maximum, area};
     }
 
     void stopTreeWheel() {
@@ -812,55 +798,64 @@ public:
         stopFrameClockIfIdle();
     }
 
-    void moveTreePixels(int shift) {
-        if (shift == treeShift) return;
-        treeShift = shift;
-        SetWindowPos(tree, nullptr, 0, -shift, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW);
-        InvalidateRect(tree, nullptr, FALSE);
-    }
-
     void syncTreeScroll() {
         const auto info = treeScrollInfo();
-        if (info.nativeTop != treeTopRow || treeOffset > info.maximum) {
-            stopTreeWheel();
-            treeTopRow = info.nativeTop;
-            treeOffset = std::clamp(treeTopRow * info.row, 0, info.maximum);
-            moveTreePixels(0);
-        }
-        treeRail.updatePixels(sidebarVisible ? tree : nullptr, info.rail, info.page, info.maximum, treeOffset);
+        treeOffset = std::clamp(treeOffset, 0.0, static_cast<double>(info.maximum));
+        treeRail.updatePixels(sidebarVisible ? tree : nullptr, info.rail, info.page,
+                              info.maximum, static_cast<int>(treeOffset + 0.5));
     }
 
-    void setTreeOffset(int offset) {
-        const auto info = treeScrollInfo();
-        offset = std::clamp(offset, 0, info.maximum);
-        const int index = offset / info.row;
-        auto item = static_cast<HTREEITEM>(nullptr);
-        if (index != info.nativeTop) {
-            item = TreeView_GetFirstVisible(tree);
-            int distance = index - info.nativeTop;
-            while (item && distance) {
-                item = distance > 0 ? TreeView_GetNextVisible(tree, item) : TreeView_GetPrevVisible(tree, item);
-                distance += distance > 0 ? -1 : 1;
-            }
-        }
-        // Apply the row change and the partial-row shift before painting.
-        // Otherwise the common control can copy pixels at the old offset.
-        if (item) {
+    void setTreeOffset(double offset, bool syncNative = false) {
+        treeOffset = offset;
+        syncTreeScroll();
+        if (syncNative) syncNativeTreePosition();
+        InvalidateRect(tree, nullptr, FALSE);
+        UpdateWindow(tree);
+    }
+
+    void syncNativeTreePosition() {
+        const auto index = static_cast<std::size_t>(treeOffset / treeScrollInfo().row);
+        if (index < treeView.rows.size() && TreeView_GetFirstVisible(tree) != treeView.rows[index].item) {
             SendMessageW(tree, WM_SETREDRAW, FALSE, 0);
-            TreeView_SelectSetFirstVisible(tree, item);
-        }
-        treeTopRow = treeScrollInfo().nativeTop;
-        const int base = treeTopRow * info.row;
-        const int shift = std::clamp(offset - base, 0, info.row - 1);
-        treeOffset = std::min(base + shift, info.maximum);
-        moveTreePixels(shift);
-        if (item) {
+            TreeView_SelectSetFirstVisible(tree, treeView.rows[index].item);
             SendMessageW(tree, WM_SETREDRAW, TRUE, 0);
             InvalidateRect(tree, nullptr, FALSE);
         }
-        treeRail.updatePixels(tree, info.rail, info.page, info.maximum, treeOffset);
-        UpdateWindow(tree);
+    }
+
+    void revealTreeSelection() {
+        const auto selected = TreeView_GetSelection(tree);
+        const auto found = std::ranges::find(treeView.rows, selected, &VaultTreeView::Row::item);
+        if (found == treeView.rows.end()) {
+            InvalidateRect(tree, nullptr, FALSE);
+            return;
+        }
+        const auto info = treeScrollInfo();
+        const auto top = static_cast<double>(found - treeView.rows.begin()) * info.row;
+        stopTreeWheel();
+        if (top < treeOffset) setTreeOffset(top);
+        else if (top + info.row > treeOffset + info.page)
+            setTreeOffset(top + info.row - info.page);
+        else InvalidateRect(tree, nullptr, FALSE);
+    }
+
+    void rebuildTreeRows() {
+        treeView.rows.clear();
+        for (auto item = TreeView_GetRoot(tree); item; item = TreeView_GetNextVisible(tree, item)) {
+            TVITEMW native{};
+            native.mask = TVIF_PARAM | TVIF_CHILDREN | TVIF_STATE;
+            native.stateMask = TVIS_EXPANDED;
+            native.hItem = item;
+            if (!TreeView_GetItem(tree, &native) || native.lParam < 1 ||
+                static_cast<std::size_t>(native.lParam) > treeEntries.size()) continue;
+            int depth = 0;
+            for (auto parent = TreeView_GetParent(tree, item); parent; parent = TreeView_GetParent(tree, parent))
+                ++depth;
+            treeView.rows.push_back({item, treeEntries[native.lParam - 1].label, depth,
+                                    native.cChildren != 0, (native.state & TVIS_EXPANDED) != 0});
+        }
+        syncTreeScroll();
+        InvalidateRect(tree, nullptr, FALSE);
     }
 
     bool scrollTreeWheel(WPARAM movement) {
@@ -869,7 +864,11 @@ public:
         const auto info = treeScrollInfo();
         if (!treeWheel.start(GET_WHEEL_DELTA_WPARAM(movement), info.row, info.page, 0, info.maximum, treeOffset)) {
             stopTreeWheel();
-            return false;
+            UINT lines = 3;
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+            const auto distance = lines == WHEEL_PAGESCROLL ? info.page : lines * static_cast<double>(info.row);
+            setTreeOffset(treeOffset - GET_WHEEL_DELTA_WPARAM(movement) * distance / WHEEL_DELTA);
+            return true;
         }
         armFrameClock();
         return true;
@@ -970,64 +969,6 @@ public:
                         theme.accent, radius);
         }
         return true;
-    }
-
-    LRESULT paintTree(NMTVCUSTOMDRAW& draw) const {
-        if (draw.nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-        if (draw.nmcd.dwDrawStage != CDDS_ITEMPREPAINT || draw.nmcd.lItemlParam <= 0 ||
-            static_cast<std::size_t>(draw.nmcd.lItemlParam) > treeEntries.size()) return CDRF_DODEFAULT;
-        const auto& entry = treeEntries[static_cast<std::size_t>(draw.nmcd.lItemlParam - 1)];
-        const auto item = reinterpret_cast<HTREEITEM>(draw.nmcd.dwItemSpec);
-        RECT label{};
-        if (!TreeView_GetItemRect(tree, item, &label, TRUE)) return CDRF_DODEFAULT;
-        RECT row{};
-        GetClientRect(tree, &row);
-        RECT viewport{};
-        GetClientRect(treeViewport, &viewport);
-        row.right = std::min(row.right, viewport.right);
-        row.left += 1;
-        row.right -= 1;
-        row.top = label.top;
-        row.bottom = label.bottom;
-        const auto dc = draw.nmcd.hdc;
-        const auto saved = SaveDC(dc);
-        const auto& theme = ui::colors();
-        const bool selected = TreeView_GetSelection(tree) == item;
-        const auto dpi = GetDpiForWindow(tree);
-        const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
-        ui::fill(dc, row, theme.sidebar);
-        if (selected) ui::rounded(dc, row, theme.selection, px(5));
-        else if (draw.nmcd.uItemState & CDIS_HOT) ui::rounded(dc, row, theme.hover, px(5));
-        const int center = (row.top + row.bottom) / 2;
-        label.left -= px(14);
-        if (entry.folder) {
-            TVITEMW info{};
-            info.mask = TVIF_CHILDREN;
-            info.hItem = item;
-            if (TreeView_GetItem(tree, &info) && info.cChildren) {
-                const auto left = label.left - px(11);
-                const bool expanded = (TreeView_GetItemState(tree, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
-                POINT points[3] = {{left - px(2), center - px(3)}, {left + px(2), center},
-                                    {left - px(2), center + px(3)}};
-                if (expanded) {
-                    points[0] = {left - px(3), center - px(2)};
-                    points[1] = {left, center + px(2)};
-                    points[2] = {left + px(3), center - px(2)};
-                }
-                SelectObject(dc, GetStockObject(DC_PEN));
-                SetDCPenColor(dc, theme.secondary);
-                Polyline(dc, points, 3);
-            }
-        }
-        SelectObject(dc, uiFont);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, selected ? theme.text : theme.secondary);
-        label.right = row.right - px(7);
-        label.left = std::min(label.left, label.right - px(22));
-        DrawTextW(dc, entry.label.c_str(), -1, &label,
-                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RestoreDC(dc, saved);
-        return CDRF_SKIPDEFAULT;
     }
 
     bool dirty() const {
@@ -1185,7 +1126,6 @@ public:
         TreeView_SetTextColor(tree, theme.text);
         SetWindowTextW(themeButton, theme.dark ? L"Switch to light theme" : L"Switch to dark theme");
         if (!repaint) return;
-        setVaultIcons(GetDpiForWindow(window));
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 
@@ -1294,7 +1234,7 @@ public:
 
     void autosave() {
         const auto now = GetTickCount64();
-        if ((wheel.active() || draggingSidebar) && now < autosaveDeadline) {
+        if ((wheel.active() || treeWheel.active() || draggingSidebar) && now < autosaveDeadline) {
             // Keep synchronous file flushing out of short interactive gestures.
             // The existing deadline still bounds how long edits can wait.
             const auto delay = std::min<ULONGLONG>(150, autosaveDeadline - now);
@@ -1525,11 +1465,12 @@ public:
         return result;
     }
 
-    void selectNoteInTree() const {
+    void selectNoteInTree() {
         const auto entry = std::ranges::find_if(treeEntries, [this](const TreeEntry& item) {
             return samePath(item.path, note());
         });
         TreeView_SelectItem(tree, entry == treeEntries.end() ? nullptr : entry->item);
+        revealTreeSelection();
     }
 
     void resetTitle() {
@@ -1584,7 +1525,7 @@ public:
             TVSORTCB order{TreeView_GetParent(tree, entry.item), compareTreeItems,
                            reinterpret_cast<LPARAM>(this)};
             TreeView_SortChildrenCB(tree, &order, FALSE);
-            InvalidateRect(tree, nullptr, FALSE);
+            rebuildTreeRows();
             break;
         }
         setSetting(L"LastNote", renamed.native());
@@ -1773,11 +1714,10 @@ public:
         TVINSERTSTRUCTW entry{};
         entry.hParent = parent;
         entry.hInsertAfter = TVI_LAST;
-        entry.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+        entry.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
         entry.item.pszText = label.data();
         entry.item.lParam = static_cast<LPARAM>(treeEntries.size() + 1);
         entry.item.cChildren = folder ? 1 : 0;
-        entry.item.iImage = entry.item.iSelectedImage = folder ? 0 : 1;
         const auto item = TreeView_InsertItem(tree, &entry);
         if (!item) return;
         treeEntries.push_back({path, item, std::move(label), folder});
@@ -1809,7 +1749,10 @@ public:
             item.hItem = parent;
             TreeView_SetItem(tree, &item);
         }
-        syncTreeScroll();
+        if (parent == TVI_ROOT) {
+            rebuildTreeRows();
+            revealTreeSelection();
+        }
         if (error) update(L"Could not list every file in this folder.", true);
     }
 
@@ -1822,8 +1765,7 @@ public:
         history.clear();
         stopWheel();
         stopTreeWheel();
-        treeTopRow = treeOffset = 0;
-        moveTreePixels(0);
+        treeOffset = 0;
         current = nullptr;
         resetTitle();
         tabs.clear();
@@ -1832,6 +1774,7 @@ public:
         searchIndex.setVault(window, searchMessage, root);
         TreeView_DeleteAllItems(tree);
         treeEntries.clear();
+        treeView.rows.clear();
         setSetting(L"LastVault", root.native());
         setSetting(L"LastNote", {});
         if (restore.empty() || !openNote(restore)) {
@@ -2028,23 +1971,49 @@ LRESULT CALLBACK treeProc(HWND tree, UINT message, WPARAM wParam, LPARAM lParam,
                           UINT_PTR, DWORD_PTR data) {
     auto& app = *reinterpret_cast<App*>(data);
     if (message == WM_NCDESTROY) RemoveWindowSubclass(tree, treeProc, 1);
-    // ScrollRail owns the appearance of the native scroll area.
+    // Draw the logical tree on a fixed surface, while retaining the native tree
+    // for hierarchy, focus, keyboard navigation and accessibility.
     if (message == WM_NCPAINT) return 0;
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        RECT viewport{};
+        GetClientRect(app.treeViewport, &viewport);
+        app.treeView.paint(tree, viewport.right, app.treeOffset, app.treeScrollInfo().row);
+        return 0;
+    }
     if (message == WM_LBUTTONDBLCLK) return 0;
     if (message == WM_MOUSEWHEEL && app.scrollTreeWheel(wParam)) return 0;
-    if (message == WM_LBUTTONDOWN || message == WM_KEYDOWN || message == WM_VSCROLL)
-        app.stopTreeWheel();
-    TVHITTESTINFO hit{};
     if (message == WM_LBUTTONDOWN) {
-        hit.pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        TreeView_HitTest(tree, &hit);
+        app.stopTreeWheel();
+        SetFocus(tree);
+        const auto y = GET_Y_LPARAM(lParam);
+        if (y < 0) return 0;
+        const auto index = static_cast<std::size_t>((app.treeOffset + y) / app.treeScrollInfo().row);
+        if (index < app.treeView.rows.size()) {
+            const auto item = app.treeView.rows[index].item;
+            TreeView_SelectItem(tree, item);
+            PostMessageW(app.window, openTreeNoteMessage, 0, reinterpret_cast<LPARAM>(item));
+        }
+        return 0;
+    }
+    if (message == WM_KEYDOWN) {
+        app.stopTreeWheel();
+        app.syncNativeTreePosition();
     }
     const auto result = DefSubclassProc(tree, message, wParam, lParam);
-    if (hit.hItem && !(hit.flags & TVHT_ONITEMBUTTON) && (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT)))
-        PostMessageW(app.window, openTreeNoteMessage, 0, reinterpret_cast<LPARAM>(hit.hItem));
-    if (message == WM_PAINT || message == WM_SIZE ||
-        message == WM_VSCROLL || message == WM_MOUSEWHEEL)
+    if (message == WM_KEYDOWN || message == TVM_ENSUREVISIBLE) app.revealTreeSelection();
+    if (message == WM_SIZE) {
+        app.treeView.resize(tree);
         app.queueScrollbars();
+    }
+    if (message == WM_MOUSEMOVE || message == WM_MOUSELEAVE ||
+        message == WM_SETFOCUS || message == WM_KILLFOCUS) {
+        if (message == WM_MOUSEMOVE) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, tree, 0};
+            TrackMouseEvent(&track);
+        }
+        InvalidateRect(tree, nullptr, FALSE);
+    }
     return result;
 }
 
@@ -2199,8 +2168,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 return 0;
             }
             if (notification->hwndFrom != app->tree) break;
-            if (notification->code == NM_CUSTOMDRAW)
-                return app->paintTree(*reinterpret_cast<NMTVCUSTOMDRAW*>(lParam));
             if (notification->code == TVN_ITEMEXPANDINGW) {
                 const auto* detail = reinterpret_cast<const NMTREEVIEWW*>(lParam);
                 const auto item = detail->itemNew;
@@ -2209,6 +2176,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     const auto folder = app->treeEntries[static_cast<std::size_t>(item.lParam - 1)].path;
                     app->addChildren(item.hItem, folder);
                 }
+            } else if (notification->code == TVN_ITEMEXPANDEDW) {
+                app->rebuildTreeRows();
             } else if (notification->code == TVN_KEYDOWN &&
                        reinterpret_cast<const NMTVKEYDOWN*>(lParam)->wVKey == VK_RETURN) {
                 app->openSelected();
@@ -2241,6 +2210,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         case openTreeNoteMessage:
             app->openSelected(reinterpret_cast<HTREEITEM>(lParam));
+            app->revealTreeSelection();
             return 0;
         case WM_CLOSE:
             app->stopWheel();
