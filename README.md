@@ -6,7 +6,7 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 
 ## Use
 
-- Open **Settings** using the gear beside the theme button. By default, Striker Note checks GitHub at most once every 24 hours while the app is open. Choose **Download update** to see download progress, then **Install update** to open the setup wizard.
+- Open **Settings** using the gear beside the theme button. By default, Striker Note checks GitHub at most once every 24 hours while the app is open. Choose **Download and install** to see download progress. After verification, Striker Note saves open notes and opens the interactive setup wizard.
 - Click the vault name at the bottom left or press **Ctrl+O** to choose a vault. Click a folder once to expand or collapse it. Click a Markdown file once to open its tab, or select it and press **Enter**.
 - Select a tab to switch notes, or use **Ctrl+Tab** and **Ctrl+Shift+Tab**. Close a tab with its **×** or **Ctrl+W**. Use **+** or **Ctrl+Shift+O** to open an existing note. Unsaved changes and undo stay with each open tab.
 - Use **Ctrl+P** or the magnifying glass to search the vault. Type part of a title, a slightly misspelled title, or words you remember from the note. Results show a matching passage and its location. Use **↑** and **↓** to browse, **Enter** to open the selected result, and **Esc** to close search. An empty query shows recently opened notes.

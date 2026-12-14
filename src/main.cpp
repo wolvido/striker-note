@@ -1118,13 +1118,13 @@ public:
             case State::available: message = L"Striker Note " + updater.release->version + L" is available."; break;
             case State::checkFailed: message = L"Couldn't check GitHub Releases. Check your connection and try again."; break;
             case State::downloading: message = L"Downloading Striker Note " + updater.release->version + L"…"; break;
-            case State::ready: message = L"Ready to install. Striker Note will close and open the setup wizard."; break;
+            case State::ready: message = L"Choose Install update to close Striker Note and open the setup wizard."; break;
             case State::downloadFailed: message = L"Couldn't download or verify the installer. Try again."; break;
         }
         SetWindowTextW(updateStatus, message.c_str());
         SetWindowTextW(settingsButton, updater.release ? L"Settings (update available)" : L"Settings");
         InvalidateRect(settingsButton, nullptr, FALSE);
-        SetWindowTextW(updateInstall, updater.state == State::ready ? L"Install update" : L"Download update");
+        SetWindowTextW(updateInstall, updater.state == State::ready ? L"Install update" : L"Download and install");
         EnableWindow(updateCheck, !updater.busy());
         EnableWindow(updateInstall, updater.release && !updater.busy());
         SendMessageW(updateProgress, PBM_SETPOS, updater.progress.load(), 0);
@@ -1152,14 +1152,22 @@ public:
         if (automaticUpdates) checkUpdates(false);
     }
 
+    void installUpdate() {
+        stopWheel();
+        stopTreeWheel();
+        commitTitle(false);
+        if (!confirmCloseAll()) return;
+        if (updater.launch(window)) DestroyWindow(window);
+        else {
+            showSettings();
+            SetWindowTextW(updateStatus, L"Windows couldn't open the setup wizard. Choose Install update to retry.");
+        }
+    }
+
     void downloadOrInstall() {
         if (updater.busy() || !updater.release) return;
         if (updater.state == Updater::State::ready) {
-            stopWheel();
-            commitTitle(false);
-            if (!confirmCloseAll()) return;
-            if (updater.launch(window)) DestroyWindow(window);
-            else SetWindowTextW(updateStatus, L"Windows couldn't open the setup wizard. Try installing again.");
+            installUpdate();
             return;
         }
         updater.download(window, updateMessage);
@@ -2225,6 +2233,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             KillTimer(window, updateProgressTimer);
             app->updater.finish();
             app->syncUpdateControls();
+            if (app->updater.state == Updater::State::ready) app->installUpdate();
             return 0;
         case scrollLayoutMessage:
             app->scrollLayoutQueued = false;
