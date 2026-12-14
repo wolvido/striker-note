@@ -2,7 +2,11 @@
 
 Striker Note is a native Windows Markdown editor for local vaults. Its Win32 editor uses DirectWrite for text layout and Direct2D for drawing. A hidden Rich Edit control provides the text buffer and undo history.
 
+[Download the latest Windows x64 installer](https://github.com/wolvido/striker-note/releases/latest/download/StrikerNoteSetup.exe)
+
 ## Use
+
+- Open **Settings** in the footer to see your version and check for updates. By default, Striker Note checks GitHub at most once every 24 hours while the app is open. Choose **Download update** to see download progress, then **Install update** to open the setup wizard.
 
 - Open a vault folder with **Ctrl+O**. Click a Markdown file once to open its tab, or select it and press **Enter**.
 - Select a tab to switch notes, or use **Ctrl+Tab** and **Ctrl+Shift+Tab**. Close a tab with its **×** or **Ctrl+W**. Use **+** or **Ctrl+Shift+O** to open an existing note. Unsaved changes and undo stay with each open tab.
@@ -36,3 +40,13 @@ cmake --build build --config Release
 ```
 
 LLVM-MinGW also works with Ninja. Select its `clang++.exe` as `CMAKE_CXX_COMPILER` and `llvm-windres.exe` as `CMAKE_RC_COMPILER`.
+
+## Release
+
+Set the version in `CMakeLists.txt` and push the matching `vMAJOR.MINOR.PATCH` tag. The release workflow builds the x64 installer and its SHA-256 metadata, then publishes both files together. Keep the installer filename `StrikerNoteSetup.exe` so the latest-download link stays valid.
+
+To package a local Release build with Inno Setup 6 installed:
+
+```powershell
+.\installer\Package.ps1 -Exe .\build\Release\StrikerNote.exe
+```

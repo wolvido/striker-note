@@ -14,6 +14,8 @@
 #include "search_panel.h"
 #include "tabs.h"
 #include "ui.h"
+#include "updater.h"
+#include "version.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -53,16 +55,23 @@ constexpr UINT findId = 118;
 constexpr UINT findPreviousId = 119;
 constexpr UINT findNextId = 120;
 constexpr UINT findCloseId = 121;
+constexpr UINT settingsId = 122;
+constexpr UINT updateCheckId = 123;
+constexpr UINT updateInstallId = 124;
+constexpr UINT updateAutoId = 125;
 constexpr UINT appIconId = 201;
 constexpr UINT_PTR refreshTimer = 1;
 constexpr UINT_PTR frameTimer = 3;
 constexpr UINT_PTR autosaveTimer = 4;
+constexpr UINT_PTR updateTimer = 5;
+constexpr UINT_PTR updateProgressTimer = 6;
 constexpr int sidebarMinimum = 190;
 constexpr int sidebarMaximum = 480;
 constexpr UINT linkMessage = WM_APP + 2;
 constexpr UINT openTreeNoteMessage = WM_APP + 4;
 constexpr UINT scrollLayoutMessage = WM_APP + 5;
 constexpr UINT searchMessage = WM_APP + 6;
+constexpr UINT updateMessage = WM_APP + 7;
 
 std::wstring getSetting(const wchar_t* name) {
     DWORD bytes = 0;
@@ -251,6 +260,8 @@ public:
     HWND openButton{};
     HWND searchButton{};
     HWND findInput{}, findPrevious{}, findNext{}, findClose{}, findStatus{};
+    HWND settingsButton{}, settingsTitle{}, settingsVersion{}, updateCheck{}, updateInstall{},
+        updateAuto{}, updateStatus{}, updateProgress{};
     HWND title{};
     HWND feedback{};
     HWND previewButton{};
@@ -286,6 +297,10 @@ public:
     Document* current{};
     VaultLinks links;
     SearchPanel searchPanel;
+    Updater updater;
+    bool settingsOpen = false;
+    bool settingsSelected = false;
+    bool automaticUpdates = getSetting(L"AutomaticUpdates") != L"off";
     VaultSearch searchIndex;
     std::vector<fs::path> recent;
     std::wstring sentSearch;
@@ -337,6 +352,19 @@ public:
         }
         openButton = control(L"BUTTON", L"Open vault", WS_TABSTOP | BS_OWNERDRAW, openVaultId);
         searchButton = control(L"BUTTON", L"Find a note (Ctrl+P)", WS_TABSTOP | BS_OWNERDRAW, searchId);
+        settingsButton = control(L"BUTTON", L"Settings", WS_TABSTOP | BS_OWNERDRAW, settingsId);
+        settingsTitle = control(L"STATIC", L"Updates", SS_NOPREFIX);
+        settingsVersion = control(L"STATIC", (std::wstring(L"Striker Note ") + appVersion).c_str(), SS_NOPREFIX);
+        updateAuto = control(L"BUTTON", L"Automatically check for updates once a day", WS_TABSTOP | BS_AUTOCHECKBOX, updateAutoId);
+        updateCheck = control(L"BUTTON", L"Check for updates", WS_TABSTOP | BS_OWNERDRAW, updateCheckId);
+        updateInstall = control(L"BUTTON", L"Download update", WS_TABSTOP | BS_OWNERDRAW, updateInstallId);
+        updateStatus = control(L"STATIC", L"", SS_NOPREFIX);
+        updateProgress = control(PROGRESS_CLASSW, L"", PBS_SMOOTH);
+        for (const auto child : {settingsTitle, settingsVersion, updateAuto, updateCheck,
+                                updateInstall, updateStatus, updateProgress})
+            ShowWindow(child, SW_HIDE);
+        SendMessageW(updateAuto, BM_SETCHECK, automaticUpdates ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(updateProgress, PBM_SETRANGE32, 0, 100);
         findInput = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, findId);
         findPrevious = control(L"BUTTON", L"Prev", WS_TABSTOP | BS_OWNERDRAW, findPreviousId);
         findNext = control(L"BUTTON", L"Next", WS_TABSTOP | BS_OWNERDRAW, findNextId);
@@ -367,13 +395,18 @@ public:
         if (!openButton || !title || !feedback || !previewButton || !themeButton || !sidebarButton ||
             !minimizeButton || !maximizeButton || !closeWindowButton || !vaultName ||
             !emptyState || !treeViewport || !tree || !status || !searchButton || !findInput ||
-            !findPrevious || !findNext || !findClose || !findStatus)
+            !findPrevious || !findNext || !findClose || !findStatus || !settingsButton ||
+            !settingsTitle || !settingsVersion || !updateCheck || !updateInstall || !updateAuto ||
+            !updateStatus || !updateProgress)
             return false;
         if (!searchPanel.attach(window, instance, [this](std::wstring query) { requestSearch(std::move(query)); },
                 [this](SearchHit hit) { openSearchHit(hit); }, [this] { closeSearch(); }))
             return false;
         if (!tabStrip.attach(window, instance, [this](std::size_t index, bool close) {
-                if (close) closeTab(index);
+                if (settingsOpen && index == tabs.size()) {
+                    if (close) closeSettings();
+                    else showSettings();
+                } else if (close) closeTab(index);
                 else if (index < tabs.size()) visit(tabs[index]->path);
             }, [this] { chooseNote(); }))
             return false;
@@ -389,6 +422,8 @@ public:
         applyTheme(false);
         update();
         SetTimer(window, refreshTimer, 1000, nullptr);
+        SetTimer(window, updateTimer, 60000, nullptr);
+        syncUpdateControls();
         return true;
     }
 
@@ -434,12 +469,14 @@ public:
         headingFont = makeFont(11, FW_SEMIBOLD, L"Segoe UI");
         editorFont = makeFont(13, FW_NORMAL, L"Segoe UI");
         titleFont = makeFont(29, FW_BOLD, L"Segoe UI");
-        for (auto control : {openButton, previewButton, themeButton, tree, status, findInput, findStatus})
+        for (auto control : {openButton, previewButton, themeButton, tree, status, findInput, findStatus,
+                             settingsVersion, updateAuto, updateStatus})
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
         tabStrip.setFont(uiFont);
         SendMessageW(vaultName, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
         SendMessageW(emptyState, WM_SETFONT, reinterpret_cast<WPARAM>(editorFont), TRUE);
         SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont), TRUE);
+        SendMessageW(settingsTitle, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont), TRUE);
         SendMessageW(feedback, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
         SendMessageW(title, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
         TreeView_SetItemHeight(tree, MulDiv(31, dpi, 96));
@@ -486,7 +523,8 @@ public:
         const int tabLeft = view.sidebar ? left + px(3) : px(126);
         const int footer = height - view.footer;
         const int previewX = width - px(105);
-        const int themeX = view.sidebar ? view.sidebar - px(43) : previewX - px(36);
+        const int settingsX = previewX - px(107);
+        const int themeX = view.sidebar ? view.sidebar - px(43) : settingsX - px(36);
         const int treeWidth = std::max(0, view.sidebar - px(20));
         const int treeHeight = std::max(0, footer - top - px(8));
         const int railWidth = GetSystemMetricsForDpi(SM_CXVSCROLL, view.dpi);
@@ -504,7 +542,7 @@ public:
 
         // Move the sibling controls as one layout. Copying their previous pixels
         // during a drag can leave the old divider and scrollbar behind.
-        auto positions = BeginDeferWindowPos(21);
+        auto positions = BeginDeferWindowPos(30);
         if (!positions) return;
         // During a sidebar gesture the rest of the chrome is already valid.
         // Include the strip where the workspace background changes color.
@@ -549,17 +587,19 @@ public:
                   px(8) + view.line, std::max(0, footer - top), SWP_SHOWWINDOW);
         }
         place(themeButton, themeX, footer + px(2), px(32), view.footer - px(4));
+        place(settingsButton, settingsX, footer + px(4), px(102), view.footer - px(8));
         place(previewButton, previewX, footer + px(4), px(94), view.footer - px(8));
         place(emptyState, left + px(20), top + bodyHeight / 2 - px(16),
-              std::max(0, bodyWidth - px(40)), px(32));
+              std::max(0, bodyWidth - px(40)), px(32),
+              !current && !settingsSelected ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
         place(status, left + px(20), footer,
-              std::max(0, (view.sidebar ? previewX : themeX) - left - px(28)), view.footer);
+              std::max(0, (view.sidebar ? settingsX : themeX) - left - px(28)), view.footer);
         const auto inset = px(EditorView::sideInset);
         const auto columnWidth = std::max(0, bodyWidth - 2 * inset);
         place(feedback, left + inset, top + px(current ? 89 : 32), columnWidth, px(48),
-              feedbackVisible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+              feedbackVisible && !settingsSelected ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
         const auto header = px(feedbackVisible ? 142 : 91);
-        const bool showFind = finding && current;
+        const bool showFind = finding && current && !settingsSelected;
         const int findY = top + header;
         const int findWidth = std::clamp(columnWidth - px(184), 0, px(336));
         const int findX = left + inset;
@@ -571,7 +611,8 @@ public:
         place(findNext, findButtons + px(46), findY, px(45), px(29), findVisibility);
         place(findClose, findButtons + px(92), findY, px(28), px(29), findVisibility);
         if (current) {
-            place(title, left + inset, top + px(32), columnWidth, px(52));
+            place(title, left + inset, top + px(32), columnWidth, px(52),
+                  settingsSelected ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
             const auto editorTop = header + (showFind ? px(34) : 0);
             // Keep enough surface for the widest viewport during the drag.
             // Only the logical width changes as the divider moves.
@@ -579,8 +620,21 @@ public:
                 ? std::max(bodyWidth, width - px(sidebarMinimum) - view.line) : bodyWidth;
             current->view.setViewportWidth(draggingSidebar
                 ? std::optional(std::max(1, bodyWidth - railWidth)) : std::nullopt);
-            place(editorView(), left, top + editorTop, editorWidth, std::max(0, bodyHeight - editorTop));
+            place(editorView(), left, top + editorTop, editorWidth, std::max(0, bodyHeight - editorTop),
+                  settingsSelected ? SWP_HIDEWINDOW : 0);
         }
+        const int settingsLeft = left + px(25);
+        const int settingsWidth = std::max(0, bodyWidth - px(48));
+        const UINT settingsVisibility = settingsSelected ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        place(settingsTitle, settingsLeft, top + px(26), settingsWidth, px(49), settingsVisibility);
+        place(settingsVersion, settingsLeft, top + px(85), settingsWidth, px(24), settingsVisibility);
+        place(updateAuto, settingsLeft, top + px(118), settingsWidth, px(28), settingsVisibility);
+        place(updateCheck, settingsLeft, top + px(160), px(150), px(34), settingsVisibility);
+        place(updateInstall, settingsLeft + px(158), top + px(160), px(140), px(34),
+              settingsSelected && updater.release ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        place(updateStatus, settingsLeft, top + px(208), settingsWidth, px(42), settingsVisibility);
+        place(updateProgress, settingsLeft, top + px(256), std::min(settingsWidth, px(430)), px(12),
+              settingsSelected && updater.state == Updater::State::downloading ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
         if (!positions || !EndDeferWindowPos(positions)) {
             if (damage) DeleteObject(damage);
             return;
@@ -675,7 +729,7 @@ public:
     void syncScrollbars() {
         treeRail.update(sidebarVisible ? tree : nullptr);
         const auto edge = draggingSidebar ? std::optional<int>(workspace().area.right) : std::nullopt;
-        editorRail.update(editorView(), edge);
+        editorRail.update(settingsSelected ? nullptr : editorView(), edge);
     }
 
     void queueScrollbars() {
@@ -852,22 +906,24 @@ public:
     void update(std::wstring message = {}, bool error = false) {
         const auto filename = current ? note().stem().wstring() : L"";
         const auto heading = filename + (dirty() ? L" *" : L"");
-        const auto caption = current ? heading + L" | Striker Note" : L"Striker Note";
+        const auto caption = settingsSelected ? L"Settings | Striker Note" :
+            current ? heading + L" | Striker Note" : L"Striker Note";
         SetWindowTextW(window, caption.c_str());
         std::vector<TabStrip::Item> labels;
         labels.reserve(tabs.size());
         for (const auto& tab : tabs)
             labels.push_back({tab->path.stem().wstring(), tab->dirty()});
-        tabStrip.update(std::move(labels), tabIndex());
+        if (settingsOpen) labels.push_back({L"Settings", false});
+        tabStrip.update(std::move(labels), settingsSelected ? tabs.size() : tabIndex());
         const auto vaultTitle = root.filename().wstring();
         SetWindowTextW(vaultName, vaultTitle.empty() ? L"Vault" : vaultTitle.c_str());
-        EnableWindow(previewButton, current != nullptr);
+        EnableWindow(previewButton, current && !settingsSelected);
         if (!current) {
             SetWindowTextW(emptyState, root.empty() ? L"Open a vault to start writing."
                                                     : L"Choose a note from the file list.");
         }
-        ShowWindow(emptyState, current ? SW_HIDE : SW_SHOWNA);
-        ShowWindow(title, current ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(emptyState, !current && !settingsSelected ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(title, current && !settingsSelected ? SW_SHOWNA : SW_HIDE);
         SetWindowTextW(previewButton, livePreview ? L"Source mode" : L"Live Preview");
         if (!titleError.empty()) {
             message = titleError;
@@ -887,7 +943,90 @@ public:
             (livePreview ? L"    Live Preview" : L"    Source") +
             (dirty() ? (current->saveError.empty() ? L"  ·  Saving…" : L"  ·  Unsaved") : L"  ·  UTF-8") :
             root.empty() ? L"Open a vault to start writing.  Ctrl+O" : L"Choose a Markdown file in " + root.wstring();
-        SetWindowTextW(status, footer.c_str());
+        SetWindowTextW(status, settingsSelected ? L"" : footer.c_str());
+    }
+
+    void showSettings() {
+        searchPanel.hide();
+        stopWheel();
+        commitTitle(false);
+        settingsOpen = settingsSelected = true;
+        update();
+        layout();
+        SetFocus(automaticUpdates ? updateAuto : updateCheck);
+    }
+
+    void leaveSettings() {
+        if (!settingsSelected) return;
+        settingsSelected = false;
+        if (current) ShowWindow(editorView(), SW_SHOWNA);
+        update();
+        layout();
+        SetFocus(current ? editorView() : tree);
+    }
+
+    void closeSettings() {
+        settingsOpen = false;
+        if (settingsSelected) leaveSettings();
+        else update();
+    }
+
+    void syncUpdateControls() {
+        using State = Updater::State;
+        std::wstring message;
+        switch (updater.state) {
+            case State::idle: break;
+            case State::checking: message = L"Checking GitHub Releases…"; break;
+            case State::current: message = L"You're running the latest version."; break;
+            case State::available: message = L"Striker Note " + updater.release->version + L" is available."; break;
+            case State::checkFailed: message = L"Couldn't check GitHub Releases. Check your connection and try again."; break;
+            case State::downloading: message = L"Downloading Striker Note " + updater.release->version + L"…"; break;
+            case State::ready: message = L"Ready to install. Striker Note will close and open the setup wizard."; break;
+            case State::downloadFailed: message = L"Couldn't download or verify the installer. Try again."; break;
+        }
+        SetWindowTextW(updateStatus, message.c_str());
+        SetWindowTextW(settingsButton, updater.release ? L"Settings •" : L"Settings");
+        SetWindowTextW(updateInstall, updater.state == State::ready ? L"Install update" : L"Download update");
+        EnableWindow(updateCheck, !updater.busy());
+        EnableWindow(updateInstall, updater.release && !updater.busy());
+        SendMessageW(updateProgress, PBM_SETPOS, updater.progress.load(), 0);
+        if (settingsSelected) layout();
+    }
+
+    void checkUpdates(bool manual) {
+        if (updater.busy() || (!manual && (!automaticUpdates || updater.state == Updater::State::ready)))
+            return;
+        FILETIME instant{};
+        GetSystemTimeAsFileTime(&instant);
+        const auto now = ((static_cast<ULONGLONG>(instant.dwHighDateTime) << 32)
+                          | instant.dwLowDateTime) / 10000000;
+        const auto value = getSetting(L"LastUpdateCheck");
+        const auto last = wcstoull(value.c_str(), nullptr, 10);
+        if (!manual && last <= now && now - last < 86400) return;
+        setSetting(L"LastUpdateCheck", std::to_wstring(now));
+        updater.check(window, updateMessage);
+        syncUpdateControls();
+    }
+
+    void toggleAutomaticUpdates() {
+        automaticUpdates = SendMessageW(updateAuto, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        setSetting(L"AutomaticUpdates", automaticUpdates ? L"on" : L"off");
+        if (automaticUpdates) checkUpdates(false);
+    }
+
+    void downloadOrInstall() {
+        if (updater.busy() || !updater.release) return;
+        if (updater.state == Updater::State::ready) {
+            stopWheel();
+            commitTitle(false);
+            if (!confirmCloseAll()) return;
+            if (updater.launch(window)) DestroyWindow(window);
+            else SetWindowTextW(updateStatus, L"Windows couldn't open the setup wizard. Try installing again.");
+            return;
+        }
+        updater.download(window, updateMessage);
+        SetTimer(window, updateProgressTimer, 100, nullptr);
+        syncUpdateControls();
     }
 
     void applyTheme(bool repaint) {
@@ -909,7 +1048,7 @@ public:
         ui::setDark(!ui::colors().dark);
         setSetting(L"Theme", ui::colors().dark ? L"dark" : L"light");
         applyTheme(true);
-        if (current) SetFocus(editorView());
+        if (current && !settingsSelected) SetFocus(editorView());
     }
 
     void showError(const wchar_t* message) const {
@@ -922,7 +1061,7 @@ public:
         setSetting(L"EditorMode", livePreview ? L"live" : L"source");
         if (current) {
             current->view.setLivePreview(livePreview);
-            SetFocus(editorView());
+            if (!settingsSelected) SetFocus(editorView());
         }
         update();
     }
@@ -1183,6 +1322,7 @@ public:
 
     void showFind() {
         if (!current) return;
+        leaveSettings();
         searchPanel.hide();
         const bool opening = !finding;
         finding = true;
@@ -1307,8 +1447,11 @@ public:
         return true;
     }
 
-    void activate(Document* doc) {
-        if (current == doc) return;
+    void activate(Document* doc, bool selectNote = true) {
+        if (current == doc) {
+            if (selectNote) leaveSettings();
+            return;
+        }
         stopWheel();
         if (current) {
             commitTitle(false);
@@ -1316,6 +1459,7 @@ public:
             ShowWindow(editorView(), SW_HIDE);
         }
         current = doc;
+        if (selectNote) settingsSelected = false;
         finding = false;
         findMatches.clear();
         if (current) {
@@ -1330,9 +1474,10 @@ public:
         setSetting(L"LastNote", note().native());
         update();
         if (!current) {
-            SetFocus(tree);
+            if (!settingsSelected) SetFocus(tree);
             return;
         }
+        if (settingsSelected) return;
         ShowWindow(editorView(), SW_SHOWNA);
         current->view.ensureLayout();
         editorRail.update(editorView());
@@ -1364,24 +1509,26 @@ public:
         const auto active = tabs[index].get() == current;
         if (active) commitTitle(false);
         if (!confirmClose(*tabs[index])) return;
-        if (active && tabs.size() == 1) activate(nullptr);
+        if (active && tabs.size() == 1) activate(nullptr, !settingsSelected);
         else if (active) {
             const auto adjacent = index + 1 < tabs.size() ? index + 1 : index - 1;
-            activate(tabs[adjacent].get());
+            activate(tabs[adjacent].get(), !settingsSelected);
         }
         tabs.erase(tabs.begin() + index);
         update();
     }
 
     void cycleTab(bool backwards) {
-        if (tabs.size() < 2) return;
-        const auto index = tabIndex();
-        const auto count = tabs.size();
+        const auto count = tabs.size() + (settingsOpen ? 1 : 0);
+        if (count < 2) return;
+        const auto index = settingsSelected ? tabs.size() : tabIndex();
         const auto next = backwards ? (index + count - 1) % count : (index + 1) % count;
-        visit(tabs[next]->path);
+        if (next == tabs.size()) showSettings();
+        else visit(tabs[next]->path);
     }
 
     void visit(const fs::path& path, std::wstring_view heading = {}) {
+        leaveSettings();
         commitTitle(false);
         links.cancel();
         const bool changedNote = !samePath(path, note());
@@ -1789,12 +1936,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             app->paint();
             return 0;
         case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORBTN:
         case WM_CTLCOLORSTATIC: {
             const HWND child = reinterpret_cast<HWND>(lParam);
             const HDC dc = reinterpret_cast<HDC>(wParam);
             const auto& theme = ui::colors();
             const auto error = theme.dark ? RGB(255, 124, 133) : RGB(170, 29, 43);
             SetTextColor(dc, child == app->feedback ? (app->feedbackError ? error : theme.accent) :
+                         child == app->updateStatus && (app->updater.state == Updater::State::checkFailed ||
+                             app->updater.state == Updater::State::downloadFailed) ? error :
                          child == app->title ? theme.accent :
                          child == app->status || child == app->emptyState || child == app->findStatus
                              ? theme.secondary : theme.text);
@@ -1848,13 +1998,21 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             else if (LOWORD(wParam) == backId) app->goBack();
             else if (LOWORD(wParam) == followLinkId) app->followAtCaret();
             else if (LOWORD(wParam) == themeId) app->toggleTheme();
+            else if (LOWORD(wParam) == settingsId) app->showSettings();
+            else if (LOWORD(wParam) == updateCheckId) app->checkUpdates(true);
+            else if (LOWORD(wParam) == updateInstallId) app->downloadOrInstall();
+            else if (LOWORD(wParam) == updateAutoId && HIWORD(wParam) == BN_CLICKED)
+                app->toggleAutomaticUpdates();
             else if (LOWORD(wParam) == sidebarId) app->toggleSidebar();
             else if (LOWORD(wParam) == openNoteId) app->chooseNote();
             else if (LOWORD(wParam) == minimizeId) ShowWindow(window, SW_MINIMIZE);
             else if (LOWORD(wParam) == maximizeId)
                 ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
             else if (LOWORD(wParam) == closeWindowId) PostMessageW(window, WM_CLOSE, 0, 0);
-            else if (LOWORD(wParam) == closeTabId) app->closeTab(app->tabIndex());
+            else if (LOWORD(wParam) == closeTabId) {
+                if (app->settingsSelected) app->closeSettings();
+                else app->closeTab(app->tabIndex());
+            }
             else if (LOWORD(wParam) == nextTabId || LOWORD(wParam) == prevTabId)
                 app->cycleTab(LOWORD(wParam) == prevTabId);
             else if (app->current && reinterpret_cast<HWND>(lParam) == app->editor() &&
@@ -1901,12 +2059,20 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (wParam == refreshTimer) app->refresh();
             else if (wParam == frameTimer) app->stepFrame();
             else if (wParam == autosaveTimer) app->autosave();
+            else if (wParam == updateTimer) app->checkUpdates(false);
+            else if (wParam == updateProgressTimer)
+                SendMessageW(app->updateProgress, PBM_SETPOS, app->updater.progress.load(), 0);
             return 0;
         case linkMessage:
             app->finishLink();
             return 0;
         case searchMessage:
             app->finishSearch();
+            return 0;
+        case updateMessage:
+            KillTimer(window, updateProgressTimer);
+            app->updater.finish();
+            app->syncUpdateControls();
             return 0;
         case scrollLayoutMessage:
             app->scrollLayoutQueued = false;
@@ -1933,7 +2099,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(com)) return 1;
     const HMODULE richEdit = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS};
     if (!richEdit || !InitCommonControlsEx(&controls)) {
         MessageBoxW(nullptr, L"Could not start the Windows editing controls.",
                     L"Striker Note", MB_OK | MB_ICONERROR);
@@ -1984,6 +2150,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     ShowWindow(window, show);
     app.restore(argc, argv);
     LocalFree(argv);
+    PostMessageW(window, WM_TIMER, updateTimer, 0);
 
     MSG message{};
     while (true) {

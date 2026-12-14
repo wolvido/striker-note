@@ -1,0 +1,35 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows x64
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          exit $LASTEXITCODE
+      - name: Build interactive installer
+        shell: pwsh
+        run: ./installer/Package.ps1 -Exe build/Release/StrikerNote.exe
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content build/release/StrikerNote-update.txt).Split(' ')[0]
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "The tag must be v$version." }
+          gh release create $env:GITHUB_REF_NAME --verify-tag --draft --title "Striker Note $version" --generate-notes build/release/StrikerNoteSetup.exe build/release/StrikerNote-update.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release edit $env:GITHUB_REF_NAME --draft=false --latest
+          exit $LASTEXITCODE
