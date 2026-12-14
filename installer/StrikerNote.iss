@@ -20,7 +20,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 CloseApplications=yes
 RestartApplications=no
-UninstallDisplayIcon={app}\StrikerNote.exe
+; Ask Explorer to invalidate its icon cache after updating the app artwork.
+ChangesAssociations=yes
+UninstallDisplayIcon={app}\StrikerNote.ico
 SetupIconFile=..\src\striker.ico
 WizardStyle=modern
 OutputBaseFilename=StrikerNoteSetup
@@ -29,9 +31,10 @@ SolidCompression=yes
 
 [Files]
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "StrikerNote.exe"; Flags: ignoreversion
+Source: "..\src\striker.ico"; DestDir: "{app}"; DestName: "StrikerNote.ico"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Striker Note"; Filename: "{app}\StrikerNote.exe"
+Name: "{autoprograms}\Striker Note"; Filename: "{app}\StrikerNote.exe"; IconFilename: "{app}\StrikerNote.ico"
 
 [Run]
 Filename: "{app}\StrikerNote.exe"; WorkingDir: "{app}"; Description: "Launch Striker Note"; Flags: nowait postinstall
