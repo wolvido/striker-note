@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "code_syntax.h"
 
 enum class BlockStyle { bold, italic, boldItalic, code, link };
 enum class ColumnAlignment { left, center, right };
@@ -14,6 +15,7 @@ struct BlockText {
     std::vector<Run> runs;
     std::vector<long> sourcePositions;
     long sourceStart = 0;
+    std::vector<CodeToken> syntax;
 };
 
 struct BlockRow {
@@ -22,7 +24,7 @@ struct BlockRow {
 };
 
 struct MarkdownBlock {
-    enum class Kind { callout, table, rule, quote, bullets, tags };
+    enum class Kind { callout, table, rule, quote, bullets, tags, code };
     Kind kind = Kind::callout;
     long start = 0;
     long end = 0;
@@ -33,6 +35,8 @@ struct MarkdownBlock {
     std::wstring key;
     std::vector<ColumnAlignment> columns;
     std::vector<BlockRow> rows;
+    BlockText codeLabel;
+    bool closingFence = false;
 };
 
 struct BlockSourceLine {

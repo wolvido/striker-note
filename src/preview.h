@@ -42,6 +42,7 @@ public:
     };
 
     struct Line {
+        enum class Fence { none, open, body, close };
         long start;
         long end;
         int heading = 0;
@@ -53,9 +54,12 @@ public:
         bool rule = false;
         std::vector<Span> spans;
         std::vector<std::pair<long, long>> links;
+        Fence fence = Fence::none;
+        long languageStart = 0;
+        long languageLength = 0;
     };
     const std::vector<Line>& lines() const { return lines_; }
-    BlockText formatLine(const Line& line) const;
+    BlockText formatLine(const Line& line, bool editing = false) const;
 
 private:
     static std::vector<Line> parse(std::wstring_view text);

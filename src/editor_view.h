@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <optional>
 #include <string>
@@ -62,15 +63,18 @@ private:
     TextLayout makeLayout(const Line& line) const;
     bool fitsOneLine(std::wstring_view content) const;
     bool rowNeedsMeasurement(const Line& line) const;
+    bool hiddenClosingFence(const Line& line) const;
     float measureRow(const std::vector<Cell>& cells) const;
     void reflowWidth(bool visibleOnly);
     bool visibleWidthLayoutIsStale() const;
     const std::vector<Cell>& lineLayout(std::size_t index);
     std::vector<Cell> layoutCells(const Line& line) const;
     Cell layoutCell(const BlockText& text, float left, float width, int heading,
-                    ColumnAlignment align, bool wrap) const;
+                    ColumnAlignment align, bool wrap, bool monospace = false) const;
     void rebuildPreview();
     void drawDecoration(const Line& line, const std::vector<Cell>& cells, float y);
+    void drawInlineCode(const Cell& cell, float y);
+    void updateCodeColors();
     void drawCell(const Cell& cell, float y, COLORREF tint);
     COLORREF textColor(const Line& line) const;
     const MarkdownBlock* blockOf(const Line& line) const;
@@ -118,6 +122,8 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> linkBrush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> codeBrush_;
+    std::array<Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>,
+               static_cast<std::size_t>(CodeColor::count)> syntaxBrushes_;
     float width_ = 0;
     std::optional<int> viewportPixels_;
     float height_ = 0;

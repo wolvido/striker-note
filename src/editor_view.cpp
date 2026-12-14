@@ -326,6 +326,12 @@ bool EditorView::createTarget() {
         target_.Reset();
         return false;
     }
+    for (auto& syntax : syntaxBrushes_) {
+        if (FAILED(target_->CreateSolidColorBrush(color(ui::colors().text), syntax.ReleaseAndGetAddressOf()))) {
+            target_.Reset();
+            return false;
+        }
+    }
     target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     return true;
 }
@@ -344,6 +350,7 @@ void EditorView::paint() {
     target_->Clear(color(theme.paper));
     linkBrush_->SetColor(color(theme.accent));
     codeBrush_->SetColor(color(theme.code));
+    updateCodeColors();
     target_->PushAxisAlignedClip(D2D1::RectF(0, topInset, viewportWidth(), topInset + page()),
                                  D2D1_ANTIALIAS_MODE_ALIASED);
     const auto range = selection();
@@ -354,6 +361,7 @@ void EditorView::paint() {
             const auto y = line.top - viewTop + topInset;
             const auto& cells = lineLayout(i);
             drawDecoration(line, cells, y);
+            for (const auto& cell : cells) drawInlineCode(cell, y);
             const long start = std::max(range.cpMin, line.start);
             const long end = std::min(range.cpMax, line.end);
             for (const auto& cell : cells) {

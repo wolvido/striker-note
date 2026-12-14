@@ -136,40 +136,6 @@ std::wstring preserveEndings(std::wstring_view original, std::wstring_view edite
     return result;
 }
 
-enum class WriteResult { saved, conflict, failed };
-
-WriteResult replaceNote(const fs::path& path, const std::string& bytes,
-                        const std::string& original) {
-    GUID id{};
-    if (FAILED(CoCreateGuid(&id))) return WriteResult::failed;
-    wchar_t token[40]{};
-    StringFromGUID2(id, token, static_cast<int>(std::size(token)));
-    const auto temporary = path.parent_path() / (std::wstring(L".striker-") + token + L".tmp");
-    const HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
-                                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return WriteResult::failed;
-    DWORD written = 0;
-    const auto length = static_cast<DWORD>(bytes.size());
-    const bool complete = WriteFile(file, bytes.data(), length, &written, nullptr) &&
-                          written == length && FlushFileBuffers(file);
-    CloseHandle(file);
-
-    WriteResult result = WriteResult::failed;
-    if (complete) {
-        try {
-            if (readBytes(path) != original) {
-                result = WriteResult::conflict;
-            } else if (ReplaceFileW(path.c_str(), temporary.c_str(), nullptr, 0, nullptr, nullptr)) {
-                result = WriteResult::saved;
-            }
-        } catch (const std::runtime_error&) {
-            result = WriteResult::conflict;
-        }
-    }
-    if (result != WriteResult::saved) DeleteFileW(temporary.c_str());
-    return result;
-}
-
 struct FileStamp {
     FILETIME time{};
     DWORD sizeHigh{};
@@ -241,6 +207,7 @@ struct Document {
     EditorView view;
     bool settingText = false;
     bool savePending = false;
+    unsigned saveRetries = 0;
 
     ~Document() {
         if (editor) DestroyWindow(editor);
@@ -1198,11 +1165,12 @@ public:
         }
     }
 
-    bool save(Document& doc) {
+    bool save(Document& doc, bool background = false) {
         doc.savePending = false;
         if (!doc.dirty()) return true;
-        const auto fail = [&](const wchar_t* error) {
-            doc.saveError = std::wstring(L"Autosave failed. ") + error;
+        const auto fail = [&](std::wstring_view error) {
+            doc.saveError = L"Autosave failed. ";
+            doc.saveError.append(error);
             update();
             return false;
         };
@@ -1210,13 +1178,31 @@ public:
             auto text = preserveEndings(doc.originalText, richEditText(doc.editor, true));
             auto bytes = encode(text, doc.originalBytes.starts_with(utf8Bom));
             if (bytes != doc.originalBytes) {
-                switch (replaceNote(doc.path, bytes, doc.originalBytes)) {
-                    case WriteResult::conflict:
-                        return fail(L"The file changed on disk. Your edits are still in the editor.");
-                    case WriteResult::failed:
-                        return fail(L"Check that the file is writable.");
-                    case WriteResult::saved:
-                        break;
+                const auto result = writeNote(doc.path, bytes, doc.originalBytes);
+                if (result.status == SaveStatus::conflict)
+                    return fail(L"The file changed on disk. Your edits are still in the editor.");
+                if (result.status == SaveStatus::blocked) {
+                    if (background && doc.saveRetries++ < 4) {
+                        doc.savePending = true;
+                        return false;
+                    }
+                    return fail(L"Another process has locked the file. Your edits are still in the editor.");
+                }
+                if (result.status == SaveStatus::recovery) {
+                    std::wstring message = L"Windows could not complete or restore the write. Your edits are still in the editor.";
+                    if (!result.recoveryFile.empty())
+                        message += L" Recovery copy in the note's folder: " + result.recoveryFile.filename().wstring();
+                    return fail(message);
+                }
+                if (result.status == SaveStatus::failed) {
+                    wchar_t systemMessage[256]{};
+                    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                        nullptr, result.error, 0, systemMessage, static_cast<DWORD>(std::size(systemMessage)), nullptr);
+                    std::wstring message(systemMessage);
+                    while (!message.empty() && std::iswspace(message.back())) message.pop_back();
+                    if (!message.empty()) message += L" ";
+                    message += L"(Windows error " + std::to_wstring(result.error) + L"). Your edits are still in the editor.";
+                    return fail(message);
                 }
                 doc.stamp = fileStamp(doc.path);
                 searchIndex.changed(doc.path);
@@ -1224,6 +1210,7 @@ public:
             doc.originalBytes = std::move(bytes);
             doc.originalText = std::move(text);
             doc.saveError.clear();
+            doc.saveRetries = 0;
             SendMessageW(doc.editor, EM_SETMODIFY, FALSE, 0);
             update();
             return true;
@@ -1244,11 +1231,16 @@ public:
         KillTimer(window, autosaveTimer);
         autosaveDeadline = 0;
         for (const auto& doc : tabs)
-            if (doc->savePending) save(*doc);
+            if (doc->savePending) save(*doc, true);
+        if (std::ranges::any_of(tabs, [](const auto& doc) { return doc->savePending; })) {
+            autosaveDeadline = now + 300;
+            SetTimer(window, autosaveTimer, 300, nullptr);
+        }
     }
 
     void scheduleAutosave() {
         current->savePending = true;
+        current->saveRetries = 0;
         const auto now = GetTickCount64();
         if (!autosaveDeadline) autosaveDeadline = now + 2000;
         const auto remaining = autosaveDeadline > now ? autosaveDeadline - now : 1;

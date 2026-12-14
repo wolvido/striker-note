@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Striker Note">
+  <rect x="8" y="8" width="240" height="240" rx="59" fill="#243C48"/>
+  <rect x="131" y="79" width="68" height="43" rx="10" fill="#8CBBAF"/>
+  <rect x="55" y="49" width="114" height="158" rx="18" fill="#DFEAE3"/>
+  <rect x="78" y="87" width="55" height="11" rx="5.5" fill="#243C48"/>
+  <rect x="78" y="117" width="68" height="11" rx="5.5" fill="#243C48"/>
+  <rect x="78" y="147" width="43" height="11" rx="5.5" fill="#243C48"/>
+</svg>

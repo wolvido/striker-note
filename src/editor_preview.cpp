@@ -41,12 +41,13 @@ const MarkdownBlock* EditorView::blockOf(const Line& line) const {
 }
 
 EditorView::Cell EditorView::layoutCell(const BlockText& text, float left, float width, int heading,
-                                        ColumnAlignment align, bool wrap) const {
+                                        ColumnAlignment align, bool wrap, bool monospace) const {
     Cell cell{nullptr, &text, left, std::max(1.0f, width)};
     if (FAILED(write_->CreateTextLayout(text.text.data(), static_cast<UINT32>(text.text.size()),
             format_.Get(), cell.width, 10000000.0f, cell.layout.GetAddressOf())))
         return cell;
     auto& layout = cell.layout;
+    if (monospace) layout->SetFontFamilyName(L"Consolas", {0, static_cast<UINT32>(text.text.size())});
     if (heading) {
         static constexpr float sizes[]{fontSize, 36, 28, 24, 21, 19, 17};
         const auto range = DWRITE_TEXT_RANGE{0, static_cast<UINT32>(text.text.size())};
@@ -84,6 +85,12 @@ std::vector<EditorView::Cell> EditorView::layoutCells(const Line& line) const {
     }
     if (block->kind == Kind::rule) return {};
     const auto& data = block->rows[line.row].cells;
+    if (block->kind == Kind::code) {
+        const bool editing = revealed_.contains(line.block);
+        if (!editing && block->closingFence && line.row + 1 == block->rows.size()) return {};
+        const auto& text = !editing && line.row == 0 ? block->codeLabel : data.front();
+        return {layoutCell(text, 13, layoutWidth_ - 26, 0, ColumnAlignment::left, true, true)};
+    }
     std::vector<Cell> cells;
     cells.reserve(data.size());
     if (block->kind == Kind::table) {
@@ -114,10 +121,23 @@ std::vector<EditorView::Cell> EditorView::layoutCells(const Line& line) const {
 }
 
 bool EditorView::rowNeedsMeasurement(const Line& line) const {
-    if (const auto* block = blockOf(line))
+    if (const auto* block = blockOf(line)) {
+        if (block->kind == Kind::code) {
+            if (hiddenClosingFence(line)) return false;
+            if (line.row == 0 && !revealed_.contains(line.block)) return true;
+            const auto& text = block->rows[line.row].cells.front().text;
+            return text.find(L'\t') != text.npos || text.size() * fontSize > layoutWidth_ - 26;
+        }
         return block->kind == Kind::callout || block->kind == Kind::quote || block->kind == Kind::bullets;
+    }
     return line.heading != 0 ||
         !fitsOneLine(std::wstring_view(text_).substr(line.start, line.end - line.start));
+}
+
+bool EditorView::hiddenClosingFence(const Line& line) const {
+    const auto* block = blockOf(line);
+    return block && block->kind == Kind::code && block->closingFence &&
+        line.row + 1 == block->rows.size() && !revealed_.contains(line.block);
 }
 
 float EditorView::measureRow(const std::vector<Cell>& cells) const {
@@ -156,7 +176,7 @@ void EditorView::reflowWidth(bool visibleOnly) {
         if (i == anchor) limit = top + inset + page() + 2 * lineHeight;
         if (!visibleOnly || i <= anchor || top < limit) {
             measuredEnd_ = i + 1;
-            height = lineHeight;
+            height = hiddenClosingFence(line) ? 8.0f : lineHeight;
             if (rowNeedsMeasurement(line)) {
                 auto cells = layoutCells(line);
                 height = measureRow(cells);
@@ -191,7 +211,8 @@ void EditorView::rebuildPreview() {
         return static_cast<long>(end == text_.npos ? text_.size() : end);
     };
     const auto append = [&](Line line, bool measure) {
-        const auto height = measure ? measureRow(layoutCells(line)) : lineHeight;
+        auto height = measure ? measureRow(layoutCells(line)) : lineHeight;
+        if (hiddenClosingFence(line)) height = 8;
         line.top = top;
         top += height;
         line.bottom = top;
@@ -201,14 +222,16 @@ void EditorView::rebuildPreview() {
     for (long start = 0; start <= length;) {
         while (nextBlock < blocks.size() && blocks[nextBlock].start < start) ++nextBlock;
         const bool inBlock = nextBlock < blocks.size() && blocks[nextBlock].start == start;
-        if (inBlock && !revealed_.contains(nextBlock)) {
+        if (inBlock && (blocks[nextBlock].kind == Kind::code || !revealed_.contains(nextBlock))) {
             const auto& block = blocks[nextBlock];
             const auto rows = block.collapsed ? std::size_t{1} : block.rows.size();
             for (std::size_t row = 0; row < rows; ++row) {
                 const auto position = block.rows[row].start;
                 const bool wraps = block.kind == Kind::callout || block.kind == Kind::quote ||
                                    block.kind == Kind::bullets;
-                append({position, sourceEnd(position), 0, 0, nextBlock, row, 0, {}}, wraps);
+                Line line{position, sourceEnd(position), 0, 0, nextBlock, row, 0, {}};
+                const bool measure = wraps || (block.kind == Kind::code && rowNeedsMeasurement(line));
+                append(std::move(line), measure);
             }
             if (block.lastText == length) break;
             start = block.end;
@@ -221,9 +244,15 @@ void EditorView::rebuildPreview() {
         while (paragraph < paragraphs.size() && paragraphs[paragraph].start < start) ++paragraph;
         const auto* parsed = paragraph < paragraphs.size() ? &paragraphs[paragraph] : nullptr;
         if (inBlock) revealedThrough = blocks[nextBlock].end;
-        if (parsed && start >= revealedThrough && start != revealed_.line && !parsed->spans.empty()) {
-            line.heading = parsed->heading;
-            line.formatted = preview_->formatLine(*parsed);
+        if (parsed && start >= revealedThrough && !parsed->spans.empty()) {
+            if (start != revealed_.line) {
+                line.heading = parsed->heading;
+                line.formatted = preview_->formatLine(*parsed);
+            } else if (std::ranges::any_of(parsed->spans, [](const auto& span) {
+                return span.style == MarkdownPreview::Style::code;
+            })) {
+                line.formatted = preview_->formatLine(*parsed, true);
+            }
         }
         const auto content = std::wstring_view(text_).substr(start, end - start);
         const bool measure = line.heading != 0 || !fitsOneLine(content);
@@ -248,6 +277,20 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
     };
     const auto mid = y + height / 2;
     switch (block->kind) {
+        case Kind::code: {
+            const bool first = line.row == 0;
+            const bool last = line.row + 1 == block->rows.size();
+            const auto background = theme.dark ? RGB(21, 25, 26) : RGB(239, 243, 246);
+            if (first || last) {
+                brush_->SetColor(color(background));
+                target_->PushAxisAlignedClip(D2D1::RectF(inset_, y, right, y + height),
+                                            D2D1_ANTIALIAS_MODE_ALIASED);
+                target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(inset_, y - (first ? 0 : 8),
+                    right, y + height + (last ? 0 : 8)), 8, 8), brush_.Get());
+                target_->PopAxisAlignedClip();
+            } else fill(inset_, y, right, y + height, background);
+            break;
+        }
         case Kind::rule:
             fill(inset_, mid, right, mid + 2, theme.rule);
             break;
@@ -312,7 +355,38 @@ COLORREF EditorView::textColor(const Line& line) const {
     if (block && block->kind == Kind::tags) return ui::colors().accent;
     if (block && block->kind == Kind::callout && line.row == 0)
         return calloutColors(block->type).accent;
+    if (block && block->kind == Kind::code &&
+        (line.row == 0 || (block->closingFence && line.row + 1 == block->rows.size())))
+        return ui::colors().secondary;
     return ui::colors().text;
+}
+
+void EditorView::drawInlineCode(const Cell& cell, float y) {
+    if (!cell.content || !cell.layout) return;
+    for (const auto& run : cell.content->runs) {
+        if (run.style != BlockStyle::code) continue;
+        UINT32 count = 0;
+        const auto x = inset_ + cell.left;
+        cell.layout->HitTestTextRange(run.start, run.length, x, y, nullptr, 0, &count);
+        if (!count) continue;
+        std::vector<DWRITE_HIT_TEST_METRICS> boxes(count);
+        if (FAILED(cell.layout->HitTestTextRange(run.start, run.length, x, y, boxes.data(), count, &count)))
+            continue;
+        brush_->SetColor(color(ui::colors().dark ? RGB(43, 49, 49) : RGB(232, 237, 240)));
+        for (const auto& box : boxes)
+            target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left - 1, box.top + 2,
+                box.left + box.width + 1, box.top + box.height - 2), 4, 4), brush_.Get());
+    }
+}
+
+void EditorView::updateCodeColors() {
+    // In CodeColor order. Keep each token legible on both code surfaces.
+    static constexpr COLORREF dark[]{RGB(206, 169, 250), RGB(162, 211, 144), RGB(248, 186, 134),
+                                     RGB(150, 168, 167), RGB(123, 209, 219)};
+    static constexpr COLORREF light[]{RGB(104, 48, 159), RGB(42, 107, 54), RGB(155, 71, 27),
+                                      RGB(82, 105, 105), RGB(17, 95, 119)};
+    for (std::size_t i = 0; i < syntaxBrushes_.size(); ++i)
+        syntaxBrushes_[i]->SetColor(color(ui::colors().dark ? dark[i] : light[i]));
 }
 
 void EditorView::drawCell(const Cell& cell, float y, COLORREF tint) {
@@ -323,6 +397,9 @@ void EditorView::drawCell(const Cell& cell, float y, COLORREF tint) {
                 cell.layout->SetDrawingEffect(run.style == BlockStyle::link ? linkBrush_.Get() :
                     codeBrush_.Get(), {run.start, run.length});
         }
+        for (const auto& token : cell.content->syntax)
+            cell.layout->SetDrawingEffect(syntaxBrushes_[static_cast<std::size_t>(token.color)].Get(),
+                                          {token.start, token.length});
     }
     brush_->SetColor(color(tint));
     target_->DrawTextLayout({inset_ + cell.left, y}, cell.layout.Get(), brush_.Get(),

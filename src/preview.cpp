@@ -123,6 +123,7 @@ std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text
         Line line{};
         line.start = static_cast<long>(start);
         line.end = static_cast<long>(end);
+        if (fence) line.fence = Line::Fence::body;
         const auto source = text.substr(start, end - start);
         const auto first = source.find_first_not_of(L' ');
         if (start >= yamlEnd && first != source.npos && first < 4) {
@@ -133,9 +134,17 @@ std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text
                 if (!fence && (ch == L'~' || tail.find(L'`') == tail.npos)) {
                     fence = ch;
                     fenceWidth = width;
+                    line.fence = Line::Fence::open;
+                    const auto language = trimmed(tail);
+                    if (!language.empty()) {
+                        line.languageStart = static_cast<long>(language.data() - source.data());
+                        const auto stop = language.find_first_of(L" \t");
+                        line.languageLength = static_cast<long>(language.substr(0, stop).size());
+                    }
                 } else if (fence == ch && width >= fenceWidth &&
                            tail.find_first_not_of(L" \t") == tail.npos) {
                     fence = 0;
+                    line.fence = Line::Fence::close;
                 }
                 lines.push_back(std::move(line));
                 if (newline == text.npos) break;
@@ -222,8 +231,10 @@ void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_
         const auto width = runLength(text, i);
         const auto end = i + width;
         if (ch == L'`') {
-            const auto next = text.find(ch, end);
-            if (next != text.npos && runLength(text, next) == width && next > end) {
+            auto next = text.find(ch, end);
+            while (next != text.npos && runLength(text, next) != width)
+                next = text.find(ch, next + runLength(text, next));
+            if (next != text.npos && next > end) {
                 span(i, end, Style::marker);
                 span(end, next, Style::code);
                 span(next, next + width, Style::marker);
@@ -386,6 +397,33 @@ void MarkdownPreview::update(std::wstring_view source) {
         blockLines.push_back({line.start, line.end, line.blockAvailable && !line.heading,
                               line.paragraph, line.setextUnderline, line.rule});
     auto blocks = parseBlocks(source, blockLines, formatBlockText);
+    using Fence = Line::Fence;
+    for (std::size_t i = 0; i < parsed.size();) {
+        const auto& opener = parsed[i];
+        if (opener.fence != Fence::open) {
+            ++i;
+            continue;
+        }
+        MarkdownBlock block;
+        block.kind = MarkdownBlock::Kind::code;
+        block.start = opener.start;
+        const auto name = source.substr(opener.start + opener.languageStart, opener.languageLength);
+        block.codeLabel = formatText(name, opener.start + opener.languageStart, {}, false);
+        if (name.empty()) block.codeLabel.text = L"Code";
+        CodeLexer lexer(codeLanguage(name));
+        do {
+            const auto& line = parsed[i++];
+            const auto raw = source.substr(line.start, line.end - line.start);
+            auto cell = formatText(raw, line.start, {}, false);
+            if (line.fence == Fence::body) cell.syntax = lexer.line(raw);
+            block.rows.push_back({line.start, {std::move(cell)}});
+            block.lastText = line.end;
+            block.closingFence = line.fence == Fence::close;
+        } while (i < parsed.size() && !block.closingFence && parsed[i].fence != Fence::none);
+        block.end = i < parsed.size() ? parsed[i].start : static_cast<long>(source.size());
+        blocks.push_back(std::move(block));
+    }
+    std::ranges::sort(blocks, {}, &MarkdownBlock::start);
     for (auto& block : blocks) {
         if (const auto saved = foldOverrides_.find(block.key); saved != foldOverrides_.end())
             block.collapsed = saved->second;
@@ -409,9 +447,12 @@ MarkdownPreview::Reveal MarkdownPreview::reveal(CHARRANGE selection) const {
     return result;
 }
 
-BlockText MarkdownPreview::formatLine(const Line& line) const {
-    return formatText(std::wstring_view(text_).substr(line.start, line.end - line.start),
-                      line.start, line.spans, false);
+BlockText MarkdownPreview::formatLine(const Line& line, bool editing) const {
+    const auto source = std::wstring_view(text_).substr(line.start, line.end - line.start);
+    if (!editing) return formatText(source, line.start, line.spans, false);
+    std::vector<Span> code;
+    for (const auto& span : line.spans) if (span.style == Style::code) code.push_back(span);
+    return formatText(source, line.start, code, false);
 }
 
 bool MarkdownPreview::toggleCallout(std::size_t index) {
