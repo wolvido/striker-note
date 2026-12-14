@@ -408,9 +408,20 @@ void MarkdownPreview::update(std::wstring_view source) {
         block.kind = MarkdownBlock::Kind::code;
         block.start = opener.start;
         const auto name = source.substr(opener.start + opener.languageStart, opener.languageLength);
-        block.codeLabel = formatText(name, opener.start + opener.languageStart, {}, false);
-        if (name.empty()) block.codeLabel.text = L"Code";
-        CodeLexer lexer(codeLanguage(name));
+        const auto language = codeLanguage(name);
+        block.codeLabel.text = name;
+        switch (language) {
+            case CodeLanguage::csharp: block.codeLabel.text = L"C#"; break;
+            case CodeLanguage::python: block.codeLabel.text = L"Python"; break;
+            case CodeLanguage::css: block.codeLabel.text = L"CSS"; break;
+            case CodeLanguage::json: block.codeLabel.text = L"JSON"; break;
+            case CodeLanguage::javascript:
+                if (name == L"js") block.codeLabel.text = L"JavaScript";
+                if (name == L"ts") block.codeLabel.text = L"TypeScript";
+                break;
+            default: break;
+        }
+        CodeLexer lexer(language);
         do {
             const auto& line = parsed[i++];
             const auto raw = source.substr(line.start, line.end - line.start);

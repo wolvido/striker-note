@@ -47,7 +47,10 @@ EditorView::Cell EditorView::layoutCell(const BlockText& text, float left, float
             format_.Get(), cell.width, 10000000.0f, cell.layout.GetAddressOf())))
         return cell;
     auto& layout = cell.layout;
-    if (monospace) layout->SetFontFamilyName(L"Consolas", {0, static_cast<UINT32>(text.text.size())});
+    if (monospace) {
+        layout->SetFontFamilyName(L"Consolas", {0, static_cast<UINT32>(text.text.size())});
+        layout->SetIncrementalTabStop(4 * fontSize * 0.55f);
+    }
     if (heading) {
         static constexpr float sizes[]{fontSize, 36, 28, 24, 21, 19, 17};
         const auto range = DWRITE_TEXT_RANGE{0, static_cast<UINT32>(text.text.size())};
@@ -86,10 +89,8 @@ std::vector<EditorView::Cell> EditorView::layoutCells(const Line& line) const {
     if (block->kind == Kind::rule) return {};
     const auto& data = block->rows[line.row].cells;
     if (block->kind == Kind::code) {
-        const bool editing = revealed_.contains(line.block);
-        if (!editing && block->closingFence && line.row + 1 == block->rows.size()) return {};
-        const auto& text = !editing && line.row == 0 ? block->codeLabel : data.front();
-        return {layoutCell(text, 13, layoutWidth_ - 26, 0, ColumnAlignment::left, true, true)};
+        if (compactFenceHeight(line)) return {};
+        return {layoutCell(data.front(), 13, layoutWidth_ - 26, 0, ColumnAlignment::left, true, true)};
     }
     std::vector<Cell> cells;
     cells.reserve(data.size());
@@ -123,8 +124,7 @@ std::vector<EditorView::Cell> EditorView::layoutCells(const Line& line) const {
 bool EditorView::rowNeedsMeasurement(const Line& line) const {
     if (const auto* block = blockOf(line)) {
         if (block->kind == Kind::code) {
-            if (hiddenClosingFence(line)) return false;
-            if (line.row == 0 && !revealed_.contains(line.block)) return true;
+            if (compactFenceHeight(line)) return false;
             const auto& text = block->rows[line.row].cells.front().text;
             return text.find(L'\t') != text.npos || text.size() * fontSize > layoutWidth_ - 26;
         }
@@ -134,10 +134,11 @@ bool EditorView::rowNeedsMeasurement(const Line& line) const {
         !fitsOneLine(std::wstring_view(text_).substr(line.start, line.end - line.start));
 }
 
-bool EditorView::hiddenClosingFence(const Line& line) const {
+float EditorView::compactFenceHeight(const Line& line) const {
     const auto* block = blockOf(line);
-    return block && block->kind == Kind::code && block->closingFence &&
-        line.row + 1 == block->rows.size() && !revealed_.contains(line.block);
+    if (!block || block->kind != Kind::code || revealed_.contains(line.block)) return 0;
+    if (line.row == 0) return 19;
+    return block->closingFence && line.row + 1 == block->rows.size() ? 8 : 0;
 }
 
 float EditorView::measureRow(const std::vector<Cell>& cells) const {
@@ -176,7 +177,8 @@ void EditorView::reflowWidth(bool visibleOnly) {
         if (i == anchor) limit = top + inset + page() + 2 * lineHeight;
         if (!visibleOnly || i <= anchor || top < limit) {
             measuredEnd_ = i + 1;
-            height = hiddenClosingFence(line) ? 8.0f : lineHeight;
+            height = compactFenceHeight(line);
+            if (!height) height = lineHeight;
             if (rowNeedsMeasurement(line)) {
                 auto cells = layoutCells(line);
                 height = measureRow(cells);
@@ -212,7 +214,7 @@ void EditorView::rebuildPreview() {
     };
     const auto append = [&](Line line, bool measure) {
         auto height = measure ? measureRow(layoutCells(line)) : lineHeight;
-        if (hiddenClosingFence(line)) height = 8;
+        if (const auto compact = compactFenceHeight(line)) height = compact;
         line.top = top;
         top += height;
         line.bottom = top;
@@ -280,15 +282,32 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
         case Kind::code: {
             const bool first = line.row == 0;
             const bool last = line.row + 1 == block->rows.size();
-            const auto background = theme.dark ? RGB(21, 25, 26) : RGB(239, 243, 246);
-            if (first || last) {
-                brush_->SetColor(color(background));
-                target_->PushAxisAlignedClip(D2D1::RectF(inset_, y, right, y + height),
-                                            D2D1_ANTIALIAS_MODE_ALIASED);
-                target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(inset_, y - (first ? 0 : 8),
-                    right, y + height + (last ? 0 : 8)), 8, 8), brush_.Get());
-                target_->PopAxisAlignedClip();
-            } else fill(inset_, y, right, y + height, background);
+            if (first && !revealed_.contains(line.block)) {
+                brush_->SetColor(color(theme.secondary));
+                const auto& label = block->codeLabel.text;
+                target_->DrawText(label.data(), static_cast<UINT32>(label.size()), codeLabelFormat_.Get(),
+                    D2D1::RectF(inset_ + 12, y + 3, right - 28, y + height), brush_.Get(),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                const auto x = right - 16;
+                target_->DrawRectangle(D2D1::RectF(x - 4, y + 7, x + 3, y + 14), brush_.Get());
+                target_->DrawLine({x - 2, y + 5}, {x + 5, y + 5}, brush_.Get());
+                target_->DrawLine({x + 5, y + 5}, {x + 5, y + 12}, brush_.Get());
+            } else if (!first && !(last && block->closingFence) && !cells.empty() && cells.front().layout) {
+                const auto& text = block->rows[line.row].cells.front().text;
+                unsigned column = 0, nextGuide = 4;
+                brush_->SetColor(color(theme.rule));
+                for (UINT32 i = 0; i < text.size() && (text[i] == L' ' || text[i] == L'\t'); ++i) {
+                    column += text[i] == L'\t' ? 4 - column % 4 : 1;
+                    if (column < nextGuide || i + 1 >= text.size()) continue;
+                    nextGuide += 4;
+                    float x = 0, unused = 0;
+                    DWRITE_HIT_TEST_METRICS metrics{};
+                    if (SUCCEEDED(cells.front().layout->HitTestTextPosition(i + 1, FALSE, &x, &unused, &metrics))) {
+                        x += inset_ + cells.front().left;
+                        target_->DrawLine({x - 1, y}, {x - 1, y + height}, brush_.Get(), 0.75f);
+                    }
+                }
+            }
             break;
         }
         case Kind::rule:
@@ -381,10 +400,12 @@ void EditorView::drawInlineCode(const Cell& cell, float y) {
 
 void EditorView::updateCodeColors() {
     // In CodeColor order. Keep each token legible on both code surfaces.
-    static constexpr COLORREF dark[]{RGB(206, 169, 250), RGB(162, 211, 144), RGB(248, 186, 134),
-                                     RGB(150, 168, 167), RGB(123, 209, 219)};
+    static constexpr COLORREF dark[]{RGB(245, 148, 200), RGB(78, 220, 146), RGB(248, 186, 134),
+                                     RGB(149, 155, 171), RGB(77, 219, 229), RGB(232, 221, 112),
+                                     RGB(249, 112, 125)};
     static constexpr COLORREF light[]{RGB(104, 48, 159), RGB(42, 107, 54), RGB(155, 71, 27),
-                                      RGB(82, 105, 105), RGB(17, 95, 119)};
+                                      RGB(82, 105, 105), RGB(17, 95, 119), RGB(117, 88, 14),
+                                      RGB(177, 38, 59)};
     for (std::size_t i = 0; i < syntaxBrushes_.size(); ++i)
         syntaxBrushes_[i]->SetColor(color(ui::colors().dark ? dark[i] : light[i]));
 }
@@ -428,5 +449,35 @@ bool EditorView::toggleAt(float x, float y) {
     needsLayout_ = true;
     ensureLayout();
     InvalidateRect(window_, nullptr, FALSE);
+    return true;
+}
+
+bool EditorView::copyCodeAt(float x, float y) {
+    if (!live_ || x < layoutWidth_ - 26 || x >= layoutWidth_ || lines_.empty() ||
+        y < 0 || y >= lines_.back().bottom) return false;
+    const auto& line = lines_[lineAt(y)];
+    const auto* block = blockOf(line);
+    if (!block || block->kind != Kind::code || line.row != 0 || !compactFenceHeight(line)) return false;
+    std::wstring code;
+    const auto end = block->rows.size() - (block->closingFence ? 1 : 0);
+    for (std::size_t row = 1; row < end; ++row) {
+        if (row > 1) code += L"\r\n";
+        code += block->rows[row].cells.front().text;
+    }
+    if (code.empty() || !OpenClipboard(window_)) return true;
+    const auto size = (code.size() + 1) * sizeof(wchar_t);
+    const auto memory = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (memory) {
+        if (auto* data = GlobalLock(memory)) {
+            CopyMemory(data, code.c_str(), size);
+            GlobalUnlock(memory);
+            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory)) {
+                CloseClipboard();
+                return true;
+            }
+        }
+        GlobalFree(memory);
+    }
+    CloseClipboard();
     return true;
 }

@@ -5,7 +5,7 @@
 #include <vector>
 
 enum class CodeLanguage { plain, csharp, cpp, javascript, python, css, json };
-enum class CodeColor : unsigned { keyword, string, number, comment, name, count };
+enum class CodeColor : unsigned { keyword, string, number, comment, name, type, operation, count };
 
 struct CodeToken {
     std::uint32_t start, length;

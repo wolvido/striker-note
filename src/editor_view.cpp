@@ -41,6 +41,10 @@ bool EditorView::attach(HWND parent, HWND buffer, HINSTANCE instance, MarkdownPr
         FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf())))
         return false;
     format_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lineHeight, 18.0f);
+    if (FAILED(write_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"",
+        codeLabelFormat_.GetAddressOf()))) return false;
+    codeLabelFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
     format_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     write_->CreateEllipsisTrimmingSign(format_.Get(), ellipsis_.GetAddressOf());
     WNDCLASSW type{};
@@ -356,9 +360,19 @@ void EditorView::paint() {
     const auto range = selection();
     const auto viewTop = static_cast<float>(offset_ / scale());
     if (!lines_.empty()) {
-        for (auto i = lineAt(viewTop); i < lines_.size() && lines_[i].top < viewTop + page(); ++i) {
+        const auto firstVisible = lineAt(viewTop);
+        for (auto i = firstVisible; i < lines_.size() && lines_[i].top < viewTop + page(); ++i) {
             const auto& line = lines_[i];
             const auto y = line.top - viewTop + topInset;
+            if (const auto* block = blockOf(line); block && block->kind == MarkdownBlock::Kind::code &&
+                (i == firstVisible || line.row == 0)) {
+                const auto first = i - line.row;
+                const auto top = lines_[first].top - viewTop + topInset;
+                const auto bottom = lines_[first + block->rows.size() - 1].bottom - viewTop + topInset;
+                brush_->SetColor(color(theme.dark ? RGB(13, 15, 16) : RGB(239, 243, 246)));
+                target_->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(inset_, top, inset_ + layoutWidth_, bottom), 8, 8), brush_.Get());
+            }
             const auto& cells = lineLayout(i);
             drawDecoration(line, cells, y);
             for (const auto& cell : cells) drawInlineCode(cell, y);
@@ -426,6 +440,45 @@ void EditorView::input(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     preferredX_ = -1;
     revealCaret();
+}
+
+bool EditorView::typeBacktick() {
+    if (!live_) return false;
+    ensureLayout();
+    const auto range = selection();
+    const auto position = range.cpMin;
+    const auto* block = lines_.empty() ? nullptr : blockOf(lines_[lineFor(position)]);
+    if (block && block->kind == MarkdownBlock::Kind::code) return false;
+    const std::wstring_view doc(text_);
+    const auto from = position > 0 ? doc.rfind(L'\r', position - 1) : doc.npos;
+    const auto start = from == doc.npos ? 0 : from + 1;
+    const auto prior = doc.substr(start, position - start);
+    const auto indent = prior.find_first_not_of(L' ');
+    std::wstring replacement;
+    long caret = position + 1;
+    if (range.cpMin != range.cpMax) {
+        const auto selected = doc.substr(position, range.cpMax - position);
+        if (selected.find_first_of(L"`\r") != selected.npos) return false;
+        replacement = L"`" + std::wstring(selected) + L"`";
+        caret = range.cpMax + 2;
+    } else if (indent <= 3 && prior.substr(indent) == L"``" &&
+               (static_cast<std::size_t>(position) == doc.size() || doc[position] == L'\r')) {
+        replacement = L"`\r" + std::wstring(indent, L' ') + L"```";
+    } else if (static_cast<std::size_t>(position) < doc.size() && doc[position] == L'`') {
+        select(caret, caret);
+        revealCaret();
+        return true;
+    } else {
+        if ((!prior.empty() && prior.back() == L'`') ||
+            (static_cast<std::size_t>(position) < doc.size() &&
+             (std::iswalnum(doc[position]) || doc[position] == L'_'))) return false;
+        replacement = L"``";
+    }
+    interrupt_();
+    SendMessageW(buffer_, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(replacement.c_str()));
+    select(caret, caret);
+    revealCaret();
+    return true;
 }
 
 void EditorView::keyboard(WPARAM key, LPARAM flags) {
@@ -640,6 +693,7 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_KEYDOWN: keyboard(wParam, lParam); return 0;
         case WM_CHAR:
+            if (wParam == L'`' && typeBacktick()) return 0;
             if ((wParam >= L' ' && wParam != 127) || wParam == L'\b' || wParam == L'\r' ||
                 wParam == L'\t') input(event, wParam, lParam);
             return 0;
@@ -657,7 +711,7 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             ensureLayout();
             const auto x = GET_X_LPARAM(lParam) / scale() - inset_;
             const auto y = GET_Y_LPARAM(lParam) / scale() - topInset + static_cast<float>(offset_ / scale());
-            if (event == WM_LBUTTONDOWN && toggleAt(x, y)) return 0;
+            if (event == WM_LBUTTONDOWN && (copyCodeAt(x, y) || toggleAt(x, y))) return 0;
             if (wParam & MK_CONTROL) {
                 if (follow_(hit(x, y))) return 0;
             }

@@ -59,6 +59,7 @@ std::vector<CodeToken> CodeLexer::line(std::wstring_view source) {
                                           static_cast<std::uint32_t>(end - start), tint});
     };
     const auto size = source.size();
+    bool csharpImport = false;
     for (std::size_t i = 0; i < size;) {
         const auto from = i;
         const auto ch = source[i];
@@ -111,14 +112,25 @@ std::vector<CodeToken> CodeLexer::line(std::wstring_view source) {
             while (i < size && (nameChar(source[i]) || (css && source[i] == L'-'))) ++i;
             const auto word = source.substr(from, i - from);
             const auto next = source.find_first_not_of(L" \t", i);
-            if (keyword(language_, word) || (css && ch == L'@')) add(from, i, CodeColor::keyword);
+            if (csharp && in(word, L"bool byte char decimal double dynamic float int long nint nuint object sbyte short string uint ulong ushort"))
+                add(from, i, CodeColor::type);
+            else if (keyword(language_, word) || (css && ch == L'@')) {
+                add(from, i, CodeColor::keyword);
+                if (csharp && word == L"using") csharpImport = true;
+            }
             else if (css && cssDepth_ && ch == L'#' && word.size() > 1)
                 add(from, i, CodeColor::number);
             else if (next != source.npos && (source[next] == L'(' || (css && cssDepth_ && source[next] == L':')))
                 add(from, i, CodeColor::name);
+            else if (csharp && (csharpImport || std::iswlower(ch) ||
+                (next != source.npos && source[next] == L'.') || (from && source[from - 1] == L'.')))
+                add(from, i, CodeColor::name);
         } else {
             if (css && ch == L'{') ++cssDepth_;
             if (css && ch == L'}' && cssDepth_) --cssDepth_;
+            if (csharp && ch == L';') csharpImport = false;
+            if (csharp && std::wstring_view(L"=+-*/%!<>|&^~?").find(ch) != source.npos)
+                add(i, i + 1, CodeColor::operation);
             ++i;
         }
     }

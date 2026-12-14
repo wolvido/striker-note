@@ -63,7 +63,7 @@ private:
     TextLayout makeLayout(const Line& line) const;
     bool fitsOneLine(std::wstring_view content) const;
     bool rowNeedsMeasurement(const Line& line) const;
-    bool hiddenClosingFence(const Line& line) const;
+    float compactFenceHeight(const Line& line) const;
     float measureRow(const std::vector<Cell>& cells) const;
     void reflowWidth(bool visibleOnly);
     bool visibleWidthLayoutIsStale() const;
@@ -81,6 +81,8 @@ private:
     static UINT32 displayPosition(const Cell& cell, const Line& line, long source);
     static long sourcePosition(const Cell& cell, const Line& line, UINT32 display);
     bool toggleAt(float x, float y);
+    bool copyCodeAt(float x, float y);
+    bool typeBacktick();
     std::size_t lineAt(float y) const;
     std::size_t lineFor(long position) const;
     long hit(float x, float y);
@@ -116,6 +118,7 @@ private:
     MarkdownPreview::Reveal revealed_;
     Microsoft::WRL::ComPtr<IDWriteFactory> write_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> codeLabelFormat_;
     Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis_;
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
