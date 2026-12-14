@@ -3,6 +3,14 @@ name: Windows release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (for example v0.10.0)
+        required: true
+        type: string
+
+concurrency: release-${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: write
@@ -12,6 +20,8 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
       - name: Build Windows x64
         shell: pwsh
         run: |
@@ -26,10 +36,11 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           $version = (Get-Content build/release/StrikerNote-update.txt).Split(' ')[0]
-          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "The tag must be v$version." }
-          gh release create $env:GITHUB_REF_NAME --verify-tag --draft --title "Striker Note $version" --generate-notes build/release/StrikerNoteSetup.exe build/release/StrikerNote-update.txt
+          if ($env:RELEASE_TAG -cne "v$version") { throw "The tag must be v$version." }
+          gh release create $env:RELEASE_TAG --verify-tag --draft --title "Striker Note $version" --generate-notes build/release/StrikerNoteSetup.exe build/release/StrikerNote-update.txt
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          gh release edit $env:GITHUB_REF_NAME --draft=false --latest
+          gh release edit $env:RELEASE_TAG --draft=false --latest
           exit $LASTEXITCODE
