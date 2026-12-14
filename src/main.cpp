@@ -59,6 +59,7 @@ constexpr UINT settingsId = 122;
 constexpr UINT updateCheckId = 123;
 constexpr UINT updateInstallId = 124;
 constexpr UINT updateAutoId = 125;
+constexpr UINT switchVaultId = 126;
 constexpr UINT appIconId = 201;
 constexpr UINT_PTR refreshTimer = 1;
 constexpr UINT_PTR frameTimer = 3;
@@ -290,6 +291,10 @@ public:
     ScrollRail treeRail;
     ScrollRail editorRail;
     WheelScroll wheel;
+    WheelScroll treeWheel;
+    int treeOffset = 0;
+    int treeTopRow = 0;
+    int treeShift = 0;
     HANDLE frameClock{};
     bool frameClockArmed = false;
     bool frameTimerArmed = false;
@@ -382,7 +387,7 @@ public:
         minimizeButton = control(L"BUTTON", L"Minimize", BS_OWNERDRAW, minimizeId);
         maximizeButton = control(L"BUTTON", L"Maximize", BS_OWNERDRAW, maximizeId);
         closeWindowButton = control(L"BUTTON", L"Close window", BS_OWNERDRAW, closeWindowId);
-        vaultName = control(L"STATIC", L"Vault", SS_LEFTNOWORDWRAP | SS_CENTERIMAGE | SS_ENDELLIPSIS);
+        vaultName = control(L"BUTTON", L"Switch vault", WS_TABSTOP | BS_OWNERDRAW, switchVaultId);
         treeViewport = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"",
             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0, 0, 0, 0, window, nullptr, instance, nullptr);
@@ -418,6 +423,10 @@ public:
             return false;
         SetWindowTheme(tree, L"Explorer", nullptr);
         SendMessageW(tree, TVM_SETEXTENDEDSTYLE, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+        treeRail.setPixelScroll([this](int offset) {
+            stopTreeWheel();
+            setTreeOffset(offset);
+        });
         setFonts();
         applyTheme(false);
         update();
@@ -523,8 +532,8 @@ public:
         const int tabLeft = view.sidebar ? left + px(3) : px(126);
         const int footer = height - view.footer;
         const int previewX = width - px(105);
-        const int settingsX = previewX - px(107);
-        const int themeX = view.sidebar ? view.sidebar - px(43) : settingsX - px(36);
+        const int themeX = view.sidebar ? view.sidebar - px(42) : previewX - px(36);
+        const int settingsX = themeX - px(32);
         const int treeWidth = std::max(0, view.sidebar - px(20));
         const int treeHeight = std::max(0, footer - top - px(8));
         const int railWidth = GetSystemMetricsForDpi(SM_CXVSCROLL, view.dpi);
@@ -532,7 +541,10 @@ public:
         RECT oldViewport{};
         GetClientRect(treeViewport, &oldViewport);
         const auto resizeTree = [&] {
-            SetWindowPos(tree, nullptr, 0, 0, treeWidth, treeHeight,
+            // The viewport clips the extra pixels needed for partial rows.
+            // Its top item stays native for keyboard navigation and accessibility.
+            SetWindowPos(tree, nullptr, 0, -treeShift, treeWidth,
+                         treeHeight + std::max(0, TreeView_GetItemHeight(tree) - 1),
                          SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW);
         };
         // The tree's system scrollbar always lies outside its parent's visible
@@ -581,19 +593,19 @@ public:
         place(closeWindowButton, captionLeft + 2 * captionWidth, px(6), captionWidth, px(34));
         place(tabStrip.window(), tabLeft, 0, std::max(0, captionLeft - tabLeft - px(8)), view.toolbar);
         if (view.sidebar) {
-            place(vaultName, px(18), footer, view.sidebar - px(64), view.footer);
+            place(vaultName, px(9), footer + px(2), settingsX - px(12), view.footer - px(4));
             place(treeViewport, px(10), top + px(3), viewportWidth, treeHeight);
             place(splitter.window(), view.sidebar - px(4), top,
                   px(8) + view.line, std::max(0, footer - top), SWP_SHOWWINDOW);
         }
         place(themeButton, themeX, footer + px(2), px(32), view.footer - px(4));
-        place(settingsButton, settingsX, footer + px(4), px(102), view.footer - px(8));
+        place(settingsButton, settingsX, footer + px(2), px(32), view.footer - px(4));
         place(previewButton, previewX, footer + px(4), px(94), view.footer - px(8));
         place(emptyState, left + px(20), top + bodyHeight / 2 - px(16),
               std::max(0, bodyWidth - px(40)), px(32),
               !current && !settingsSelected ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
         place(status, left + px(20), footer,
-              std::max(0, (view.sidebar ? settingsX : themeX) - left - px(28)), view.footer);
+              std::max(0, (view.sidebar ? previewX : settingsX) - left - px(28)), view.footer);
         const auto inset = px(EditorView::sideInset);
         const auto columnWidth = std::max(0, bodyWidth - 2 * inset);
         place(feedback, left + inset, top + px(current ? 89 : 32), columnWidth, px(48),
@@ -692,6 +704,7 @@ public:
     }
 
     void toggleSidebar() {
+        stopTreeWheel();
         sidebarVisible = !sidebarVisible;
         const auto show = sidebarVisible ? SW_SHOWNA : SW_HIDE;
         ShowWindow(treeViewport, show);
@@ -704,6 +717,7 @@ public:
     }
 
     void resizeSidebar(int x, bool commit) {
+        stopTreeWheel();
         const auto view = workspace();
         if (!view.dpi) return;
         const auto available = MulDiv(view.area.right, 96, view.dpi);
@@ -727,7 +741,7 @@ public:
     }
 
     void syncScrollbars() {
-        treeRail.update(sidebarVisible ? tree : nullptr);
+        syncTreeScroll();
         const auto edge = draggingSidebar ? std::optional<int>(workspace().area.right) : std::nullopt;
         editorRail.update(settingsSelected ? nullptr : editorView(), edge);
     }
@@ -743,7 +757,7 @@ public:
     }
 
     void stopFrameClockIfIdle() {
-        if (draggingSidebar || wheel.active()) return;
+        if (draggingSidebar || wheel.active() || treeWheel.active()) return;
         if (frameClockArmed) {
             CancelWaitableTimer(frameClock);
             frameClockArmed = false;
@@ -765,6 +779,100 @@ public:
             }
         }
         if (wheel.active()) stepWheel();
+        if (treeWheel.active()) {
+            double offset = 0;
+            const bool next = treeWheel.advanceView(offset);
+            setTreeOffset(static_cast<int>(offset + 0.5));
+            if (!next) stopFrameClockIfIdle();
+        }
+    }
+
+    struct TreeScroll {
+        int row, page, nativeTop, maximum;
+        RECT rail;
+    };
+
+    TreeScroll treeScrollInfo() const {
+        RECT area{};
+        GetClientRect(treeViewport, &area);
+        MapWindowPoints(treeViewport, window, reinterpret_cast<POINT*>(&area), 2);
+        const int page = area.bottom - area.top;
+        const int row = std::max(1, TreeView_GetItemHeight(tree));
+        SCROLLINFO scroll{sizeof(scroll), SIF_RANGE | SIF_PAGE | SIF_POS, 0, 0, 0, 0, 0};
+        const bool hasRange = GetScrollInfo(tree, SB_VERT, &scroll) && scroll.nPage != 0 &&
+                              TreeView_GetCount(tree) != 0;
+        const int maximum = hasRange ? std::max(0, (scroll.nMax + 1) * row - page) : 0;
+        area.left = area.right;
+        area.right += GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(tree));
+        return {row, page, scroll.nPos, maximum, area};
+    }
+
+    void stopTreeWheel() {
+        treeWheel.cancel();
+        stopFrameClockIfIdle();
+    }
+
+    void moveTreePixels(int shift) {
+        if (shift == treeShift) return;
+        treeShift = shift;
+        SetWindowPos(tree, nullptr, 0, -shift, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW);
+        InvalidateRect(tree, nullptr, FALSE);
+    }
+
+    void syncTreeScroll() {
+        const auto info = treeScrollInfo();
+        if (info.nativeTop != treeTopRow || treeOffset > info.maximum) {
+            stopTreeWheel();
+            treeTopRow = info.nativeTop;
+            treeOffset = std::clamp(treeTopRow * info.row, 0, info.maximum);
+            moveTreePixels(0);
+        }
+        treeRail.updatePixels(sidebarVisible ? tree : nullptr, info.rail, info.page, info.maximum, treeOffset);
+    }
+
+    void setTreeOffset(int offset) {
+        const auto info = treeScrollInfo();
+        offset = std::clamp(offset, 0, info.maximum);
+        const int index = offset / info.row;
+        auto item = static_cast<HTREEITEM>(nullptr);
+        if (index != info.nativeTop) {
+            item = TreeView_GetFirstVisible(tree);
+            int distance = index - info.nativeTop;
+            while (item && distance) {
+                item = distance > 0 ? TreeView_GetNextVisible(tree, item) : TreeView_GetPrevVisible(tree, item);
+                distance += distance > 0 ? -1 : 1;
+            }
+        }
+        // Apply the row change and the partial-row shift before painting.
+        // Otherwise the common control can copy pixels at the old offset.
+        if (item) {
+            SendMessageW(tree, WM_SETREDRAW, FALSE, 0);
+            TreeView_SelectSetFirstVisible(tree, item);
+        }
+        treeTopRow = treeScrollInfo().nativeTop;
+        const int base = treeTopRow * info.row;
+        const int shift = std::clamp(offset - base, 0, info.row - 1);
+        treeOffset = std::min(base + shift, info.maximum);
+        moveTreePixels(shift);
+        if (item) {
+            SendMessageW(tree, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(tree, nullptr, FALSE);
+        }
+        treeRail.updatePixels(tree, info.rail, info.page, info.maximum, treeOffset);
+        UpdateWindow(tree);
+    }
+
+    bool scrollTreeWheel(WPARAM movement) {
+        if (!sidebarVisible || (GET_KEYSTATE_WPARAM(movement) & (MK_CONTROL | MK_SHIFT))) return false;
+        syncTreeScroll();
+        const auto info = treeScrollInfo();
+        if (!treeWheel.start(GET_WHEEL_DELTA_WPARAM(movement), info.row, info.page, 0, info.maximum, treeOffset)) {
+            stopTreeWheel();
+            return false;
+        }
+        armFrameClock();
+        return true;
     }
 
     void stepWheel() {
@@ -794,7 +902,7 @@ public:
     }
 
     void armFrameClock() {
-        if (draggingSidebar || wheel.active()) {
+        if (draggingSidebar || wheel.active() || treeWheel.active()) {
             if (frameClockArmed || frameTimerArmed) return;
             if (frameClock) {
                 DWM_TIMING_INFO timing{};
@@ -827,12 +935,40 @@ public:
             case sidebarId: glyph = ui::Icon::sidebar; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
             case themeId: glyph = theme.dark ? ui::Icon::sun : ui::Icon::moon;
                           color = sidebarVisible ? theme.sidebar : theme.paper; break;
+            case settingsId: glyph = ui::Icon::settings; color = sidebarVisible ? theme.sidebar : theme.paper; break;
+            case switchVaultId: {
+                const auto dpi = GetDpiForWindow(window);
+                const int iconWidth = MulDiv(23, dpi, 96);
+                const auto& rect = item.rcItem;
+                ui::paintIconButton(item, dpi, ui::Icon::switchVault, theme.sidebar, iconWidth);
+                auto label = rect;
+                label.left += iconWidth;
+                label.right -= MulDiv(5, dpi, 96);
+                const auto saved = SaveDC(item.hDC);
+                SelectObject(item.hDC, headingFont);
+                SetTextColor(item.hDC, theme.text);
+                SetBkMode(item.hDC, TRANSPARENT);
+                const auto name = root.empty() ? L"Open vault" : root.filename().wstring().empty()
+                                  ? root.wstring() : root.filename().wstring();
+                DrawTextW(item.hDC, name.c_str(), -1, &label,
+                          DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                RestoreDC(item.hDC, saved);
+                return true;
+            }
             case minimizeId: glyph = ui::Icon::minimize; break;
             case maximizeId: glyph = IsZoomed(window) ? ui::Icon::restore : ui::Icon::maximize; break;
             case closeWindowId: glyph = ui::Icon::close; break;
             default: return false;
         }
-        ui::paintIconButton(item, GetDpiForWindow(window), glyph, color);
+        const auto dpi = GetDpiForWindow(window);
+        ui::paintIconButton(item, dpi, glyph, color);
+        if (item.CtlID == settingsId && updater.release) {
+            const int x = (item.rcItem.left + item.rcItem.right) / 2 + MulDiv(9, dpi, 96);
+            const int y = (item.rcItem.top + item.rcItem.bottom) / 2 - MulDiv(8, dpi, 96);
+            const int radius = std::max(1, MulDiv(2, dpi, 96));
+            ui::rounded(item.hDC, {x - radius, y - radius, x + radius + 1, y + radius + 1},
+                        theme.accent, radius);
+        }
         return true;
     }
 
@@ -916,7 +1052,8 @@ public:
         if (settingsOpen) labels.push_back({L"Settings", false});
         tabStrip.update(std::move(labels), settingsSelected ? tabs.size() : tabIndex());
         const auto vaultTitle = root.filename().wstring();
-        SetWindowTextW(vaultName, vaultTitle.empty() ? L"Vault" : vaultTitle.c_str());
+        SetWindowTextW(vaultName, root.empty() ? L"Open vault" :
+            (L"Switch vault. Current vault: " + (vaultTitle.empty() ? root.wstring() : vaultTitle)).c_str());
         EnableWindow(previewButton, current && !settingsSelected);
         if (!current) {
             SetWindowTextW(emptyState, root.empty() ? L"Open a vault to start writing."
@@ -985,7 +1122,8 @@ public:
             case State::downloadFailed: message = L"Couldn't download or verify the installer. Try again."; break;
         }
         SetWindowTextW(updateStatus, message.c_str());
-        SetWindowTextW(settingsButton, updater.release ? L"Settings •" : L"Settings");
+        SetWindowTextW(settingsButton, updater.release ? L"Settings (update available)" : L"Settings");
+        InvalidateRect(settingsButton, nullptr, FALSE);
         SetWindowTextW(updateInstall, updater.state == State::ready ? L"Install update" : L"Download update");
         EnableWindow(updateCheck, !updater.busy());
         EnableWindow(updateInstall, updater.release && !updater.busy());
@@ -1663,7 +1801,7 @@ public:
             item.hItem = parent;
             TreeView_SetItem(tree, &item);
         }
-        treeRail.update(sidebarVisible ? tree : nullptr);
+        syncTreeScroll();
         if (error) update(L"Could not list every file in this folder.", true);
     }
 
@@ -1675,6 +1813,9 @@ public:
         links.cancel();
         history.clear();
         stopWheel();
+        stopTreeWheel();
+        treeTopRow = treeOffset = 0;
+        moveTreePixels(0);
         current = nullptr;
         resetTitle();
         tabs.clear();
@@ -1703,6 +1844,13 @@ public:
         picker->SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
                            (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
         picker->SetTitle(folder ? L"Open a vault in Striker Note" : L"Open a note in a new tab");
+        if (folder && !root.empty()) {
+            IShellItem* currentFolder = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(root.c_str(), nullptr, IID_PPV_ARGS(&currentFolder)))) {
+                picker->SetFolder(currentFolder);
+                currentFolder->Release();
+            }
+        }
         if (!folder) {
             const COMDLG_FILTERSPEC filters[] = {{L"Markdown notes", L"*.md"}};
             picker->SetFileTypes(1, filters);
@@ -1731,7 +1879,7 @@ public:
 
     void chooseVault() {
         const auto selected = pickPath(true);
-        if (!selected.empty() && confirmCloseAll()) openRoot(selected);
+        if (!selected.empty() && !samePath(selected, root) && confirmCloseAll()) openRoot(selected);
     }
 
     void chooseNote() {
@@ -1762,7 +1910,8 @@ public:
             static_cast<std::size_t>(item.lParam) > treeEntries.size())
             return;
         const auto& entry = treeEntries[static_cast<std::size_t>(item.lParam - 1)];
-        if (!entry.folder && isMarkdown(entry.path)) visit(entry.path);
+        if (entry.folder) TreeView_Expand(tree, item.hItem, TVE_TOGGLE);
+        else if (isMarkdown(entry.path)) visit(entry.path);
     }
 
     void restore(int argc, wchar_t** argv) {
@@ -1873,7 +2022,18 @@ LRESULT CALLBACK treeProc(HWND tree, UINT message, WPARAM wParam, LPARAM lParam,
     if (message == WM_NCDESTROY) RemoveWindowSubclass(tree, treeProc, 1);
     // ScrollRail owns the appearance of the native scroll area.
     if (message == WM_NCPAINT) return 0;
+    if (message == WM_LBUTTONDBLCLK) return 0;
+    if (message == WM_MOUSEWHEEL && app.scrollTreeWheel(wParam)) return 0;
+    if (message == WM_LBUTTONDOWN || message == WM_KEYDOWN || message == WM_VSCROLL)
+        app.stopTreeWheel();
+    TVHITTESTINFO hit{};
+    if (message == WM_LBUTTONDOWN) {
+        hit.pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        TreeView_HitTest(tree, &hit);
+    }
     const auto result = DefSubclassProc(tree, message, wParam, lParam);
+    if (hit.hItem && !(hit.flags & TVHT_ONITEMBUTTON) && (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT)))
+        PostMessageW(app.window, openTreeNoteMessage, 0, reinterpret_cast<LPARAM>(hit.hItem));
     if (message == WM_PAINT || message == WM_SIZE ||
         message == WM_VSCROLL || message == WM_MOUSEWHEEL)
         app.queueScrollbars();
@@ -1979,7 +2139,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_COMMAND:
-            if (LOWORD(wParam) == openVaultId) app->chooseVault();
+            if (LOWORD(wParam) == openVaultId || LOWORD(wParam) == switchVaultId) app->chooseVault();
             else if (LOWORD(wParam) == searchId) app->toggleSearch();
             else if (LOWORD(wParam) == findId && !lParam) app->showFind();
             else if (LOWORD(wParam) == findId && HIWORD(wParam) == EN_CHANGE) app->refreshFind(true);
@@ -2041,14 +2201,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     const auto folder = app->treeEntries[static_cast<std::size_t>(item.lParam - 1)].path;
                     app->addChildren(item.hItem, folder);
                 }
-            } else if (notification->code == NM_CLICK) {
-                const auto click = GetMessagePos();
-                POINT point{GET_X_LPARAM(click), GET_Y_LPARAM(click)};
-                ScreenToClient(app->tree, &point);
-                TVHITTESTINFO hit{};
-                hit.pt = point;
-                if (TreeView_HitTest(app->tree, &hit) && (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT)))
-                    PostMessageW(window, openTreeNoteMessage, 0, reinterpret_cast<LPARAM>(hit.hItem));
             } else if (notification->code == TVN_KEYDOWN &&
                        reinterpret_cast<const NMTVKEYDOWN*>(lParam)->wVKey == VK_RETURN) {
                 app->openSelected();
@@ -2083,6 +2235,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         case WM_CLOSE:
             app->stopWheel();
+            app->stopTreeWheel();
             app->links.cancel();
             app->commitTitle(false);
             if (app->confirmCloseAll()) DestroyWindow(window);
@@ -2095,7 +2248,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 }
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(com)) return 1;
     const HMODULE richEdit = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -2147,7 +2300,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     auto** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     SetWindowPos(window, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    ShowWindow(window, show);
+    ShowWindow(window, SW_SHOWMAXIMIZED);
     app.restore(argc, argv);
     LocalFree(argv);
     PostMessageW(window, WM_TIMER, updateTimer, 0);

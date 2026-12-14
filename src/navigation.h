@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <functional>
 #include <optional>
+#include <utility>
 
 struct ScrollMotion {
     double from;
@@ -32,12 +33,16 @@ class ScrollRail {
 public:
     bool attach(HWND parent, HINSTANCE instance, bool sidebar);
     void update(HWND target, std::optional<int> rightEdge = {});
+    void setPixelScroll(std::function<void(int)> scroll) { pixelScroll_ = std::move(scroll); }
+    void updatePixels(HWND target, RECT area, int page, int maximum, int offset);
 
 private:
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     void paint() const;
     void click(LPARAM position);
     void clipTarget(const RECT* bar);
+    void position(const RECT& area, int top, int bottom, bool changedTarget = false);
+    void drag(int y);
     HWND window_ = nullptr;
     HWND target_ = nullptr;
     RECT area_{};
@@ -48,11 +53,14 @@ private:
     bool sidebar_ = false;
     bool shown_ = false;
     bool hover_ = false;
+    std::function<void(int)> pixelScroll_;
+    int page_{}, maximum_{}, offset_{}, grab_{};
 };
 
 class WheelScroll {
 public:
     bool start(HWND view, int delta, int lineHeight, double viewOffset);
+    bool start(int delta, int lineHeight, int page, int minimum, int maximum, double offset);
     const ScrollMotion& motion() const { return motion_; }
     bool advanceView(double& offset);
     void cancel() { active_ = false; }

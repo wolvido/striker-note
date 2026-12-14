@@ -142,8 +142,26 @@ void ScrollRail::update(HWND target, std::optional<int> rightEdge) {
     MapWindowPoints(nullptr, GetParent(window_), reinterpret_cast<POINT*>(&area), 2);
     if (rightEdge) OffsetRect(&area, *rightEdge - area.right, 0);
     const int top = info.xyThumbTop;
-    const int bottom = info.rgstate[3] & STATE_SYSTEM_UNAVAILABLE ? top : info.xyThumbBottom;
-    if (!shown_ || changedTarget || !EqualRect(&area_, &area)) {
+    position(area, top, info.rgstate[3] & STATE_SYSTEM_UNAVAILABLE ? top : info.xyThumbBottom, changedTarget);
+}
+
+void ScrollRail::updatePixels(HWND target, RECT area, int page, int maximum, int offset) {
+    target_ = target;
+    page_ = page;
+    maximum_ = maximum;
+    offset_ = offset;
+    if (!target || maximum <= 0 || page <= 0) {
+        if (shown_) ShowWindow(window_, SW_HIDE);
+        shown_ = false;
+        return;
+    }
+    const int size = std::clamp(MulDiv(page, page, page + maximum), std::min(page, 24), page);
+    const int top = MulDiv(offset, page - size, maximum);
+    position(area, top, top + size);
+}
+
+void ScrollRail::position(const RECT& area, int top, int bottom, bool changedTarget) {
+    if (!shown_ || !EqualRect(&area_, &area) || changedTarget) {
         area_ = area;
         SetWindowPos(window_, HWND_TOP, area.left, area.top,
                      area.right - area.left, area.bottom - area.top,
@@ -158,6 +176,11 @@ void ScrollRail::update(HWND target, std::optional<int> rightEdge) {
         thumbBottom_ = bottom;
         InvalidateRect(window_, &changed, FALSE);
     }
+}
+
+void ScrollRail::drag(int y) {
+    const int track = page_ - (thumbBottom_ - thumbTop_);
+    if (track > 0) pixelScroll_(MulDiv(std::clamp(y - grab_, 0, track), maximum_, track));
 }
 
 void ScrollRail::clipTarget(const RECT* bar) {
@@ -201,6 +224,15 @@ void ScrollRail::paint() const {
 void ScrollRail::click(LPARAM position) {
     if (!target_ || thumbBottom_ <= thumbTop_) return;
     POINT screen{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    if (pixelScroll_) {
+        if (screen.y < thumbTop_ || screen.y >= thumbBottom_)
+            pixelScroll_(offset_ + (screen.y < thumbTop_ ? -page_ : page_));
+        else {
+            grab_ = screen.y - thumbTop_;
+            SetCapture(window_);
+        }
+        return;
+    }
     if (screen.y < thumbTop_ || screen.y >= thumbBottom_) {
         SendMessageW(target_, WM_VSCROLL, screen.y < thumbTop_ ? SB_PAGEUP : SB_PAGEDOWN, 0);
         return;
@@ -219,6 +251,8 @@ LRESULT CALLBACK ScrollRail::windowProc(HWND window, UINT message, WPARAM wParam
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: rail->paint(); return 0;
         case WM_MOUSEMOVE:
+            if (rail->pixelScroll_ && GetCapture() == window)
+                rail->drag(GET_Y_LPARAM(lParam));
             if (!rail->hover_) {
                 rail->hover_ = true;
                 trackLeave(window);
@@ -230,6 +264,9 @@ LRESULT CALLBACK ScrollRail::windowProc(HWND window, UINT message, WPARAM wParam
             InvalidateRect(window, nullptr, FALSE);
             return 0;
         case WM_LBUTTONDOWN: rail->click(lParam); return 0;
+        case WM_LBUTTONUP:
+            if (GetCapture() == window) ReleaseCapture();
+            return 0;
         case WM_MOUSEWHEEL:
             return rail->target_ ? SendMessageW(rail->target_, message, wParam, lParam) : 0;
     }
@@ -246,6 +283,13 @@ LARGE_INTEGER wheelTime() {
 } // namespace
 
 bool WheelScroll::start(HWND view, int delta, int lineHeight, double viewOffset) {
+    SCROLLINFO scroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE, 0, 0, 0, 0, 0};
+    if (!GetScrollInfo(view, SB_VERT, &scroll)) return false;
+    const auto maximum = std::max(scroll.nMin, scroll.nMax - static_cast<int>(scroll.nPage) + 1);
+    return start(delta, lineHeight, static_cast<int>(scroll.nPage), scroll.nMin, maximum, viewOffset);
+}
+
+bool WheelScroll::start(int delta, int lineHeight, int page, int minimum, int maximum, double viewOffset) {
     UINT lines = 3;
     BOOL animation = TRUE;
     SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
@@ -253,11 +297,8 @@ bool WheelScroll::start(HWND view, int delta, int lineHeight, double viewOffset)
     if (!animation) return false;
     if (!lines || !delta) return true;
 
-    SCROLLINFO scroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS, 0, 0, 0, 0, 0};
-    if (!GetScrollInfo(view, SB_VERT, &scroll)) return false;
-    const auto maximum = std::max(scroll.nMin, scroll.nMax - static_cast<int>(scroll.nPage) + 1);
-    if (maximum <= scroll.nMin) return false;
-    const double step = lines == WHEEL_PAGESCROLL ? std::max(lineHeight, static_cast<int>(scroll.nPage) - lineHeight)
+    if (maximum <= minimum) return false;
+    const double step = lines == WHEEL_PAGESCROLL ? std::max(lineHeight, page - lineHeight)
                                                  : lines * static_cast<double>(lineHeight);
     const auto now = wheelTime();
     const auto t = active_ ? progress(now) : 1.0;
@@ -266,7 +307,7 @@ bool WheelScroll::start(HWND view, int delta, int lineHeight, double viewOffset)
         (motion_.to - motion_.from) * 6 * t * (1 - t) / motion_.milliseconds +
         motion_.initialSpeed * (1 - t) * (1 - 3 * t) : 0;
     const auto to = std::clamp((active_ ? motion_.to : from) - delta * step / WHEEL_DELTA,
-                               static_cast<double>(scroll.nMin), static_cast<double>(maximum));
+                               static_cast<double>(minimum), static_cast<double>(maximum));
     const auto distance = to - from;
     // Give a fresh gesture more time. Rapid input carries speed into a
     // shorter transition so queued wheel ticks don't feel sluggish.

@@ -6,14 +6,13 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 
 ## Use
 
-- Open **Settings** in the footer to see your version and check for updates. By default, Striker Note checks GitHub at most once every 24 hours while the app is open. Choose **Download update** to see download progress, then **Install update** to open the setup wizard.
-
-- Open a vault folder with **Ctrl+O**. Click a Markdown file once to open its tab, or select it and press **Enter**.
+- Open **Settings** using the gear beside the theme button. By default, Striker Note checks GitHub at most once every 24 hours while the app is open. Choose **Download update** to see download progress, then **Install update** to open the setup wizard.
+- Click the vault name at the bottom left or press **Ctrl+O** to choose a vault. Click a folder once to expand or collapse it. Click a Markdown file once to open its tab, or select it and press **Enter**.
 - Select a tab to switch notes, or use **Ctrl+Tab** and **Ctrl+Shift+Tab**. Close a tab with its **×** or **Ctrl+W**. Use **+** or **Ctrl+Shift+O** to open an existing note. Unsaved changes and undo stay with each open tab.
 - Use **Ctrl+P** or the magnifying glass to search the vault. Type part of a title, a slightly misspelled title, or words you remember from the note. Results show a matching passage and its location. Use **↑** and **↓** to browse, **Enter** to open the selected result, and **Esc** to close search. An empty query shows recently opened notes.
 - Use **Ctrl+F** to find text in the current note. **Enter** and **Shift+Enter** cycle through matches, and **Esc** closes the search bar.
 - The sidebar button or **Ctrl+Shift+B** toggles the file list. Light is the default. Use the sun or moon button in the footer to switch themes. Striker remembers the selected theme and reopens the last active note on launch.
-- Drag the divider beside the file list to resize the sidebar. Striker remembers its width. The sidebar and editor have matching scrollbar thumbs, and Source and Live Preview use the same smooth scrolling view when Windows animations are enabled.
+- Drag the divider beside the file list to resize the sidebar. Striker remembers its width. The file tree and both editor modes use animated wheel scrolling when Windows animations are enabled.
 - Striker Note saves edits to the original UTF-8 file after a brief pause. **Ctrl+S** saves immediately.
 - Edit the title above the note and press **Enter** to rename its Markdown file. **Esc** cancels the title edit. Striker Note remembers the last vault and note in your Windows user settings.
 - Use **Ctrl+E** to switch between Live Preview and Source. Live Preview formats ATX headings, basic emphasis, and inline code. Move the caret onto a line to reveal its Markdown. Copy and save use the underlying Markdown.

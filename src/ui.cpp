@@ -131,6 +131,18 @@ void drawIcon(HDC dc, RECT rect, UINT dpi, Icon icon, COLORREF tint) {
                     point(-4, -5), point(0, -6), point(-1, -3), point(0, 0), point(2, 2),
                     point(5, 3)});
             break;
+        case Icon::settings:
+            stroke({point(-2, -7), point(2, -7), point(3, -5), point(5, -5), point(7, -3),
+                    point(6, -1), point(6, 1), point(7, 3), point(5, 5), point(3, 5),
+                    point(2, 7), point(-2, 7), point(-3, 5), point(-5, 5), point(-7, 3),
+                    point(-6, 1), point(-6, -1), point(-7, -3), point(-5, -5), point(-3, -5),
+                    point(-2, -7)});
+            circle(2);
+            break;
+        case Icon::switchVault:
+            stroke({point(-3, -2), point(0, -5), point(3, -2)});
+            stroke({point(-3, 2), point(0, 5), point(3, 2)});
+            break;
         case Icon::minimize: stroke({point(-5, 1), point(6, 1)}); break;
         case Icon::maximize: square(-5, -5, 5, 5); break;
         case Icon::restore:
@@ -145,7 +157,8 @@ void drawIcon(HDC dc, RECT rect, UINT dpi, Icon icon, COLORREF tint) {
     RestoreDC(dc, saved);
 }
 
-void paintIconButton(const DRAWITEMSTRUCT& item, UINT dpi, Icon icon, COLORREF background) {
+void paintIconButton(const DRAWITEMSTRUCT& item, UINT dpi, Icon icon, COLORREF background,
+                     int iconWidth) {
     const auto& theme = colors();
     fill(item.hDC, item.rcItem, background);
     POINT cursor{};
@@ -163,7 +176,9 @@ void paintIconButton(const DRAWITEMSTRUCT& item, UINT dpi, Icon icon, COLORREF b
                 pressed ? theme.selection : theme.hover, MulDiv(4, dpi, 96));
         ink = icon == Icon::close && hover ? RGB(255, 255, 255) : theme.text;
     }
-    drawIcon(item.hDC, item.rcItem, dpi, icon, ink);
+    auto iconArea = item.rcItem;
+    if (iconWidth) iconArea.right = iconArea.left + iconWidth;
+    drawIcon(item.hDC, iconArea, dpi, icon, ink);
 }
 
 HIMAGELIST createVaultIcons(UINT dpi) {

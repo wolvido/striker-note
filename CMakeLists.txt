@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StrikerNote VERSION 0.10.0 LANGUAGES CXX RC)
+project(StrikerNote VERSION 0.10.1 LANGUAGES CXX RC)
 
 configure_file(src/version.h.in generated/version.h @ONLY)
 configure_file(src/striker.manifest.in generated/striker.manifest @ONLY)
