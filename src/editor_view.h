@@ -1,0 +1,140 @@
+#pragma once
+
+#include <windows.h>
+#include <richedit.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <functional>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "preview.h"
+
+class EditorView {
+public:
+    static constexpr int sideInset = 32;
+    bool attach(HWND parent, HWND buffer, HINSTANCE instance, MarkdownPreview& preview,
+                std::function<bool(WPARAM)> wheel, std::function<void()> interrupt,
+                std::function<bool(long)> follow, std::function<void()> rail);
+    ~EditorView();
+    HWND window() const { return window_; }
+    void textChanged();
+    void selectionChanged();
+    void setLivePreview(bool enabled);
+    void setViewportWidth(std::optional<int> pixels);
+    void setOffset(double value);
+    double offset() const { return offset_; }
+    void ensureLayout();
+
+private:
+    static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT message(UINT message, WPARAM wParam, LPARAM lParam);
+    using TextLayout = Microsoft::WRL::ComPtr<IDWriteTextLayout>;
+    struct Line {
+        long start;
+        long end;
+        float top;
+        float bottom;
+        std::size_t block = std::wstring::npos;
+        std::size_t row = 0;
+        int heading = 0;
+        std::optional<BlockText> formatted;
+    };
+    struct Cell {
+        TextLayout layout;
+        const BlockText* content = nullptr;
+        float left = 0;
+        float width = 0;
+    };
+    struct Caret {
+        float x;
+        float y;
+        float height;
+    };
+
+    void paint();
+    bool createTarget();
+    TextLayout makeLayout(const Line& line) const;
+    bool fitsOneLine(std::wstring_view content) const;
+    bool rowNeedsMeasurement(const Line& line) const;
+    float measureRow(const std::vector<Cell>& cells) const;
+    void reflowWidth(bool visibleOnly);
+    bool visibleWidthLayoutIsStale() const;
+    const std::vector<Cell>& lineLayout(std::size_t index);
+    std::vector<Cell> layoutCells(const Line& line) const;
+    Cell layoutCell(const BlockText& text, float left, float width, int heading,
+                    ColumnAlignment align, bool wrap) const;
+    void rebuildPreview();
+    void drawDecoration(const Line& line, const std::vector<Cell>& cells, float y);
+    void drawCell(const Cell& cell, float y, COLORREF tint);
+    COLORREF textColor(const Line& line) const;
+    const MarkdownBlock* blockOf(const Line& line) const;
+    static UINT32 displayPosition(const Cell& cell, const Line& line, long source);
+    static long sourcePosition(const Cell& cell, const Line& line, UINT32 display);
+    bool toggleAt(float x, float y);
+    std::size_t lineAt(float y) const;
+    std::size_t lineFor(long position) const;
+    long hit(float x, float y);
+    Caret caretAt(long position);
+    CHARRANGE selection() const;
+    long caretPosition() const;
+    void select(long anchor, long position);
+    void revealCaret();
+    void keyboard(WPARAM key, LPARAM flags);
+    void input(UINT message, WPARAM wParam, LPARAM lParam);
+    void updateRail();
+    void pointer(LPARAM position, bool extend, bool word);
+    void contextMenu(LPARAM position);
+    void imeResult(LPARAM flags);
+    float scale() const { return dpi_ / 96.0f; }
+    float viewportWidth() const { return viewportPixels_ ? *viewportPixels_ / scale() : width_; }
+    float page() const { return std::max(0.0f, height_ - topInset - bottomInset); }
+
+    static constexpr float fontSize = 17.0f;
+    static constexpr float lineHeight = 24.0f;
+    static constexpr float topInset = 7.0f;
+    static constexpr float bottomInset = 12.0f;
+    HWND window_{};
+    HWND buffer_{};
+    std::function<bool(WPARAM)> wheel_;
+    std::function<void()> interrupt_;
+    std::function<bool(long)> follow_;
+    std::function<void()> rail_;
+    std::wstring text_;
+    std::vector<Line> lines_;
+    std::unordered_map<std::size_t, std::vector<Cell>> layouts_;
+    MarkdownPreview* preview_{};
+    MarkdownPreview::Reveal revealed_;
+    Microsoft::WRL::ComPtr<IDWriteFactory> write_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> format_;
+    Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis_;
+    Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
+    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> linkBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> codeBrush_;
+    float width_ = 0;
+    std::optional<int> viewportPixels_;
+    float height_ = 0;
+    static constexpr float inset_ = sideInset;
+    float layoutWidth_ = 1;
+    unsigned dpi_ = 96;
+    double offset_ = 0;
+    long anchor_ = 0;
+    long caret_ = 0;
+    float preferredX_ = -1;
+    bool needsText_ = true;
+    bool needsLayout_ = true;
+    bool needsSelection_ = false;
+    bool partialWidthLayout_ = false;
+    std::size_t measuredFirst_ = 0;
+    std::size_t measuredEnd_ = 0;
+    bool live_ = false;
+    bool dragging_ = false;
+    bool caretOn_ = true;
+};

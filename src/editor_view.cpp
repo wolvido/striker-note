@@ -1,0 +1,731 @@
+#include "editor_view.h"
+
+#include "preview.h"
+#include "ui.h"
+
+#include <windowsx.h>
+#include <imm.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cwctype>
+#include <stdexcept>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+constexpr wchar_t editorClass[] = L"StrikerNote.Editor";
+constexpr UINT_PTR caretTimer = 1;
+constexpr UINT_PTR dragTimer = 2;
+
+D2D1_COLOR_F color(COLORREF value) {
+    return D2D1::ColorF(GetRValue(value) / 255.0f, GetGValue(value) / 255.0f,
+                       GetBValue(value) / 255.0f);
+}
+}
+
+bool EditorView::attach(HWND parent, HWND buffer, HINSTANCE instance, MarkdownPreview& preview,
+                        std::function<bool(WPARAM)> wheel, std::function<void()> interrupt,
+                        std::function<bool(long)> follow, std::function<void()> rail) {
+    buffer_ = buffer;
+    preview_ = &preview;
+    wheel_ = std::move(wheel);
+    interrupt_ = std::move(interrupt);
+    follow_ = std::move(follow);
+    rail_ = std::move(rail);
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                  reinterpret_cast<IUnknown**>(write_.GetAddressOf()))) ||
+        FAILED(write_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSize, L"",
+            format_.GetAddressOf())) ||
+        FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf())))
+        return false;
+    format_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lineHeight, 18.0f);
+    format_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    write_->CreateEllipsisTrimmingSign(format_.Get(), ellipsis_.GetAddressOf());
+    WNDCLASSW type{};
+    type.style = CS_DBLCLKS;
+    type.lpfnWndProc = windowProc;
+    type.lpszClassName = editorClass;
+    type.hInstance = instance;
+    type.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
+    if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    window_ = CreateWindowExW(0, editorClass, L"Markdown editor", WS_CHILD | WS_CLIPSIBLINGS |
+                             WS_TABSTOP | WS_VSCROLL, 0, 0, 0, 0, parent, nullptr, instance, this);
+    return window_ != nullptr;
+}
+
+EditorView::~EditorView() {
+    if (window_) DestroyWindow(window_);
+}
+
+void EditorView::textChanged() {
+    needsText_ = true;
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+void EditorView::selectionChanged() {
+    caretOn_ = true;
+    needsSelection_ = live_;
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+EditorView::TextLayout EditorView::makeLayout(const Line& line) const {
+    TextLayout layout;
+    write_->CreateTextLayout(text_.data() + line.start, static_cast<UINT32>(line.end - line.start),
+                             format_.Get(), layoutWidth_, 10000000.0f, layout.GetAddressOf());
+    return layout;
+}
+
+void EditorView::setViewportWidth(std::optional<int> pixels) {
+    const auto before = viewportWidth();
+    const bool wasResizing = viewportPixels_.has_value();
+    viewportPixels_ = pixels;
+    if (viewportWidth() == before && (!wasResizing || viewportPixels_)) return;
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+bool EditorView::fitsOneLine(std::wstring_view content) const {
+    return content.find(L'\t') == content.npos &&
+        (content.size() * fontSize * 2 <= layoutWidth_ ||
+         (content.size() * fontSize <= layoutWidth_ && std::ranges::all_of(content,
+              [](wchar_t value) { return value >= L' ' && value <= L'~'; })));
+}
+
+void EditorView::ensureLayout() {
+    const auto contentWidth = std::max(1.0f, viewportWidth() - 2 * inset_);
+    const bool widthChanged = contentWidth != layoutWidth_;
+    const bool completeWidths = partialWidthLayout_ && !viewportPixels_;
+    const bool needsVisibleWidths = visibleWidthLayoutIsStale();
+    if (!needsText_ && !needsLayout_ && !needsSelection_ && !widthChanged &&
+        !completeWidths && !needsVisibleWidths) return;
+    const bool textChanged = needsText_;
+    std::size_t sharedPrefix = 0;
+    std::size_t sharedSuffix = 0;
+    const std::size_t previousLength = text_.size();
+    if (needsText_) {
+        std::wstring updated;
+        try {
+            updated = richEditText(buffer_, false);
+        } catch (const std::runtime_error&) {
+            return;
+        }
+        if (!live_ && !needsLayout_ && !widthChanged) {
+            const auto common = std::min(text_.size(), updated.size());
+            while (sharedPrefix < common && text_[sharedPrefix] == updated[sharedPrefix])
+                ++sharedPrefix;
+            while (sharedSuffix < common - sharedPrefix &&
+                   text_[text_.size() - sharedSuffix - 1] == updated[updated.size() - sharedSuffix - 1])
+                ++sharedSuffix;
+        }
+        text_ = std::move(updated);
+        needsText_ = false;
+    }
+    if (live_) {
+        if (textChanged || needsLayout_) preview_->update(text_);
+        const auto revealed = preview_->reveal(selection());
+        const bool changed = needsLayout_ || textChanged || revealed != revealed_;
+        revealed_ = revealed;
+        needsSelection_ = false;
+        needsLayout_ = false;
+        layoutWidth_ = contentWidth;
+        if (changed) {
+            rebuildPreview();
+            partialWidthLayout_ = false;
+            updateRail();
+        } else if (widthChanged || completeWidths || needsVisibleWidths) {
+            reflowWidth(viewportPixels_.has_value());
+        }
+        return;
+    }
+    if (!textChanged && !needsLayout_) {
+        layoutWidth_ = contentWidth;
+        reflowWidth(viewportPixels_.has_value());
+        return;
+    }
+    const bool preserveAnchor = needsLayout_ && !textChanged && !lines_.empty();
+    const auto viewTop = static_cast<float>(offset_ / scale());
+    const auto anchor = preserveAnchor ? lines_[lineAt(viewTop)].start : 0;
+    const auto anchorInset = preserveAnchor ? viewTop - lines_[lineAt(viewTop)].top : 0;
+    needsLayout_ = false;
+    layoutWidth_ = contentWidth;
+    partialWidthLayout_ = false;
+    const auto previous = std::move(lines_);
+    lines_ = {};
+    lines_.reserve(previous.size());
+    std::size_t retained = 0;
+    float top = 0;
+    for (std::size_t start = 0;;) {
+        const auto separator = text_.find(L'\r', start);
+        const auto end = separator == std::wstring::npos ? text_.size() : separator;
+        Line line{static_cast<long>(start), static_cast<long>(end), top, top + lineHeight,
+                  std::wstring::npos, 0, 0, {}};
+        // Measure paragraphs that might wrap. Short lines use the same fixed line height.
+        const auto suffixStart = text_.size() - sharedSuffix;
+        const auto index = lines_.size();
+        if (end < sharedPrefix && index < previous.size() &&
+            previous[index].start == line.start && previous[index].end == line.end) {
+            line.bottom = top + previous[index].bottom - previous[index].top;
+            retained = index + 1;
+        } else {
+            const auto content = std::wstring_view(text_).substr(start, end - start);
+            if (!fitsOneLine(content)) {
+                const auto oldStart = start >= suffixStart && sharedSuffix ?
+                    static_cast<long>(previousLength - (text_.size() - start)) : -1;
+                const auto old = std::ranges::lower_bound(previous, oldStart, {}, &Line::start);
+                if (old != previous.end() && old->start == oldStart && old->end - old->start ==
+                    static_cast<long>(end - start)) {
+                    line.bottom = top + old->bottom - old->top;
+                } else if (const auto layout = makeLayout(line)) {
+                    DWRITE_TEXT_METRICS metrics{};
+                    if (SUCCEEDED(layout->GetMetrics(&metrics)))
+                        line.bottom = top + lineHeight * metrics.lineCount;
+                }
+            }
+        }
+        lines_.push_back(line);
+        top = line.bottom;
+        if (separator == std::wstring::npos) break;
+        start = separator + 1;
+    }
+    std::erase_if(layouts_, [retained](const auto& entry) { return entry.first >= retained; });
+    if (preserveAnchor) {
+        const auto& line = lines_[lineFor(anchor)];
+        setOffset((line.top + std::min(anchorInset, line.bottom - line.top)) * scale());
+    } else {
+        setOffset(offset_);
+    }
+    updateRail();
+}
+
+const std::vector<EditorView::Cell>& EditorView::lineLayout(std::size_t index) {
+    auto found = layouts_.find(index);
+    if (found != layouts_.end()) return found->second;
+    if (layouts_.size() >= 512) layouts_.clear();
+    return layouts_.try_emplace(index, layoutCells(lines_[index])).first->second;
+}
+
+std::size_t EditorView::lineAt(float y) const {
+    const auto line = std::ranges::upper_bound(lines_, y, {}, &Line::bottom);
+    return std::min(static_cast<std::size_t>(line - lines_.begin()), lines_.size() - 1);
+}
+
+std::size_t EditorView::lineFor(long position) const {
+    const auto line = std::ranges::upper_bound(lines_, position, {}, &Line::start);
+    return line == lines_.begin() ? 0 : static_cast<std::size_t>(line - lines_.begin() - 1);
+}
+
+long EditorView::hit(float x, float y) {
+    if (lines_.empty()) return 0;
+    if (y >= lines_.back().bottom) return lines_.back().end;
+    const auto index = lineAt(y);
+    const auto& line = lines_[index];
+    const auto& cells = lineLayout(index);
+    if (cells.empty()) return line.start;
+    auto cell = std::ranges::find_if(cells, [x](const auto& value) { return x < value.left + value.width; });
+    if (cell == cells.end()) --cell;
+    BOOL trailing = FALSE;
+    BOOL inside = FALSE;
+    DWRITE_HIT_TEST_METRICS metrics{};
+    if (!cell->layout || FAILED(cell->layout->HitTestPoint(x - cell->left, std::max(0.0f, y - line.top),
+                                               &trailing, &inside, &metrics)))
+        return line.start;
+    return sourcePosition(*cell, line, metrics.textPosition + (trailing ? metrics.length : 0));
+}
+
+EditorView::Caret EditorView::caretAt(long position) {
+    if (lines_.empty()) return {0, 0, lineHeight};
+    const auto index = lineFor(position);
+    const auto& line = lines_[index];
+    float x = 0;
+    float y = 0;
+    DWRITE_HIT_TEST_METRICS metrics{};
+    const auto& cells = lineLayout(index);
+    if (!cells.empty()) {
+        auto cell = std::ranges::find_if(cells, [position](const auto& value) {
+            return !value.content || (!value.content->sourcePositions.empty() &&
+                   position <= value.content->sourcePositions.back() + 1);
+        });
+        if (cell == cells.end()) --cell;
+        const auto length = cell->content ? cell->content->text.size() :
+                            static_cast<std::size_t>(line.end - line.start);
+        const auto relative = displayPosition(*cell, line, position);
+        const bool atEnd = length && relative >= length;
+        if (cell->layout && length)
+            cell->layout->HitTestTextPosition(relative - (atEnd ? 1 : 0), atEnd, &x, &y, &metrics);
+        x += cell->left;
+    }
+    return {x, y + line.top, metrics.height > 0 ? metrics.height : lineHeight};
+}
+
+CHARRANGE EditorView::selection() const {
+    CHARRANGE range{};
+    SendMessageW(buffer_, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&range));
+    return range;
+}
+
+long EditorView::caretPosition() const {
+    const auto range = selection();
+    return caret_ == range.cpMin ? range.cpMin : range.cpMax;
+}
+
+void EditorView::select(long anchor, long position) {
+    anchor_ = anchor;
+    caret_ = position;
+    SendMessageW(buffer_, EM_SETSEL, static_cast<WPARAM>(anchor), position);
+    selectionChanged();
+}
+
+void EditorView::setOffset(double value) {
+    const auto view = std::max(1.0f, std::floor(page() * scale()));
+    const double limit = lines_.empty() ? 0 :
+        std::max(0.0f, std::ceil(lines_.back().bottom * scale()) - view);
+    const auto next = std::clamp(value, 0.0, limit);
+    if (next == offset_) return;
+    offset_ = next;
+    SCROLLINFO position{sizeof(SCROLLINFO), SIF_POS, 0, 0, 0,
+                        static_cast<int>(std::lround(offset_)), 0};
+    SetScrollInfo(window_, SB_VERT, &position, FALSE);
+    rail_();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void EditorView::updateRail() {
+    const auto view = static_cast<UINT>(std::max(1.0f, std::floor(page() * scale())));
+    const auto content = lines_.empty() ? 0 : static_cast<int>(std::ceil(lines_.back().bottom * scale()));
+    SCROLLINFO scroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+                      0, std::max(0, content - 1), view, static_cast<int>(std::lround(offset_)), 0};
+    SetScrollInfo(window_, SB_VERT, &scroll, FALSE);
+    rail_();
+}
+
+void EditorView::revealCaret() {
+    ensureLayout();
+    const auto caret = caretAt(caretPosition());
+    const auto y = offset_ / scale();
+    if (caret.y < y) setOffset(caret.y * scale());
+    else if (caret.y + caret.height > y + page())
+        setOffset((caret.y + caret.height - page()) * scale());
+    selectionChanged();
+}
+
+bool EditorView::createTarget() {
+    if (target_) return true;
+    RECT area{};
+    GetClientRect(window_, &area);
+    if (area.right <= 0 || area.bottom <= 0) return false;
+    const auto options = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE),
+        static_cast<float>(dpi_), static_cast<float>(dpi_));
+    if (FAILED(d2d_->CreateHwndRenderTarget(options,
+            D2D1::HwndRenderTargetProperties(window_, D2D1::SizeU(area.right, area.bottom)),
+            target_.GetAddressOf()))) return false;
+    if (FAILED(target_->CreateSolidColorBrush(color(ui::colors().text), brush_.ReleaseAndGetAddressOf())) ||
+        FAILED(target_->CreateSolidColorBrush(color(ui::colors().accent), linkBrush_.ReleaseAndGetAddressOf())) ||
+        FAILED(target_->CreateSolidColorBrush(color(ui::colors().code), codeBrush_.ReleaseAndGetAddressOf()))) {
+        target_.Reset();
+        return false;
+    }
+    target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    return true;
+}
+
+void EditorView::paint() {
+    PAINTSTRUCT state{};
+    const auto dc = BeginPaint(window_, &state);
+    ensureLayout();
+    const auto& theme = ui::colors();
+    if (!createTarget()) {
+        ui::fill(dc, state.rcPaint, theme.paper);
+        EndPaint(window_, &state);
+        return;
+    }
+    target_->BeginDraw();
+    target_->Clear(color(theme.paper));
+    linkBrush_->SetColor(color(theme.accent));
+    codeBrush_->SetColor(color(theme.code));
+    target_->PushAxisAlignedClip(D2D1::RectF(0, topInset, viewportWidth(), topInset + page()),
+                                 D2D1_ANTIALIAS_MODE_ALIASED);
+    const auto range = selection();
+    const auto viewTop = static_cast<float>(offset_ / scale());
+    if (!lines_.empty()) {
+        for (auto i = lineAt(viewTop); i < lines_.size() && lines_[i].top < viewTop + page(); ++i) {
+            const auto& line = lines_[i];
+            const auto y = line.top - viewTop + topInset;
+            const auto& cells = lineLayout(i);
+            drawDecoration(line, cells, y);
+            const long start = std::max(range.cpMin, line.start);
+            const long end = std::min(range.cpMax, line.end);
+            for (const auto& cell : cells) {
+                if (!cell.layout) continue;
+                const auto first = displayPosition(cell, line, start);
+                const auto last = displayPosition(cell, line, end);
+                if (start >= end || first >= last) continue;
+                UINT32 count = 0;
+                cell.layout->HitTestTextRange(first, last-first, inset_+cell.left, y, nullptr, 0, &count);
+                if (count) {
+                    std::vector<DWRITE_HIT_TEST_METRICS> boxes(count);
+                    if (SUCCEEDED(cell.layout->HitTestTextRange(first, last-first, inset_+cell.left, y,
+                                                           boxes.data(), count, &count))) {
+                        brush_->SetColor(color(theme.selection));
+                        for (const auto& box : boxes)
+                            target_->FillRectangle(D2D1::RectF(box.left, box.top, box.left + box.width,
+                                                               box.top + box.height), brush_.Get());
+                    }
+                }
+            }
+            if (i + 1 < lines_.size() && range.cpMin <= line.end && range.cpMax > line.end) {
+                const auto endCaret = caretAt(line.end);
+                const auto x = inset_ + endCaret.x;
+                const auto top = endCaret.y - viewTop + topInset;
+                brush_->SetColor(color(theme.selection));
+                target_->FillRectangle(D2D1::RectF(x, top, x + 6, top + lineHeight), brush_.Get());
+            }
+            for (const auto& cell : cells) drawCell(cell, y, textColor(line));
+        }
+    }
+    if (GetFocus() == window_) {
+        const auto caret = caretAt(caretPosition());
+        const auto x = caret.x + inset_;
+        const auto y = caret.y - viewTop + topInset;
+        if (caretOn_ && range.cpMin == range.cpMax) {
+            brush_->SetColor(color(theme.text));
+            target_->FillRectangle(D2D1::RectF(x, y + 2, x + 1.0f, y + caret.height - 2), brush_.Get());
+        }
+        SetCaretPos(static_cast<int>(x * scale()), static_cast<int>(y * scale()));
+    }
+    target_->PopAxisAlignedClip();
+    if (FAILED(target_->EndDraw())) {
+        brush_.Reset();
+        target_.Reset();
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+    EndPaint(window_, &state);
+}
+
+void EditorView::input(UINT message, WPARAM wParam, LPARAM lParam) {
+    interrupt_();
+    const auto before = selection();
+    SendMessageW(buffer_, message, wParam, lParam);
+    const auto after = selection();
+    if (after.cpMin == after.cpMax) anchor_ = caret_ = after.cpMin;
+    else if (after.cpMin != before.cpMin && after.cpMax == before.cpMax) {
+        anchor_ = after.cpMax;
+        caret_ = after.cpMin;
+    } else {
+        anchor_ = after.cpMin;
+        caret_ = after.cpMax;
+    }
+    preferredX_ = -1;
+    revealCaret();
+}
+
+void EditorView::keyboard(WPARAM key, LPARAM flags) {
+    interrupt_();
+    ensureLayout();
+    const bool control = GetKeyState(VK_CONTROL) < 0;
+    const bool shift = GetKeyState(VK_SHIFT) < 0;
+    if (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT ||
+        (!control && (key == VK_HOME || key == VK_END))) {
+        const auto position = caretPosition();
+        const auto current = caretAt(position);
+        const auto range = selection();
+        if (range.cpMin == range.cpMax) anchor_ = position;
+        long next = position;
+        if (control && (key == VK_UP || key == VK_DOWN) && !lines_.empty()) {
+            const auto line = lineFor(position);
+            if (key == VK_UP) {
+                next = position == lines_[line].start && line > 0 ?
+                    lines_[line - 1].start : lines_[line].start;
+            } else {
+                next = line + 1 < lines_.size() ? lines_[line + 1].start : lines_.back().end;
+            }
+            preferredX_ = -1;
+        } else if (key == VK_HOME || key == VK_END) {
+            next = hit(key == VK_HOME ? -1.0f : layoutWidth_ + 1, current.y + current.height / 2);
+            preferredX_ = -1;
+        } else {
+            if (preferredX_ < 0) preferredX_ = current.x;
+            const auto pageStep = std::max(lineHeight, page() - lineHeight);
+            const auto target = key == VK_UP ? current.y - 1 :
+                                key == VK_DOWN ? current.y + current.height + 1 :
+                                current.y + (key == VK_PRIOR ? -pageStep : pageStep);
+            next = hit(preferredX_, target);
+        }
+        select(shift ? anchor_ : next, next);
+        revealCaret();
+        return;
+    }
+    input(WM_KEYDOWN, key, flags);
+}
+
+void EditorView::pointer(LPARAM position, bool extend, bool word) {
+    ensureLayout();
+    const auto x = GET_X_LPARAM(position) / scale() - inset_;
+    const auto y = GET_Y_LPARAM(position) / scale() - topInset + static_cast<float>(offset_ / scale());
+    const auto next = hit(x, y);
+    if (word) {
+        auto first = next;
+        auto last = next;
+        const auto isWord = [](wchar_t ch) { return std::iswalnum(ch) || ch == L'_'; };
+        while (first > 0 && isWord(text_[first - 1])) --first;
+        while (last < static_cast<long>(text_.size()) && isWord(text_[last])) ++last;
+        select(first, last);
+    } else {
+        select(extend ? anchor_ : next, next);
+    }
+    preferredX_ = -1;
+}
+
+void EditorView::contextMenu(LPARAM position) {
+    const auto range = selection();
+    const bool selected = range.cpMin != range.cpMax;
+    const auto menu = CreatePopupMenu();
+    if (!menu) return;
+    constexpr UINT undo = 1, cut = 2, copy = 3, paste = 4, all = 5;
+    AppendMenuW(menu, MF_STRING | (SendMessageW(buffer_, EM_CANUNDO, 0, 0) ? 0 : MF_GRAYED), undo, L"Undo");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (selected ? 0 : MF_GRAYED), cut, L"Cut");
+    AppendMenuW(menu, MF_STRING | (selected ? 0 : MF_GRAYED), copy, L"Copy");
+    AppendMenuW(menu, MF_STRING | (IsClipboardFormatAvailable(CF_UNICODETEXT) ? 0 : MF_GRAYED), paste, L"Paste");
+    AppendMenuW(menu, MF_STRING, all, L"Select all");
+    POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    if (point.x == -1 && point.y == -1) {
+        GetCaretPos(&point);
+        ClientToScreen(window_, &point);
+    }
+    const auto action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y,
+                                       0, window_, nullptr);
+    DestroyMenu(menu);
+    switch (action) {
+        case undo: input(EM_UNDO, 0, 0); break;
+        case cut: input(WM_CUT, 0, 0); break;
+        case copy: input(WM_COPY, 0, 0); break;
+        case paste: input(WM_PASTE, 0, 0); break;
+        case all: ensureLayout(); select(0, static_cast<long>(text_.size())); break;
+    }
+}
+
+void EditorView::imeResult(LPARAM flags) {
+    if (!(flags & GCS_RESULTSTR)) return;
+    const auto context = ImmGetContext(window_);
+    if (!context) return;
+    const auto bytes = ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
+    if (bytes > 0) {
+        std::wstring result(bytes / sizeof(wchar_t), L'\0');
+        if (ImmGetCompositionStringW(context, GCS_RESULTSTR, result.data(), bytes) == bytes)
+            input(EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(result.c_str()));
+    }
+    ImmReleaseContext(window_, context);
+}
+
+LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
+    switch (event) {
+        case WM_SIZE: {
+            const auto dpi = GetDpiForWindow(window_);
+            if (dpi != dpi_) {
+                dpi_ = dpi;
+                brush_.Reset();
+                target_.Reset();
+            }
+            RECT area{};
+            GetClientRect(window_, &area);
+            const auto width = area.right / scale();
+            width_ = width;
+            height_ = area.bottom / scale();
+            if (target_ && FAILED(target_->Resize(D2D1::SizeU(area.right, area.bottom)))) {
+                brush_.Reset();
+                target_.Reset();
+            }
+            if (IsWindowVisible(window_) && !viewportPixels_) {
+                ensureLayout();
+                setOffset(offset_);
+                updateRail();
+            }
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        }
+        case WM_PAINT: paint(); return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_NCPAINT: return 0; // ScrollRail draws the scroll area.
+        case WM_GETDLGCODE: return DLGC_WANTCHARS | DLGC_WANTARROWS | DLGC_WANTTAB;
+        case WM_GETFONT: return SendMessageW(buffer_, WM_GETFONT, 0, 0);
+        case WM_GETTEXTLENGTH:
+        case WM_GETTEXT:
+        case WM_SETTEXT:
+        case EM_SETMODIFY:
+        case EM_GETMODIFY:
+        case EM_EXGETSEL:
+        case EM_CANUNDO:
+            return SendMessageW(buffer_, event, wParam, lParam);
+        case EM_EXSETSEL:
+            if (const auto* range = reinterpret_cast<const CHARRANGE*>(lParam))
+                select(range->cpMin, range->cpMax);
+            return 0;
+        case EM_SETSEL: {
+            const auto result = SendMessageW(buffer_, event, wParam, lParam);
+            const auto range = selection();
+            anchor_ = range.cpMin;
+            caret_ = range.cpMax;
+            selectionChanged();
+            return result;
+        }
+        case EM_GETRECT:
+            if (auto* area = reinterpret_cast<RECT*>(lParam))
+                *area = {static_cast<long>(inset_ * scale()), static_cast<long>(topInset * scale()),
+                         static_cast<long>((viewportWidth() - inset_) * scale()),
+                         static_cast<long>((topInset + page()) * scale())};
+            return 0;
+        case EM_POSFROMCHAR:
+            if (auto* point = reinterpret_cast<POINTL*>(wParam)) {
+                ensureLayout();
+                const auto caret = caretAt(static_cast<long>(lParam));
+                *point = {static_cast<long>(std::lround((inset_ + caret.x) * scale())),
+                          static_cast<long>(std::lround((topInset + caret.y) * scale() - offset_))};
+            }
+            return 0;
+        case EM_CHARFROMPOS:
+            if (const auto* point = reinterpret_cast<const POINTL*>(lParam)) {
+                ensureLayout();
+                return hit(point->x / scale() - inset_,
+                           (point->y + offset_) / scale() - topInset);
+            }
+            return -1;
+        case EM_GETSCROLLPOS:
+            if (auto* point = reinterpret_cast<POINT*>(lParam))
+                *point = {0, static_cast<long>(std::lround(offset_))};
+            return 0;
+        case EM_SETSCROLLPOS:
+            interrupt_();
+            ensureLayout();
+            if (const auto* point = reinterpret_cast<const POINT*>(lParam)) setOffset(point->y);
+            return 0;
+        case EM_SCROLLCARET: interrupt_(); revealCaret(); return 0;
+        case WM_SETFOCUS: {
+            CreateCaret(window_, nullptr, 1, static_cast<int>(lineHeight * scale()));
+            const auto blink = GetCaretBlinkTime();
+            if (blink != INFINITE) SetTimer(window_, caretTimer, blink, nullptr);
+            selectionChanged();
+            return 0;
+        }
+        case WM_KILLFOCUS:
+            interrupt_();
+            KillTimer(window_, caretTimer);
+            DestroyCaret();
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        case WM_TIMER:
+            if (wParam == caretTimer) {
+                caretOn_ = !caretOn_;
+                InvalidateRect(window_, nullptr, FALSE);
+            } else if (wParam == dragTimer && dragging_) {
+                POINT point{};
+                GetCursorPos(&point);
+                ScreenToClient(window_, &point);
+                const auto y = point.y / scale();
+                if (y < topInset || y > topInset + page()) {
+                    setOffset(offset_ + std::clamp(y < topInset ? y - topInset : y - topInset - page(),
+                                                   -lineHeight * 3, lineHeight * 3) * scale());
+                    pointer(MAKELPARAM(point.x, point.y), true, false);
+                }
+            }
+            return 0;
+        case WM_KEYDOWN: keyboard(wParam, lParam); return 0;
+        case WM_CHAR:
+            if ((wParam >= L' ' && wParam != 127) || wParam == L'\b' || wParam == L'\r' ||
+                wParam == L'\t') input(event, wParam, lParam);
+            return 0;
+        case WM_COPY: return SendMessageW(buffer_, event, wParam, lParam);
+        case WM_CUT:
+        case WM_PASTE:
+        case WM_CLEAR:
+        case WM_UNDO:
+            input(event, wParam, lParam);
+            return 0;
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            SetFocus(window_);
+            interrupt_();
+            ensureLayout();
+            const auto x = GET_X_LPARAM(lParam) / scale() - inset_;
+            const auto y = GET_Y_LPARAM(lParam) / scale() - topInset + static_cast<float>(offset_ / scale());
+            if (event == WM_LBUTTONDOWN && toggleAt(x, y)) return 0;
+            if (wParam & MK_CONTROL) {
+                if (follow_(hit(x, y))) return 0;
+            }
+            pointer(lParam, (wParam & MK_SHIFT) != 0, event == WM_LBUTTONDBLCLK);
+            if (event == WM_LBUTTONDOWN) {
+                dragging_ = true;
+                SetCapture(window_);
+                SetTimer(window_, dragTimer, 25, nullptr);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            if (dragging_ && (wParam & MK_LBUTTON)) pointer(lParam, true, false);
+            return 0;
+        case WM_LBUTTONUP:
+            if (dragging_ && GetCapture() == window_) ReleaseCapture();
+            return 0;
+        case WM_CAPTURECHANGED: dragging_ = false; KillTimer(window_, dragTimer); return 0;
+        case WM_CONTEXTMENU: interrupt_(); contextMenu(lParam); return 0;
+        case WM_MOUSEWHEEL: {
+            ensureLayout();
+            if (wheel_(wParam)) return 0;
+            if (GET_KEYSTATE_WPARAM(wParam) & (MK_CONTROL | MK_SHIFT)) return 0;
+            UINT lines = 3;
+            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+            const auto step = lines == WHEEL_PAGESCROLL ? page() : lineHeight * lines;
+            setOffset(offset_ - GET_WHEEL_DELTA_WPARAM(wParam) * step * scale() / WHEEL_DELTA);
+            return 0;
+        }
+        case WM_VSCROLL: {
+            interrupt_();
+            ensureLayout();
+            SCROLLINFO scroll{sizeof(SCROLLINFO), SIF_TRACKPOS, 0, 0, 0, 0, 0};
+            switch (LOWORD(wParam)) {
+                case SB_LINEUP: setOffset(offset_ - lineHeight * scale()); break;
+                case SB_LINEDOWN: setOffset(offset_ + lineHeight * scale()); break;
+                case SB_PAGEUP: setOffset(offset_ - page() * scale()); break;
+                case SB_PAGEDOWN: setOffset(offset_ + page() * scale()); break;
+                case SB_TOP: setOffset(0); break;
+                case SB_BOTTOM: if (!lines_.empty()) setOffset(lines_.back().bottom * scale()); break;
+                case SB_THUMBPOSITION:
+                case SB_THUMBTRACK:
+                    GetScrollInfo(window_, SB_VERT, &scroll);
+                    setOffset(scroll.nTrackPos);
+                    break;
+            }
+            return 0;
+        }
+        case WM_IME_STARTCOMPOSITION: {
+            interrupt_();
+            const auto context = ImmGetContext(window_);
+            if (context) {
+                COMPOSITIONFORM form{};
+                form.dwStyle = CFS_POINT;
+                GetCaretPos(&form.ptCurrentPos);
+                ImmSetCompositionWindow(context, &form);
+                ImmReleaseContext(window_, context);
+            }
+            break;
+        }
+        case WM_IME_COMPOSITION:
+            if (lParam & GCS_RESULTSTR) { imeResult(lParam); return 0; }
+            break;
+    }
+    return DefWindowProcW(window_, event, wParam, lParam);
+}
+
+LRESULT CALLBACK EditorView::windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        auto* view = static_cast<EditorView*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        view->window_ = window;
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(view));
+    }
+    auto* view = reinterpret_cast<EditorView*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (!view) return DefWindowProcW(window, message, wParam, lParam);
+    const auto result = view->message(message, wParam, lParam);
+    if (message == WM_NCDESTROY) view->window_ = nullptr;
+    return result;
+}

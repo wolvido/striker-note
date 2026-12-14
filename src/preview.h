@@ -1,0 +1,73 @@
+#pragma once
+
+#include <windows.h>
+#include <richedit.h>
+
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "blocks.h"
+#include "vault_links.h"
+
+std::wstring richEditText(HWND editor, bool useCrLf);
+
+class MarkdownPreview {
+public:
+    void attach(HWND editor) { editor_ = editor; }
+    void reset();
+    void update(std::wstring_view source);
+    std::optional<WikiTarget> wikiLinkAt(long position) const;
+    std::optional<long> headingPosition(std::wstring_view heading) const;
+    const std::vector<MarkdownBlock>& blocks() const { return blocks_; }
+    bool toggleCallout(std::size_t index);
+
+    struct Reveal {
+        long line = -1;
+        std::size_t firstBlock = std::wstring::npos;
+        std::size_t endBlock = std::wstring::npos;
+        bool operator==(const Reveal&) const = default;
+        bool contains(std::size_t index) const { return index >= firstBlock && index < endBlock; }
+    };
+    Reveal reveal(CHARRANGE selection) const;
+
+    enum class Style { plain, marker, bold, italic, boldItalic, code, link };
+
+    struct Span {
+        long start;
+        long end;
+        Style style;
+        bool operator==(const Span&) const = default;
+    };
+
+    struct Line {
+        long start;
+        long end;
+        int heading = 0;
+        long headingStart = 0;
+        long headingEnd = 0;
+        int setextUnderline = 0;
+        bool paragraph = false;
+        bool blockAvailable = false;
+        bool rule = false;
+        std::vector<Span> spans;
+        std::vector<std::pair<long, long>> links;
+    };
+    const std::vector<Line>& lines() const { return lines_; }
+    BlockText formatLine(const Line& line) const;
+
+private:
+    static std::vector<Line> parse(std::wstring_view text);
+    static void parseInline(std::wstring_view text, Line& line, std::size_t start);
+    static BlockText formatBlockText(std::wstring_view text, long sourceStart);
+    static BlockText formatText(std::wstring_view text, long sourceStart,
+                                const std::vector<Span>& spans, bool unescapePipe);
+    static std::size_t activeLine(const std::vector<Line>& lines, long start, long end);
+
+    HWND editor_ = nullptr;
+    std::wstring text_;
+    std::vector<Line> lines_;
+    std::vector<MarkdownBlock> blocks_;
+    std::unordered_map<std::wstring, bool> foldOverrides_;
+};

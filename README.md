@@ -1,0 +1,38 @@
+# Striker Note
+
+Striker Note is a native Windows Markdown editor for local vaults. Its Win32 editor uses DirectWrite for text layout and Direct2D for drawing. A hidden Rich Edit control provides the text buffer and undo history.
+
+## Use
+
+- Open a vault folder with **Ctrl+O**. Click a Markdown file once to open its tab, or select it and press **Enter**.
+- Select a tab to switch notes, or use **Ctrl+Tab** and **Ctrl+Shift+Tab**. Close a tab with its **×** or **Ctrl+W**. Use **+** or **Ctrl+Shift+O** to open an existing note. Unsaved changes and undo stay with each open tab.
+- Use **Ctrl+P** or the magnifying glass to search the vault. Type part of a title, a slightly misspelled title, or words you remember from the note. Results show a matching passage and its location. Use **↑** and **↓** to browse, **Enter** to open the selected result, and **Esc** to close search. An empty query shows recently opened notes.
+- Use **Ctrl+F** to find text in the current note. **Enter** and **Shift+Enter** cycle through matches, and **Esc** closes the search bar.
+- The sidebar button or **Ctrl+Shift+B** toggles the file list. Light is the default. Use the sun or moon button in the footer to switch themes. Striker remembers the selected theme and reopens the last active note on launch.
+- Drag the divider beside the file list to resize the sidebar. Striker remembers its width. The sidebar and editor have matching scrollbar thumbs, and Source and Live Preview use the same smooth scrolling view when Windows animations are enabled.
+- Striker Note saves edits to the original UTF-8 file after a brief pause. **Ctrl+S** saves immediately.
+- Edit the title above the note and press **Enter** to rename its Markdown file. **Esc** cancels the title edit. Striker Note remembers the last vault and note in your Windows user settings.
+- Use **Ctrl+E** to switch between Live Preview and Source. Live Preview formats ATX headings, basic emphasis, and inline code. Move the caret onto a line to reveal its Markdown. Copy and save use the underlying Markdown.
+- Tables display as aligned grids. Callouts display with a title and body. Click a block to edit its Markdown, or click the chevron on a foldable callout to expand or collapse it. The `+` and `-` in the source set the default state.
+- Unordered lists, blockquotes, and tag-only lines render as bullets, inset quotes, and tag chips in Live Preview. Click them to edit their Markdown.
+- Put `___`, `***`, or `---` on a line to draw a divider in Live Preview. Leave a blank line before `---` when it follows a paragraph, because dashes directly below text may make a heading.
+- **Ctrl+click** a wikilink or put the caret on it and press **Ctrl+Enter**. Use **Alt+Left** to return to the previous note and caret position.
+- You can also pass a vault folder or a Markdown file to `StrikerNote.exe` as its first argument.
+
+The open note reloads when a disk edit is detected and the editor is clean. Saving compares the disk contents against the version originally opened. If they differ, the editor keeps your unsaved text and reports the conflict. Edit the same note in one app at a time because this check does not coordinate simultaneous writes across applications.
+
+Wikilinks support display aliases, folder paths, and headings, including a heading in the current note. A bare filename checks the current note’s folder first. Use a folder path if multiple notes elsewhere share the name. Lookup runs on demand in the background. Missing links leave the current note open.
+
+Formatting inside fenced code blocks stays literal. Long table cells can be truncated in the grid and show their full text in Markdown when edited. Rendered embeds, block links, and Reading view are future work.
+
+## Build
+
+On Windows, use CMake with a C++20 compiler and a Windows resource compiler. From a terminal configured for Visual Studio Build Tools:
+
+```powershell
+cmake -S . -B build
+cmake --build build --config Release
+.\build\Release\StrikerNote.exe
+```
+
+LLVM-MinGW also works with Ninja. Select its `clang++.exe` as `CMAKE_CXX_COMPILER` and `llvm-windres.exe` as `CMAKE_RC_COMPILER`.

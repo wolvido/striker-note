@@ -1,0 +1,217 @@
+#include "blocks.h"
+
+#include <algorithm>
+#include <cwctype>
+#include <optional>
+#include <unordered_map>
+
+namespace {
+std::wstring_view trim(std::wstring_view text) {
+    while (!text.empty() && std::iswspace(text.front())) text.remove_prefix(1);
+    while (!text.empty() && std::iswspace(text.back())) text.remove_suffix(1);
+    return text;
+}
+
+std::optional<std::wstring_view> quote(std::wstring_view line) {
+    const auto first = line.find_first_not_of(L' ');
+    if (first >= 4 || line[first] != L'>') return std::nullopt;
+    line.remove_prefix(first + 1);
+    if (!line.empty() && (line.front() == L' ' || line.front() == L'\t')) line.remove_prefix(1);
+    return line;
+}
+
+std::optional<std::wstring_view> bullet(std::wstring_view line) {
+    const auto first = line.find_first_not_of(L' ');
+    if (first >= 4) return std::nullopt;
+    const auto content = line.substr(first);
+    if (content.size() < 2 || (content.front() != L'-' && content.front() != L'*' &&
+                               content.front() != L'+') || !std::iswspace(content[1]))
+        return std::nullopt;
+    return trim(content.substr(2));
+}
+
+std::vector<std::wstring_view> standaloneTags(std::wstring_view line) {
+    std::vector<std::wstring_view> tags;
+    auto remaining = trim(line);
+    if (!remaining.starts_with(L"#")) return tags;
+    while (!remaining.empty()) {
+        const auto end = remaining.find_first_of(L" \t");
+        const auto tag = remaining.substr(0, end);
+        if (tag.size() < 2 || tag.front() != L'#' ||
+            !std::ranges::all_of(tag.substr(1), [](wchar_t ch) {
+                return std::iswalnum(ch) || ch == L'_' || ch == L'-' || ch == L'/';
+            }) || std::ranges::all_of(tag.substr(1), [](wchar_t ch) { return std::iswdigit(ch); }))
+            return {};
+        tags.push_back(tag);
+        if (end == remaining.npos) break;
+        remaining = trim(remaining.substr(end));
+    }
+    return tags;
+}
+
+struct CalloutHeader {
+    std::wstring type;
+    std::wstring_view title;
+    bool foldable;
+    bool collapsed;
+};
+
+std::optional<CalloutHeader> callout(std::wstring_view text) {
+    const auto body = quote(text);
+    if (!body || !body->starts_with(L"[!")) return std::nullopt;
+    const auto close = body->find(L']', 2);
+    if (close == body->npos || close == 2) return std::nullopt;
+    const auto type = body->substr(2, close - 2);
+    if (!std::ranges::all_of(type, [](wchar_t ch) {
+        return std::iswalnum(ch) || ch == L'-' || ch == L'_';
+    })) return std::nullopt;
+    auto title = body->substr(close + 1);
+    const bool collapsed = title.starts_with(L"-");
+    const bool foldable = collapsed || title.starts_with(L"+");
+    if (foldable) title.remove_prefix(1);
+    std::wstring name(type);
+    for (auto& ch : name) ch = static_cast<wchar_t>(std::towlower(ch));
+    return CalloutHeader{std::move(name), trim(title), foldable, collapsed};
+}
+
+std::vector<std::wstring_view> cells(std::wstring_view line) {
+    line = trim(line);
+    std::vector<std::wstring_view> result;
+    std::size_t from = 0;
+    bool escape = false;
+    bool sawPipe = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const auto ch = line[i];
+        if (ch == L'|' && !escape) {
+            if (i) result.push_back(trim(line.substr(from, i - from)));
+            from = i + 1;
+            sawPipe = true;
+        }
+        escape = ch == L'\\' && !escape;
+    }
+    if (!sawPipe) return {};
+    if (from < line.size()) result.push_back(trim(line.substr(from)));
+    return result;
+}
+
+std::optional<ColumnAlignment> alignment(std::wstring_view delimiter) {
+    const bool left = delimiter.starts_with(L":");
+    const bool right = delimiter.ends_with(L":");
+    if (left) delimiter.remove_prefix(1);
+    if (right && !delimiter.empty()) delimiter.remove_suffix(1);
+    if (delimiter.size() < 2 || delimiter.find_first_not_of(L'-') != delimiter.npos)
+        return std::nullopt;
+    if (right) return left ? ColumnAlignment::center : ColumnAlignment::right;
+    return ColumnAlignment::left;
+}
+
+} // namespace
+
+std::vector<MarkdownBlock> parseBlocks(std::wstring_view source,
+                                       const std::vector<BlockSourceLine>& lines,
+                                       FormatBlockText format) {
+    std::vector<MarkdownBlock> blocks;
+    std::unordered_map<std::wstring, unsigned> appearances;
+    const auto text = [&](std::size_t i) {
+        const auto& line = lines[i];
+        return source.substr(line.start, line.end - line.start);
+    };
+    const auto formatted = [&](std::wstring_view cell) {
+        return format(cell, static_cast<long>(cell.data() - source.data()));
+    };
+    const auto addRow = [&](MarkdownBlock& block, std::size_t row,
+                            const std::vector<std::wstring_view>& data) {
+        BlockRow entry{lines[row].start, {}};
+        for (const auto cell : data) {
+            if (entry.cells.size() == block.columns.size()) break;
+            entry.cells.push_back(formatted(cell));
+        }
+        entry.cells.resize(block.columns.size());
+        block.rows.push_back(std::move(entry));
+    };
+
+    for (std::size_t i = 0; i < lines.size();) {
+        const auto first = i++;
+        if (!lines[first].available) continue;
+        const auto line = text(first);
+        MarkdownBlock block;
+        block.start = lines[first].start;
+        const bool followsBlock = !blocks.empty() && blocks.back().end == block.start;
+        const bool underlinesHeading = lines[first].headingUnderline == 2 && first > 0 &&
+                                       lines[first - 1].paragraph && !followsBlock;
+        if (lines[first].rule && !underlinesHeading) {
+            block.kind = MarkdownBlock::Kind::rule;
+            block.rows.push_back({block.start, {}});
+        } else if (const auto header = callout(line)) {
+            block.type = header->type;
+            block.foldable = header->foldable;
+            block.collapsed = header->collapsed;
+            block.key = std::wstring(line) + L'\0' + std::to_wstring(++appearances[std::wstring(line)]);
+            BlockText title;
+            if (header->title.empty()) {
+                title.text = header->type;
+                title.text.front() = static_cast<wchar_t>(std::towupper(title.text.front()));
+                title.sourceStart = block.start;
+            } else {
+                title = formatted(header->title);
+            }
+            block.rows.push_back({block.start, {std::move(title)}});
+            while (i < lines.size() && lines[i].available) {
+                const auto body = quote(text(i));
+                if (!body || callout(text(i))) break;
+                block.rows.push_back({lines[i].start, {formatted(*body)}});
+                ++i;
+            }
+            block.foldable = block.foldable && block.rows.size() > 1;
+        } else if (const auto quoted = quote(line)) {
+            block.kind = MarkdownBlock::Kind::quote;
+            block.rows.push_back({block.start, {formatted(*quoted)}});
+            while (i < lines.size() && lines[i].available) {
+                const auto body = quote(text(i));
+                if (!body || callout(text(i))) break;
+                block.rows.push_back({lines[i].start, {formatted(*body)}});
+                ++i;
+            }
+        } else if (const auto item = bullet(line)) {
+            block.kind = MarkdownBlock::Kind::bullets;
+            block.rows.push_back({block.start, {formatted(*item)}});
+            while (i < lines.size() && lines[i].available && !lines[i].rule) {
+                const auto next = bullet(text(i));
+                if (!next) break;
+                block.rows.push_back({lines[i].start, {formatted(*next)}});
+                ++i;
+            }
+        } else if (const auto tags = standaloneTags(line);
+                   !tags.empty() && (i == lines.size() || !lines[i].headingUnderline)) {
+            block.kind = MarkdownBlock::Kind::tags;
+            BlockRow row{block.start, {}};
+            for (const auto tag : tags) row.cells.push_back(formatted(tag));
+            block.rows.push_back(std::move(row));
+        } else if (i < lines.size() && lines[i].available && line.find(L'|') != line.npos) {
+            if (quote(line) || quote(text(i))) continue;
+            const auto headings = cells(line);
+            const auto dividers = cells(text(i));
+            if (headings.empty() || headings.size() != dividers.size()) continue;
+            for (const auto delimiter : dividers) {
+                const auto align = alignment(delimiter);
+                if (!align) break;
+                block.columns.push_back(*align);
+            }
+            if (block.columns.size() != headings.size()) continue;
+            block.kind = MarkdownBlock::Kind::table;
+            addRow(block,first,headings);
+            ++i;
+            while (i < lines.size() && lines[i].available && !quote(text(i))) {
+                const auto row = cells(text(i));
+                if (row.empty()) break;
+                addRow(block,i++,row);
+            }
+        } else {
+            continue;
+        }
+        block.lastText = lines[i - 1].end;
+        block.end = i < lines.size() ? lines[i].start : static_cast<long>(source.size());
+        blocks.push_back(std::move(block));
+    }
+    return blocks;
+}

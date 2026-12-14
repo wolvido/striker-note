@@ -1,0 +1,423 @@
+#include "preview.h"
+
+#include <richedit.h>
+
+#include <algorithm>
+#include <cwctype>
+#include <functional>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+
+std::wstring richEditText(HWND editor, bool useCrLf) {
+    GETTEXTLENGTHEX measure{GTL_NUMCHARS | GTL_PRECISE | (useCrLf ? GTL_USECRLF : 0u), 1200};
+    const auto length = SendMessageW(editor, EM_GETTEXTLENGTHEX,
+                                     reinterpret_cast<WPARAM>(&measure), 0);
+    if (length < 0 || length >= std::numeric_limits<int>::max() - 1)
+        throw std::runtime_error("Could not read the editor.");
+    std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
+    GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)),
+                  static_cast<DWORD>(useCrLf ? GT_USECRLF : GT_DEFAULT), 1200, nullptr, nullptr};
+    const auto copied = SendMessageW(editor, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get),
+                                     reinterpret_cast<LPARAM>(text.data()));
+    if (copied != length) throw std::runtime_error("Could not read the full editor text.");
+    text.resize(static_cast<std::size_t>(copied));
+    return text;
+}
+
+namespace {
+bool isSpace(wchar_t ch) {
+    return std::iswspace(ch) != 0;
+}
+
+bool listItem(std::wstring_view line) {
+    if (line.size() >= 2 &&
+        (line.front() == L'-' || line.front() == L'*' || line.front() == L'+'))
+        return isSpace(line[1]);
+    const auto end = line.find_first_not_of(L"0123456789");
+    return end > 0 && end <= 9 && end + 1 < line.size() &&
+           (line[end] == L'.' || line[end] == L')') && isSpace(line[end + 1]);
+}
+
+bool horizontalRule(std::wstring_view line) {
+    const auto marker = line.front();
+    if (marker != L'-' && marker != L'_' && marker != L'*') return false;
+    int count = 0;
+    for (const auto ch : line) {
+        if (ch == marker) ++count;
+        else if (ch != L' ' && ch != L'\t') return false;
+    }
+    return count >= 3;
+}
+
+std::size_t runLength(std::wstring_view text, std::size_t start) {
+    std::size_t cursor = start + 1;
+    while (cursor < text.size() && text[cursor] == text[start]) ++cursor;
+    return cursor - start;
+}
+
+bool escaped(std::wstring_view text, std::size_t i) {
+    const auto end = i;
+    while (i && text[i - 1] == L'\\') --i;
+    return (end - i) % 2 != 0;
+}
+
+bool identifier(wchar_t ch) {
+    return std::iswalnum(ch) != 0 || ch == L'_';
+}
+
+std::wstring_view trimmed(std::wstring_view value) {
+    while (!value.empty() && isSpace(value.front())) value.remove_prefix(1);
+    while (!value.empty() && isSpace(value.back())) value.remove_suffix(1);
+    return value;
+}
+
+std::wstring_view linkDestination(std::wstring_view content) {
+    const auto pipe = content.find(L'|');
+    const auto end = pipe != content.npos && escaped(content, pipe) ? pipe - 1 : pipe;
+    return trimmed(content.substr(0, end));
+}
+
+std::wstring normalizedHeading(std::wstring_view value) {
+    std::wstring result;
+    bool space = false;
+    for (const auto ch : trimmed(value)) {
+        if (isSpace(ch)) {
+            space = true;
+        } else {
+            if (space) result.push_back(L' ');
+            result.push_back(ch);
+            space = false;
+        }
+    }
+    return result;
+}
+
+bool sameHeading(std::wstring_view actual, const std::wstring& expected) {
+    const auto normalized = normalizedHeading(actual);
+    return CompareStringOrdinal(normalized.c_str(), -1, expected.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+std::size_t frontmatterEnd(std::wstring_view text) {
+    const auto first = text.find(L'\r');
+    if (first == text.npos || trimmed(text.substr(0, first)) != L"---") return 0;
+    for (auto start = first + 1; start < text.size();) {
+        const auto end = text.find(L'\r', start);
+        const auto line = trimmed(text.substr(start, end - start));
+        if (line == L"---" || line == L"...") return end == text.npos ? text.size() : end + 1;
+        if (end == text.npos) break;
+        start = end + 1;
+    }
+    return 0;
+}
+} // namespace
+
+std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text) {
+    std::vector<Line> lines;
+    const auto yamlEnd = frontmatterEnd(text);
+    wchar_t fence = 0;
+    std::size_t fenceWidth = 0;
+    for (std::size_t start = 0;;) {
+        const auto newline = text.find(L'\r', start);
+        const auto end = newline == text.npos ? text.size() : newline;
+        Line line{};
+        line.start = static_cast<long>(start);
+        line.end = static_cast<long>(end);
+        const auto source = text.substr(start, end - start);
+        const auto first = source.find_first_not_of(L' ');
+        if (start >= yamlEnd && first != source.npos && first < 4) {
+            const wchar_t ch = source[first];
+            const auto width = runLength(source, first);
+            if ((ch == L'~' || ch == L'`') && width >= 3) {
+                const auto tail = source.substr(first + width);
+                if (!fence && (ch == L'~' || tail.find(L'`') == tail.npos)) {
+                    fence = ch;
+                    fenceWidth = width;
+                } else if (fence == ch && width >= fenceWidth &&
+                           tail.find_first_not_of(L" \t") == tail.npos) {
+                    fence = 0;
+                }
+                lines.push_back(std::move(line));
+                if (newline == text.npos) break;
+                start = newline + 1;
+                continue;
+            }
+            if (!fence && ch != L'\t') {
+                line.blockAvailable = true;
+                const auto tail = trimmed(source.substr(first + width));
+                if (tail.empty() && (ch == L'-' || ch == L'='))
+                    line.setextUnderline = ch == L'=' ? 1 : 2;
+                const auto content = source.substr(first);
+                line.rule = horizontalRule(content);
+                line.paragraph = !line.setextUnderline && !line.rule && ch != L'>' && !listItem(content);
+                std::size_t inlineStart = 0;
+                if (ch == L'#' && width <= 6 && (first + width == source.size() ||
+                                                isSpace(source[first + width]))) {
+                    line.heading = static_cast<int>(width);
+                    line.paragraph = false;
+                    inlineStart = source.find_first_not_of(L" \t", first + width);
+                    if (inlineStart == source.npos) inlineStart = source.size();
+                    line.spans.push_back({0, static_cast<long>(inlineStart), Style::marker});
+                    const auto last = source.find_last_not_of(L" \t");
+                    if (last != source.npos && source[last] == L'#') {
+                        auto closing = last;
+                        while (closing > inlineStart && source[closing - 1] == L'#') --closing;
+                        if (closing > inlineStart && isSpace(source[closing - 1]))
+                            line.spans.push_back({static_cast<long>(closing - 1),
+                                                  static_cast<long>(source.size()), Style::marker});
+                    }
+                }
+                const auto inlineEnd = line.spans.size() == 2
+                    ? static_cast<std::size_t>(line.spans.back().start) : source.size();
+                line.headingStart = static_cast<long>(inlineStart);
+                line.headingEnd = static_cast<long>(inlineEnd);
+                parseInline(source.substr(0, inlineEnd), line, inlineStart);
+            }
+        }
+        lines.push_back(std::move(line));
+        if (newline == text.npos) break;
+        start = newline + 1;
+    }
+    return lines;
+}
+
+void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_t start) {
+    struct Delimiter { std::size_t start, width; wchar_t ch; };
+    std::vector<Delimiter> emphasis;
+    const auto span = [&line](std::size_t left, std::size_t right, Style style) {
+        line.spans.push_back({static_cast<long>(left), static_cast<long>(right), style});
+    };
+    for (std::size_t i = start; i < text.size();) {
+        const auto ch = text[i];
+        if (ch == L'[' && i + 1 < text.size() && text[i + 1] == L'[' && !escaped(text, i)) {
+            const auto close = text.find_first_of(L"[]", i + 2);
+            if (close != text.npos && text.substr(close, 2) == L"]]" && close > i + 2) {
+                const auto inside = text.substr(i + 2, close - i - 2);
+                const auto pipe = inside.find(L'|');
+                const auto target = linkDestination(inside);
+                const bool embed = i > start && text[i - 1] == L'!' && !escaped(text, i - 1);
+                if (!embed && !target.empty()) {
+                    const auto alias = pipe == inside.npos ? std::wstring_view{} :
+                                       trimmed(inside.substr(pipe + 1));
+                    const auto label = alias.empty() ? target : alias;
+                    const auto labelStart = static_cast<std::size_t>(label.data() - text.data());
+                    const auto labelEnd = labelStart + label.size();
+                    span(i, labelStart, Style::marker);
+                    span(labelStart, labelEnd, Style::link);
+                    span(labelEnd, close + 2, Style::marker);
+                    line.links.emplace_back(static_cast<long>(i), static_cast<long>(close + 2));
+                }
+                i = close + 2;
+                continue;
+            }
+        }
+        if (ch != L'*' && ch != L'_' && ch != L'`') {
+            ++i;
+            continue;
+        }
+        if (escaped(text, i)) {
+            ++i;
+            continue;
+        }
+        const auto width = runLength(text, i);
+        const auto end = i + width;
+        if (ch == L'`') {
+            const auto next = text.find(ch, end);
+            if (next != text.npos && runLength(text, next) == width && next > end) {
+                span(i, end, Style::marker);
+                span(end, next, Style::code);
+                span(next, next + width, Style::marker);
+                i = next + width;
+                continue;
+            }
+        } else if (width <= 3) {
+            const bool beforeWord = i > start && identifier(text[i - 1]);
+            const bool afterWord = end < text.size() && identifier(text[end]);
+            const bool insideWord = ch == L'_' && beforeWord && afterWord;
+            const bool opens = !insideWord && end < text.size() && !isSpace(text[end]);
+            const bool closes = !insideWord && i > start && !isSpace(text[i - 1]);
+            if (closes && !emphasis.empty() && emphasis.back().ch == ch &&
+                emphasis.back().width == width && emphasis.back().start + width < i) {
+                const auto open = emphasis.back().start;
+                emphasis.pop_back();
+                span(open, open + width, Style::marker);
+                span(open + width, i, width == 1 ? Style::italic :
+                                      width == 2 ? Style::bold : Style::boldItalic);
+                span(i, end, Style::marker);
+            } else if (opens) {
+                emphasis.push_back({i, width, ch});
+            }
+        }
+        i = end;
+    }
+}
+
+std::size_t MarkdownPreview::activeLine(const std::vector<Line>& lines, long start, long end) {
+    const auto next = std::upper_bound(lines.begin(), lines.end(), start,
+                                      [](long position, const Line& line) {
+                                          return position < line.start;
+                                      });
+    if (next == lines.begin() || end > (next - 1)->end) return std::wstring::npos;
+    return static_cast<std::size_t>(next - lines.begin() - 1);
+}
+
+BlockText MarkdownPreview::formatBlockText(std::wstring_view text, long sourceStart) {
+    Line line{};
+    parseInline(text, line, 0);
+    return formatText(text, sourceStart, line.spans, true);
+}
+
+BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
+                                      const std::vector<Span>& spans, bool unescapePipe) {
+    std::vector<bool> hidden(text.size());
+    for (const auto& span : spans) {
+        if (span.style == Style::marker)
+            std::fill(hidden.begin() + span.start, hidden.begin() + span.end, true);
+    }
+    BlockText formatted;
+    formatted.sourceStart = sourceStart;
+    std::vector<std::uint32_t> displayPosition(text.size() + 1);
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        displayPosition[i] = static_cast<std::uint32_t>(formatted.text.size());
+        const bool escape = unescapePipe && text[i] == L'\\' && i + 1 < text.size() &&
+                            text[i + 1] == L'|' && !escaped(text, i);
+        if (!hidden[i] && !escape) {
+            formatted.text.push_back(text[i]);
+            formatted.sourcePositions.push_back(sourceStart + static_cast<long>(i));
+        }
+    }
+    displayPosition.back() = static_cast<std::uint32_t>(formatted.text.size());
+    for (const auto& span : spans) {
+        BlockStyle style;
+        switch (span.style) {
+            case Style::bold: style = BlockStyle::bold; break;
+            case Style::italic: style = BlockStyle::italic; break;
+            case Style::boldItalic: style = BlockStyle::boldItalic; break;
+            case Style::code: style = BlockStyle::code; break;
+            case Style::link: style = BlockStyle::link; break;
+            default: continue;
+        }
+        const auto start = displayPosition[span.start];
+        const auto length = displayPosition[span.end] - start;
+        if (length) formatted.runs.push_back({start, length, style});
+    }
+    return formatted;
+}
+
+std::optional<WikiTarget> MarkdownPreview::wikiLinkAt(long position) const {
+    const auto source = richEditText(editor_, false);
+    const bool cached = source == text_ && !lines_.empty();
+    const auto parsed = cached ? std::vector<Line>{} : parse(source);
+    const auto& lines = cached ? lines_ : parsed;
+    const auto index = activeLine(lines, position, position);
+    if (index == std::wstring::npos) return std::nullopt;
+    const auto& line = lines[index];
+    const auto found = std::ranges::find_if(line.links, [&](const auto& range) {
+        return position >= line.start + range.first && position < line.start + range.second;
+    });
+    if (found == line.links.end()) return std::nullopt;
+    const auto content = std::wstring_view(source).substr(line.start + found->first + 2,
+                                                           found->second - found->first - 4);
+    const auto target = linkDestination(content);
+    const auto anchor = target.find(L'#');
+    const auto heading = anchor == target.npos ? std::wstring_view{} : trimmed(target.substr(anchor + 1));
+    const auto file = trimmed(target.substr(0, anchor));
+    if (file.empty() && heading.empty()) return std::nullopt;
+    return WikiTarget{std::wstring(file), std::wstring(heading)};
+}
+
+std::optional<long> MarkdownPreview::headingPosition(std::wstring_view heading) const {
+    const auto source = richEditText(editor_, false);
+    const bool cached = source == text_ && !lines_.empty();
+    const auto parsed = cached ? std::vector<Line>{} : parse(source);
+    const auto& lines = cached ? lines_ : parsed;
+    std::vector<std::wstring> expected;
+    while (!heading.empty()) {
+        const auto separator = heading.find(L'#');
+        auto name = normalizedHeading(heading.substr(0, separator));
+        if (name.empty()) return std::nullopt;
+        expected.push_back(std::move(name));
+        if (separator == heading.npos) break;
+        heading.remove_prefix(separator + 1);
+    }
+    if (expected.empty()) return std::nullopt;
+
+    struct Heading { int level; std::wstring_view source; std::wstring display; };
+    std::vector<Heading> trail;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto& line = lines[i];
+        const int level = line.heading ? line.heading :
+                          line.paragraph && i + 1 < lines.size() ? lines[i + 1].setextUnderline : 0;
+        if (!level) continue;
+        const auto label = std::wstring_view(source).substr(line.start + line.headingStart,
+                                                             line.headingEnd - line.headingStart);
+        std::wstring display(label);
+        auto spans = line.spans;
+        std::ranges::sort(spans, std::greater{}, &Span::start);
+        for (const auto& span : spans) {
+            if (span.style == Style::marker && span.start >= line.headingStart &&
+                span.end <= line.headingEnd)
+                display.erase(span.start - line.headingStart, span.end - span.start);
+        }
+        while (!trail.empty() && trail.back().level >= level) trail.pop_back();
+        trail.push_back({level, label, std::move(display)});
+        if (trail.size() < expected.size()) continue;
+        if (std::equal(expected.begin(), expected.end(), trail.end() - expected.size(),
+                       [](const std::wstring& name, const Heading& part) {
+                           return sameHeading(part.source, name) || sameHeading(part.display, name);
+                       })) return line.start;
+    }
+    return std::nullopt;
+}
+
+void MarkdownPreview::reset() {
+    text_.clear();
+    lines_.clear();
+    blocks_.clear();
+    foldOverrides_.clear();
+}
+
+void MarkdownPreview::update(std::wstring_view source) {
+    if (!lines_.empty() && source == text_) return;
+    auto parsed = parse(source);
+    std::vector<BlockSourceLine> blockLines;
+    blockLines.reserve(parsed.size());
+    for (const auto& line : parsed)
+        blockLines.push_back({line.start, line.end, line.blockAvailable && !line.heading,
+                              line.paragraph, line.setextUnderline, line.rule});
+    auto blocks = parseBlocks(source, blockLines, formatBlockText);
+    for (auto& block : blocks) {
+        if (const auto saved = foldOverrides_.find(block.key); saved != foldOverrides_.end())
+            block.collapsed = saved->second;
+    }
+    text_ = source;
+    lines_ = std::move(parsed);
+    blocks_ = std::move(blocks);
+}
+
+MarkdownPreview::Reveal MarkdownPreview::reveal(CHARRANGE selection) const {
+    Reveal result;
+    const auto line = activeLine(lines_, selection.cpMin, selection.cpMax);
+    if (line != std::wstring::npos && !lines_[line].spans.empty()) result.line = lines_[line].start;
+    const auto first = std::ranges::lower_bound(blocks_, selection.cpMin, {},
+        [](const MarkdownBlock& block) { return block.end - (block.lastText != block.end ? 1 : 0); });
+    if (first == blocks_.end() || first->start > selection.cpMax) return result;
+    const auto end = std::ranges::upper_bound(first, blocks_.end(), selection.cpMax, {},
+                                              &MarkdownBlock::start);
+    result.firstBlock = static_cast<std::size_t>(first - blocks_.begin());
+    result.endBlock = static_cast<std::size_t>(end - blocks_.begin());
+    return result;
+}
+
+BlockText MarkdownPreview::formatLine(const Line& line) const {
+    return formatText(std::wstring_view(text_).substr(line.start, line.end - line.start),
+                      line.start, line.spans, false);
+}
+
+bool MarkdownPreview::toggleCallout(std::size_t index) {
+    if (index >= blocks_.size() || !blocks_[index].foldable) return false;
+    auto& block = blocks_[index];
+    block.collapsed = !block.collapsed;
+    foldOverrides_[block.key] = block.collapsed;
+    return true;
+}

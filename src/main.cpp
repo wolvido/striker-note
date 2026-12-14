@@ -1,0 +1,2017 @@
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <richedit.h>
+#include <shellapi.h>
+#include <shobjidl.h>
+#include <uxtheme.h>
+
+#include "navigation.h"
+#include "note_io.h"
+#include "editor_view.h"
+#include "preview.h"
+#include "search_panel.h"
+#include "tabs.h"
+#include "ui.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+constexpr wchar_t windowClass[] = L"StrikerNote.Main";
+constexpr wchar_t settingsKey[] = L"Software\\Striker Note";
+constexpr UINT openVaultId = 101;
+constexpr UINT saveId = 102;
+constexpr UINT previewId = 103;
+constexpr UINT backId = 104;
+constexpr UINT followLinkId = 105;
+constexpr UINT themeId = 106;
+constexpr UINT closeTabId = 107;
+constexpr UINT nextTabId = 108;
+constexpr UINT prevTabId = 109;
+constexpr UINT sidebarId = 110;
+constexpr UINT minimizeId = 111;
+constexpr UINT maximizeId = 112;
+constexpr UINT closeWindowId = 113;
+constexpr UINT openNoteId = 114;
+constexpr UINT titleId = 115;
+constexpr UINT feedbackId = 116;
+constexpr UINT searchId = 117;
+constexpr UINT findId = 118;
+constexpr UINT findPreviousId = 119;
+constexpr UINT findNextId = 120;
+constexpr UINT findCloseId = 121;
+constexpr UINT appIconId = 201;
+constexpr UINT_PTR refreshTimer = 1;
+constexpr UINT_PTR frameTimer = 3;
+constexpr UINT_PTR autosaveTimer = 4;
+constexpr int sidebarMinimum = 190;
+constexpr int sidebarMaximum = 480;
+constexpr UINT linkMessage = WM_APP + 2;
+constexpr UINT openTreeNoteMessage = WM_APP + 4;
+constexpr UINT scrollLayoutMessage = WM_APP + 5;
+constexpr UINT searchMessage = WM_APP + 6;
+
+std::wstring getSetting(const wchar_t* name) {
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, name, RRF_RT_REG_SZ, nullptr,
+                     nullptr, &bytes) != ERROR_SUCCESS) return {};
+    std::wstring value(bytes / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, name, RRF_RT_REG_SZ, nullptr,
+                     value.data(), &bytes) != ERROR_SUCCESS) return {};
+    value.resize(wcslen(value.c_str()));
+    return value;
+}
+
+void setSetting(const wchar_t* name, const std::wstring& value) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, name, REG_SZ, value.c_str(),
+                    static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+}
+
+struct Lines {
+    std::vector<std::wstring_view> content;
+    std::vector<std::wstring_view> endings;
+
+    explicit Lines(std::wstring_view text) {
+        std::size_t start = 0;
+        while (true) {
+            const auto end = text.find_first_of(L"\r\n", start);
+            content.push_back(text.substr(start, end - start));
+            if (end == text.npos) break;
+            const auto width = text.substr(end, 2) == L"\r\n" ? 2u : 1u;
+            endings.push_back(text.substr(end, width));
+            start = end + width;
+        }
+    }
+};
+
+std::wstring preserveEndings(std::wstring_view original, std::wstring_view edited) {
+    const Lines oldLines(original);
+    const Lines newLines(edited);
+    const auto& old = oldLines.content;
+    const auto& now = newLines.content;
+    std::size_t prefix = 0;
+    while (prefix < std::min(old.size(), now.size()) && old[prefix] == now[prefix])
+        ++prefix;
+    std::size_t suffix = 0;
+    while (suffix < std::min(old.size(), now.size()) - prefix &&
+           old[old.size() - 1 - suffix] == now[now.size() - 1 - suffix]) ++suffix;
+    const std::wstring_view defaultEnding = oldLines.endings.empty()
+        ? L"\n" : oldLines.endings.front();
+
+    std::wstring result;
+    result.reserve(edited.size());
+    for (std::size_t i = 0; i < now.size(); ++i) {
+        result.append(now[i]);
+        if (i == newLines.endings.size()) break;
+        const auto oldIndex = i >= now.size() - suffix ? old.size() - (now.size() - i) : i;
+        const bool corresponding = i < prefix || i >= now.size() - suffix ||
+                                   now.size() == old.size();
+        result.append(corresponding && oldIndex < oldLines.endings.size()
+            ? oldLines.endings[oldIndex] : defaultEnding);
+    }
+    return result;
+}
+
+enum class WriteResult { saved, conflict, failed };
+
+WriteResult replaceNote(const fs::path& path, const std::string& bytes,
+                        const std::string& original) {
+    GUID id{};
+    if (FAILED(CoCreateGuid(&id))) return WriteResult::failed;
+    wchar_t token[40]{};
+    StringFromGUID2(id, token, static_cast<int>(std::size(token)));
+    const auto temporary = path.parent_path() / (std::wstring(L".striker-") + token + L".tmp");
+    const HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return WriteResult::failed;
+    DWORD written = 0;
+    const auto length = static_cast<DWORD>(bytes.size());
+    const bool complete = WriteFile(file, bytes.data(), length, &written, nullptr) &&
+                          written == length && FlushFileBuffers(file);
+    CloseHandle(file);
+
+    WriteResult result = WriteResult::failed;
+    if (complete) {
+        try {
+            if (readBytes(path) != original) {
+                result = WriteResult::conflict;
+            } else if (ReplaceFileW(path.c_str(), temporary.c_str(), nullptr, 0, nullptr, nullptr)) {
+                result = WriteResult::saved;
+            }
+        } catch (const std::runtime_error&) {
+            result = WriteResult::conflict;
+        }
+    }
+    if (result != WriteResult::saved) DeleteFileW(temporary.c_str());
+    return result;
+}
+
+struct FileStamp {
+    FILETIME time{};
+    DWORD sizeHigh{};
+    DWORD sizeLow{};
+
+    bool operator==(const FileStamp& rhs) const {
+        return CompareFileTime(&time, &rhs.time) == 0 &&
+               sizeHigh == rhs.sizeHigh && sizeLow == rhs.sizeLow;
+    }
+};
+
+std::optional<FileStamp> fileStamp(const fs::path& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
+        return std::nullopt;
+    return FileStamp{data.ftLastWriteTime, data.nFileSizeHigh, data.nFileSizeLow};
+}
+
+bool isMarkdown(const fs::path& path) {
+    return _wcsicmp(path.extension().c_str(), L".md") == 0;
+}
+
+bool samePath(const fs::path& left, const fs::path& right) {
+    return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+const wchar_t* invalidTitle(std::wstring_view title, std::size_t extensionLength) {
+    if (title.empty() || title.find_first_not_of(L" .") == title.npos)
+        return L"Enter a note title.";
+    if (title.back() == L'.' || title.back() == L' ')
+        return L"A note title cannot end with a space or a period.";
+    if (title.find_first_of(L"<>:\"/\\|?*") != title.npos ||
+        std::ranges::any_of(title, [](wchar_t ch) { return ch < L' '; }))
+        return L"A note title cannot contain < > : \" / \\ | ? * or control characters.";
+    if (title.size() + extensionLength > 255) return L"The note title is too long.";
+    auto device = title.substr(0, title.find(L'.'));
+    while (!device.empty() && device.back() == L' ') device.remove_suffix(1);
+    const auto equals = [](std::wstring_view value, std::wstring_view expected) {
+        return CompareStringOrdinal(value.data(), static_cast<int>(value.size()),
+                                    expected.data(), static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
+    };
+    for (const auto reserved : {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"})
+        if (equals(device, reserved)) return L"Windows reserves this file name.";
+    if (device.size() == 4 && (equals(device.substr(0, 3), L"COM") || equals(device.substr(0, 3), L"LPT")) &&
+        std::wstring_view(L"123456789¹²³").find(device.back()) != device.npos)
+        return L"Windows reserves this file name.";
+    return nullptr;
+}
+
+LRESULT CALLBACK editorProc(HWND editor, UINT message, WPARAM wParam, LPARAM lParam,
+                            UINT_PTR, DWORD_PTR data);
+LRESULT CALLBACK treeProc(HWND tree, UINT message, WPARAM wParam, LPARAM lParam,
+                          UINT_PTR, DWORD_PTR data);
+LRESULT CALLBACK treeViewportProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+                                  UINT_PTR, DWORD_PTR);
+LRESULT CALLBACK titleProc(HWND title, UINT message, WPARAM wParam, LPARAM lParam,
+                           UINT_PTR, DWORD_PTR data);
+
+class App;
+
+struct Document {
+    HWND editor{};
+    fs::path path;
+    std::string originalBytes;
+    std::wstring originalText;
+    std::wstring saveError;
+    std::optional<FileStamp> stamp;
+    MarkdownPreview preview;
+    EditorView view;
+    bool settingText = false;
+    bool savePending = false;
+
+    ~Document() {
+        if (editor) DestroyWindow(editor);
+    }
+
+    bool dirty() const {
+        return !settingText && SendMessageW(editor, EM_GETMODIFY, 0, 0) != 0;
+    }
+};
+
+class App {
+public:
+    HWND window{};
+    HWND tree{};
+    HWND treeViewport{};
+    HWND vaultName{};
+    HWND emptyState{};
+    HWND status{};
+    HWND openButton{};
+    HWND searchButton{};
+    HWND findInput{}, findPrevious{}, findNext{}, findClose{}, findStatus{};
+    HWND title{};
+    HWND feedback{};
+    HWND previewButton{};
+    HWND themeButton{};
+    HWND sidebarButton{};
+    HWND minimizeButton{};
+    HWND maximizeButton{};
+    HWND closeWindowButton{};
+    HINSTANCE instance{};
+    HFONT uiFont{};
+    HFONT headingFont{};
+    HFONT editorFont{};
+    HFONT titleFont{};
+    HIMAGELIST vaultIcons{};
+    fs::path root;
+    struct TreeEntry { fs::path path; HTREEITEM item; std::wstring label; bool folder; };
+    std::vector<TreeEntry> treeEntries;
+    struct Location {
+        fs::path file;
+        CHARRANGE selection;
+        POINT scroll;
+    };
+    std::vector<Location> history;
+    TabStrip tabStrip;
+    SidebarSplitter splitter;
+    ScrollRail treeRail;
+    ScrollRail editorRail;
+    WheelScroll wheel;
+    HANDLE frameClock{};
+    bool frameClockArmed = false;
+    bool frameTimerArmed = false;
+    std::vector<std::unique_ptr<Document>> tabs;
+    Document* current{};
+    VaultLinks links;
+    SearchPanel searchPanel;
+    VaultSearch searchIndex;
+    std::vector<fs::path> recent;
+    std::wstring sentSearch;
+    unsigned searchGeneration = 0;
+    bool finding = false;
+    std::vector<std::pair<long, long>> findMatches;
+    int findCurrent = -1;
+    bool livePreview = getSetting(L"EditorMode") != L"source";
+    bool sidebarVisible = true;
+    int sidebarWidth = 242;
+    std::optional<int> pendingSidebarWidth;
+    bool draggingSidebar = false;
+    bool scrollLayoutQueued = false;
+    ULONGLONG autosaveDeadline = 0;
+    std::wstring titleError;
+    bool feedbackVisible = false;
+    bool feedbackError = false;
+
+    ~App() {
+        if (frameClock) CloseHandle(frameClock);
+        if (vaultIcons) ImageList_Destroy(vaultIcons);
+        for (auto font : {uiFont, headingFont, editorFont, titleFont}) {
+            if (font) DeleteObject(font);
+        }
+    }
+
+    HWND editor() const { return current ? current->editor : nullptr; }
+    HWND editorView() const { return current ? current->view.window() : nullptr; }
+
+    const fs::path& note() const {
+        static const fs::path empty;
+        return current ? current->path : empty;
+    }
+
+    HWND control(const wchar_t* name, const wchar_t* text, DWORD style, UINT id = 0) const {
+        return CreateWindowExW(0, name, text, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
+                               0, 0, 0, 0, window,
+                               reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance, nullptr);
+    }
+
+    bool createControls() {
+        ui::setDark(getSetting(L"Theme") == L"dark");
+        const auto savedWidth = getSetting(L"SidebarWidth");
+        if (!savedWidth.empty()) {
+            wchar_t* end = nullptr;
+            const auto value = wcstol(savedWidth.c_str(), &end, 10);
+            if (!*end && value >= 154 && value <= sidebarMaximum)
+                sidebarWidth = static_cast<int>(std::max<long>(value, sidebarMinimum));
+        }
+        openButton = control(L"BUTTON", L"Open vault", WS_TABSTOP | BS_OWNERDRAW, openVaultId);
+        searchButton = control(L"BUTTON", L"Find a note (Ctrl+P)", WS_TABSTOP | BS_OWNERDRAW, searchId);
+        findInput = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, findId);
+        findPrevious = control(L"BUTTON", L"Prev", WS_TABSTOP | BS_OWNERDRAW, findPreviousId);
+        findNext = control(L"BUTTON", L"Next", WS_TABSTOP | BS_OWNERDRAW, findNextId);
+        findClose = control(L"BUTTON", L"×", WS_TABSTOP | BS_OWNERDRAW, findCloseId);
+        findStatus = control(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS);
+        for (auto child : {findInput, findPrevious, findNext, findClose, findStatus}) ShowWindow(child, SW_HIDE);
+        SendMessageW(findInput, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Find in this note…"));
+        SendMessageW(findInput, EM_SETLIMITTEXT, 512, 0);
+        title = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, titleId);
+        feedback = control(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, feedbackId);
+        ShowWindow(feedback, SW_HIDE);
+        previewButton = control(L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW, previewId);
+        themeButton = control(L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW, themeId);
+        sidebarButton = control(L"BUTTON", L"Hide file sidebar", WS_TABSTOP | BS_OWNERDRAW, sidebarId);
+        minimizeButton = control(L"BUTTON", L"Minimize", BS_OWNERDRAW, minimizeId);
+        maximizeButton = control(L"BUTTON", L"Maximize", BS_OWNERDRAW, maximizeId);
+        closeWindowButton = control(L"BUTTON", L"Close window", BS_OWNERDRAW, closeWindowId);
+        vaultName = control(L"STATIC", L"Vault", SS_LEFTNOWORDWRAP | SS_CENTERIMAGE | SS_ENDELLIPSIS);
+        treeViewport = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0, 0, 0, 0, window, nullptr, instance, nullptr);
+        tree = CreateWindowExW(0, WC_TREEVIEWW, L"Vault files", WS_CHILD | WS_VISIBLE |
+            WS_TABSTOP | WS_CLIPSIBLINGS | TVS_HASBUTTONS | TVS_LINESATROOT |
+            TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL,
+            0, 0, 0, 0, treeViewport, nullptr, instance, nullptr);
+        emptyState = control(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS);
+        status = control(L"STATIC", L"", SS_LEFTNOWORDWRAP | SS_CENTERIMAGE | SS_PATHELLIPSIS);
+        if (!openButton || !title || !feedback || !previewButton || !themeButton || !sidebarButton ||
+            !minimizeButton || !maximizeButton || !closeWindowButton || !vaultName ||
+            !emptyState || !treeViewport || !tree || !status || !searchButton || !findInput ||
+            !findPrevious || !findNext || !findClose || !findStatus)
+            return false;
+        if (!searchPanel.attach(window, instance, [this](std::wstring query) { requestSearch(std::move(query)); },
+                [this](SearchHit hit) { openSearchHit(hit); }, [this] { closeSearch(); }))
+            return false;
+        if (!tabStrip.attach(window, instance, [this](std::size_t index, bool close) {
+                if (close) closeTab(index);
+                else if (index < tabs.size()) visit(tabs[index]->path);
+            }, [this] { chooseNote(); }))
+            return false;
+        if (!splitter.attach(window, instance, [this](int x, bool commit) { resizeSidebar(x, commit); }) ||
+            !treeRail.attach(window, instance, true) || !editorRail.attach(window, instance, false) ||
+            !SetWindowSubclass(treeViewport, treeViewportProc, 1, 0) ||
+            !SetWindowSubclass(tree, treeProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
+            !SetWindowSubclass(title, titleProc, 1, reinterpret_cast<DWORD_PTR>(this)))
+            return false;
+        SetWindowTheme(tree, L"Explorer", nullptr);
+        SendMessageW(tree, TVM_SETEXTENDEDSTYLE, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+        setFonts();
+        applyTheme(false);
+        update();
+        SetTimer(window, refreshTimer, 1000, nullptr);
+        return true;
+    }
+
+    bool createEditor(Document& doc) {
+        doc.editor = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | ES_MULTILINE |
+                                    ES_AUTOVSCROLL | ES_WANTRETURN,
+                                    0, 0, 800, 600, window, nullptr, instance, nullptr);
+        if (!doc.editor ||
+            !SetWindowSubclass(doc.editor, editorProc, 1, reinterpret_cast<DWORD_PTR>(&doc)))
+            return false;
+        doc.preview.attach(doc.editor);
+        RevokeDragDrop(doc.editor);
+        SendMessageW(doc.editor, EM_EXLIMITTEXT, 0, std::numeric_limits<int>::max() - 1);
+        SendMessageW(doc.editor, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_SELCHANGE);
+        if (!doc.view.attach(window, doc.editor, instance, doc.preview,
+                [this, &doc](WPARAM input) { return current == &doc && scrollWheel(input); },
+                [this, &doc] { if (current == &doc) stopWheel(); },
+                [this, &doc](long position) { return current == &doc && followAt(position); },
+                [this, &doc] { if (current == &doc) queueScrollbars(); }))
+            return false;
+        return true;
+    }
+
+    void setVaultIcons(UINT dpi) {
+        if (const auto icons = ui::createVaultIcons(dpi)) {
+            TreeView_SetImageList(tree, icons, TVSIL_NORMAL);
+            if (vaultIcons) ImageList_Destroy(vaultIcons);
+            vaultIcons = icons;
+        }
+    }
+
+    void setFonts() {
+        const auto dpi = GetDpiForWindow(window);
+        const auto makeFont = [dpi](int points, int weight, const wchar_t* face) {
+            return CreateFontW(-MulDiv(points, dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
+        };
+        const auto oldUi = uiFont;
+        const auto oldHeading = headingFont;
+        const auto oldEditor = editorFont;
+        const auto oldTitle = titleFont;
+        uiFont = makeFont(10, FW_NORMAL, L"Segoe UI");
+        headingFont = makeFont(11, FW_SEMIBOLD, L"Segoe UI");
+        editorFont = makeFont(13, FW_NORMAL, L"Segoe UI");
+        titleFont = makeFont(29, FW_BOLD, L"Segoe UI");
+        for (auto control : {openButton, previewButton, themeButton, tree, status, findInput, findStatus})
+            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
+        tabStrip.setFont(uiFont);
+        SendMessageW(vaultName, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
+        SendMessageW(emptyState, WM_SETFONT, reinterpret_cast<WPARAM>(editorFont), TRUE);
+        SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont), TRUE);
+        SendMessageW(feedback, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
+        SendMessageW(title, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+        TreeView_SetItemHeight(tree, MulDiv(31, dpi, 96));
+        TreeView_SetIndent(tree, MulDiv(20, dpi, 96));
+        setVaultIcons(dpi);
+        for (auto font : {oldUi, oldHeading, oldEditor, oldTitle}) if (font) DeleteObject(font);
+    }
+
+    struct Workspace {
+        RECT area{};
+        UINT dpi{};
+        int sidebar{};
+        int toolbar{};
+        int footer{};
+        int line{};
+
+        int px(int dip) const { return MulDiv(dip, dpi, 96); }
+    };
+
+    Workspace workspace() const {
+        RECT area{};
+        GetClientRect(window, &area);
+        const auto dpi = GetDpiForWindow(window);
+        const auto minimum = MulDiv(sidebarMinimum, dpi, 96);
+        const auto limit = std::max(minimum, std::min(MulDiv(sidebarMaximum, dpi, 96),
+                             static_cast<int>(area.right) - MulDiv(366, dpi, 96)));
+        const auto side = sidebarVisible ? std::clamp(MulDiv(sidebarWidth, dpi, 96), minimum, limit) : 0;
+        return {area, dpi, side, MulDiv(48, dpi, 96), MulDiv(34, dpi, 96),
+                std::max(1, MulDiv(1, dpi, 96))};
+    }
+
+    void layout(std::optional<int> previousSidebar = {}) {
+        if (!draggingSidebar && wheel.active()) stopWheel();
+        const auto view = workspace();
+        const auto px = [&view](int dip) { return view.px(dip); };
+        const int width = view.area.right;
+        const int height = view.area.bottom;
+        const int left = view.sidebar ? view.sidebar + view.line : view.line;
+        const int top = view.toolbar + view.line;
+        const int bodyWidth = std::max(0, width - left);
+        const int bodyHeight = std::max(0, height - top - view.footer - view.line);
+        const int captionWidth = px(36);
+        const int captionLeft = width - px(5) - captionWidth * 3;
+        const int tabLeft = view.sidebar ? left + px(3) : px(126);
+        const int footer = height - view.footer;
+        const int previewX = width - px(105);
+        const int themeX = view.sidebar ? view.sidebar - px(43) : previewX - px(36);
+        const int treeWidth = std::max(0, view.sidebar - px(20));
+        const int treeHeight = std::max(0, footer - top - px(8));
+        const int railWidth = GetSystemMetricsForDpi(SM_CXVSCROLL, view.dpi);
+        const int viewportWidth = std::max(0, treeWidth - railWidth - 1);
+        RECT oldViewport{};
+        GetClientRect(treeViewport, &oldViewport);
+        const auto resizeTree = [&] {
+            SetWindowPos(tree, nullptr, 0, 0, treeWidth, treeHeight,
+                         SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW);
+        };
+        // The tree's system scrollbar always lies outside its parent's visible
+        // bounds. With a growing sidebar, widen the tree before its viewport.
+        const bool growing = viewportWidth > oldViewport.right;
+        if (view.sidebar && growing) resizeTree();
+
+        // Move the sibling controls as one layout. Copying their previous pixels
+        // during a drag can leave the old divider and scrollbar behind.
+        auto positions = BeginDeferWindowPos(21);
+        if (!positions) return;
+        // During a sidebar gesture the rest of the chrome is already valid.
+        // Include the strip where the workspace background changes color.
+        const auto damage = previousSidebar ? CreateRectRgn(
+            std::min(*previousSidebar, view.sidebar), 0,
+            std::max(*previousSidebar, view.sidebar) + view.line, height) : nullptr;
+        const auto include = [&](const RECT& rect) {
+            if (!damage || IsRectEmpty(&rect)) return;
+            if (const auto region = CreateRectRgnIndirect(&rect)) {
+                CombineRgn(damage, damage, region, RGN_OR);
+                DeleteObject(region);
+            }
+        };
+        const auto place = [&](HWND child, int x, int y, int w, int h, UINT visibility = 0) {
+            if (!positions) return;
+            if (damage) {
+                RECT oldArea{};
+                GetWindowRect(child, &oldArea);
+                MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&oldArea), 2);
+                const RECT nextArea{x, y, x + w, y + h};
+                const bool visible = (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0;
+                const bool show = (visibility & SWP_HIDEWINDOW) == 0 &&
+                                  (visible || (visibility & SWP_SHOWWINDOW));
+                if (visible == show && EqualRect(&oldArea, &nextArea)) return;
+                if (visible) include(oldArea);
+                if (show) include(nextArea);
+            }
+            positions = DeferWindowPos(positions, child, nullptr, x, y, w, h,
+                SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_NOZORDER | visibility);
+        };
+        place(openButton, px(12), px(8), px(32), px(32));
+        place(searchButton, px(view.sidebar ? 49 : 86), px(8), px(32), px(32));
+        place(sidebarButton, view.sidebar ? view.sidebar - px(43) : px(49), px(8), px(32), px(32));
+        place(minimizeButton, captionLeft, px(6), captionWidth, px(34));
+        place(maximizeButton, captionLeft + captionWidth, px(6), captionWidth, px(34));
+        place(closeWindowButton, captionLeft + 2 * captionWidth, px(6), captionWidth, px(34));
+        place(tabStrip.window(), tabLeft, 0, std::max(0, captionLeft - tabLeft - px(8)), view.toolbar);
+        if (view.sidebar) {
+            place(vaultName, px(18), footer, view.sidebar - px(64), view.footer);
+            place(treeViewport, px(10), top + px(3), viewportWidth, treeHeight);
+            place(splitter.window(), view.sidebar - px(4), top,
+                  px(8) + view.line, std::max(0, footer - top), SWP_SHOWWINDOW);
+        }
+        place(themeButton, themeX, footer + px(2), px(32), view.footer - px(4));
+        place(previewButton, previewX, footer + px(4), px(94), view.footer - px(8));
+        place(emptyState, left + px(20), top + bodyHeight / 2 - px(16),
+              std::max(0, bodyWidth - px(40)), px(32));
+        place(status, left + px(20), footer,
+              std::max(0, (view.sidebar ? previewX : themeX) - left - px(28)), view.footer);
+        const auto inset = px(EditorView::sideInset);
+        const auto columnWidth = std::max(0, bodyWidth - 2 * inset);
+        place(feedback, left + inset, top + px(current ? 89 : 32), columnWidth, px(48),
+              feedbackVisible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        const auto header = px(feedbackVisible ? 142 : 91);
+        const bool showFind = finding && current;
+        const int findY = top + header;
+        const int findWidth = std::clamp(columnWidth - px(184), 0, px(336));
+        const int findX = left + inset;
+        const UINT findVisibility = showFind ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        place(findInput, findX, findY + px(4), findWidth, px(24), findVisibility);
+        place(findStatus, findX + findWidth, findY, px(62), px(29), findVisibility);
+        const int findButtons = findX + findWidth + px(62);
+        place(findPrevious, findButtons, findY, px(45), px(29), findVisibility);
+        place(findNext, findButtons + px(46), findY, px(45), px(29), findVisibility);
+        place(findClose, findButtons + px(92), findY, px(28), px(29), findVisibility);
+        if (current) {
+            place(title, left + inset, top + px(32), columnWidth, px(52));
+            const auto editorTop = header + (showFind ? px(34) : 0);
+            // Keep enough surface for the widest viewport during the drag.
+            // Only the logical width changes as the divider moves.
+            const int editorWidth = draggingSidebar
+                ? std::max(bodyWidth, width - px(sidebarMinimum) - view.line) : bodyWidth;
+            current->view.setViewportWidth(draggingSidebar
+                ? std::optional(std::max(1, bodyWidth - railWidth)) : std::nullopt);
+            place(editorView(), left, top + editorTop, editorWidth, std::max(0, bodyHeight - editorTop));
+        }
+        if (!positions || !EndDeferWindowPos(positions)) {
+            if (damage) DeleteObject(damage);
+            return;
+        }
+        if (view.sidebar && !growing) resizeTree();
+        if (!previousSidebar)
+            SetWindowTextW(maximizeButton, IsZoomed(window) ? L"Restore window" : L"Maximize");
+        syncScrollbars();
+        if (!previousSidebar) searchPanel.fit();
+        if (damage) {
+            RedrawWindow(window, nullptr, damage, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            // Complete the lightweight tab-strip paint before the editor lays
+            // out the note for the new width.
+            UpdateWindow(tabStrip.window());
+            DeleteObject(damage);
+        } else {
+            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
+    }
+
+    void paint() const {
+        PAINTSTRUCT state{};
+        const HDC dc = BeginPaint(window, &state);
+        const auto view = workspace();
+        const int width = view.area.right;
+        const int height = view.area.bottom;
+        const auto& theme = ui::colors();
+        ui::fill(dc, state.rcPaint, theme.paper);
+        ui::fill(dc, {0, 0, width, view.toolbar}, theme.toolbar);
+        if (view.sidebar) {
+            ui::fill(dc, {0, 0, view.sidebar, height}, theme.sidebar);
+            ui::fill(dc, {view.sidebar, 0, view.sidebar + view.line, height}, theme.rule);
+        }
+        const int footer = height - view.footer;
+        ui::fill(dc, {0, footer - view.line, width, footer}, theme.rule);
+        EndPaint(window, &state);
+    }
+
+    LRESULT hitFrame(POINT screen) const {
+        RECT frame{};
+        GetWindowRect(window, &frame);
+        const auto view = workspace();
+        const int edge = view.px(6);
+        if (!IsZoomed(window)) {
+            const bool left = screen.x < frame.left + edge;
+            const bool right = screen.x >= frame.right - edge;
+            if (screen.y < frame.top + edge)
+                return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+            if (screen.y >= frame.bottom - edge)
+                return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+            if (left || right) return left ? HTLEFT : HTRIGHT;
+        }
+        ScreenToClient(window, &screen);
+        return screen.y >= 0 && screen.y < view.toolbar ? HTCAPTION : HTCLIENT;
+    }
+
+    void toggleSidebar() {
+        sidebarVisible = !sidebarVisible;
+        const auto show = sidebarVisible ? SW_SHOWNA : SW_HIDE;
+        ShowWindow(treeViewport, show);
+        ShowWindow(vaultName, show);
+        ShowWindow(splitter.window(), show);
+        SetWindowTextW(sidebarButton, sidebarVisible ? L"Hide file sidebar" : L"Show file sidebar");
+        layout();
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        if (current) SetFocus(editorView());
+    }
+
+    void resizeSidebar(int x, bool commit) {
+        const auto view = workspace();
+        if (!view.dpi) return;
+        const auto available = MulDiv(view.area.right, 96, view.dpi);
+        const auto maximum = std::clamp(available - 366, sidebarMinimum, sidebarMaximum);
+        const auto next = std::clamp(MulDiv(x, 96, view.dpi), sidebarMinimum, maximum);
+        if (!commit) {
+            if (!draggingSidebar && next == sidebarWidth) return;
+            draggingSidebar = true;
+            pendingSidebarWidth = next;
+            wheel.cancel();
+            armFrameClock();
+            return;
+        }
+        const bool refitEditor = draggingSidebar || sidebarWidth != next;
+        draggingSidebar = false;
+        pendingSidebarWidth.reset();
+        sidebarWidth = next;
+        if (refitEditor) layout(view.sidebar);
+        setSetting(L"SidebarWidth", std::to_wstring(sidebarWidth));
+        stopFrameClockIfIdle();
+    }
+
+    void syncScrollbars() {
+        treeRail.update(sidebarVisible ? tree : nullptr);
+        const auto edge = draggingSidebar ? std::optional<int>(workspace().area.right) : std::nullopt;
+        editorRail.update(editorView(), edge);
+    }
+
+    void queueScrollbars() {
+        if (!scrollLayoutQueued)
+            scrollLayoutQueued = PostMessageW(window, scrollLayoutMessage, 0, 0) != FALSE;
+    }
+
+    void stopWheel() {
+        wheel.cancel();
+        stopFrameClockIfIdle();
+    }
+
+    void stopFrameClockIfIdle() {
+        if (draggingSidebar || wheel.active()) return;
+        if (frameClockArmed) {
+            CancelWaitableTimer(frameClock);
+            frameClockArmed = false;
+        }
+        if (frameTimerArmed) {
+            KillTimer(window, frameTimer);
+            frameTimerArmed = false;
+        }
+    }
+
+    void stepFrame() {
+        if (pendingSidebarWidth) {
+            const auto width = *pendingSidebarWidth;
+            pendingSidebarWidth.reset();
+            if (sidebarWidth != width) {
+                const auto previousSidebar = workspace().sidebar;
+                sidebarWidth = width;
+                layout(previousSidebar);
+            }
+        }
+        if (wheel.active()) stepWheel();
+    }
+
+    void stepWheel() {
+        if (!current || !wheel.active()) {
+            stopWheel();
+            return;
+        }
+        double offset = 0;
+        const bool next = wheel.advanceView(offset);
+        current->view.setOffset(offset);
+        if (!next) stopWheel();
+        UpdateWindow(editorView());
+    }
+
+    bool scrollWheel(WPARAM movement) {
+        if (!current || (GET_KEYSTATE_WPARAM(movement) & (MK_CONTROL | MK_SHIFT))) return false;
+        const auto delta = GET_WHEEL_DELTA_WPARAM(movement);
+        if (!delta) return true;
+        current->view.ensureLayout();
+        if (!wheel.start(editorView(), delta, MulDiv(24, GetDpiForWindow(editorView()), 96),
+                         current->view.offset())) {
+            stopWheel();
+            return false;
+        }
+        armFrameClock();
+        return true;
+    }
+
+    void armFrameClock() {
+        if (draggingSidebar || wheel.active()) {
+            if (frameClockArmed || frameTimerArmed) return;
+            if (frameClock) {
+                DWM_TIMING_INFO timing{};
+                timing.cbSize = sizeof(timing);
+                double refresh = 60;
+                if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) &&
+                    timing.rateRefresh.uiNumerator && timing.rateRefresh.uiDenominator)
+                    refresh = static_cast<double>(timing.rateRefresh.uiNumerator) /
+                              timing.rateRefresh.uiDenominator;
+                const auto period = static_cast<LONG>(1000.0 / std::clamp(refresh, 30.0, 240.0) + 0.5);
+                LARGE_INTEGER due{};
+                due.QuadPart = -10000LL * period;
+                frameClockArmed = SetWaitableTimer(frameClock, &due, period, nullptr, nullptr, FALSE) != FALSE;
+            }
+            if (!frameClockArmed) armFrameTimer();
+        }
+    }
+
+    void armFrameTimer() {
+        frameTimerArmed = SetTimer(window, frameTimer, 12, nullptr) != 0;
+    }
+
+    bool drawIconButton(const DRAWITEMSTRUCT& item) const {
+        const auto& theme = ui::colors();
+        auto color = theme.toolbar;
+        ui::Icon glyph{};
+        switch (item.CtlID) {
+            case openVaultId: glyph = ui::Icon::folder; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
+            case searchId: glyph = ui::Icon::search; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
+            case sidebarId: glyph = ui::Icon::sidebar; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
+            case themeId: glyph = theme.dark ? ui::Icon::sun : ui::Icon::moon;
+                          color = sidebarVisible ? theme.sidebar : theme.paper; break;
+            case minimizeId: glyph = ui::Icon::minimize; break;
+            case maximizeId: glyph = IsZoomed(window) ? ui::Icon::restore : ui::Icon::maximize; break;
+            case closeWindowId: glyph = ui::Icon::close; break;
+            default: return false;
+        }
+        ui::paintIconButton(item, GetDpiForWindow(window), glyph, color);
+        return true;
+    }
+
+    LRESULT paintTree(NMTVCUSTOMDRAW& draw) const {
+        if (draw.nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (draw.nmcd.dwDrawStage != CDDS_ITEMPREPAINT || draw.nmcd.lItemlParam <= 0 ||
+            static_cast<std::size_t>(draw.nmcd.lItemlParam) > treeEntries.size()) return CDRF_DODEFAULT;
+        const auto& entry = treeEntries[static_cast<std::size_t>(draw.nmcd.lItemlParam - 1)];
+        const auto item = reinterpret_cast<HTREEITEM>(draw.nmcd.dwItemSpec);
+        RECT label{};
+        if (!TreeView_GetItemRect(tree, item, &label, TRUE)) return CDRF_DODEFAULT;
+        RECT row{};
+        GetClientRect(tree, &row);
+        RECT viewport{};
+        GetClientRect(treeViewport, &viewport);
+        row.right = std::min(row.right, viewport.right);
+        row.left += 1;
+        row.right -= 1;
+        row.top = label.top;
+        row.bottom = label.bottom;
+        const auto dc = draw.nmcd.hdc;
+        const auto saved = SaveDC(dc);
+        const auto& theme = ui::colors();
+        const bool selected = TreeView_GetSelection(tree) == item;
+        const auto dpi = GetDpiForWindow(tree);
+        const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
+        ui::fill(dc, row, theme.sidebar);
+        if (selected) ui::rounded(dc, row, theme.selection, px(5));
+        else if (draw.nmcd.uItemState & CDIS_HOT) ui::rounded(dc, row, theme.hover, px(5));
+        const int center = (row.top + row.bottom) / 2;
+        label.left -= px(14);
+        if (entry.folder) {
+            TVITEMW info{};
+            info.mask = TVIF_CHILDREN;
+            info.hItem = item;
+            if (TreeView_GetItem(tree, &info) && info.cChildren) {
+                const auto left = label.left - px(11);
+                const bool expanded = (TreeView_GetItemState(tree, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+                POINT points[3] = {{left - px(2), center - px(3)}, {left + px(2), center},
+                                    {left - px(2), center + px(3)}};
+                if (expanded) {
+                    points[0] = {left - px(3), center - px(2)};
+                    points[1] = {left, center + px(2)};
+                    points[2] = {left + px(3), center - px(2)};
+                }
+                SelectObject(dc, GetStockObject(DC_PEN));
+                SetDCPenColor(dc, theme.secondary);
+                Polyline(dc, points, 3);
+            }
+        }
+        SelectObject(dc, uiFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, selected ? theme.text : theme.secondary);
+        label.right = row.right - px(7);
+        label.left = std::min(label.left, label.right - px(22));
+        DrawTextW(dc, entry.label.c_str(), -1, &label,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RestoreDC(dc, saved);
+        return CDRF_SKIPDEFAULT;
+    }
+
+    bool dirty() const {
+        return current && current->dirty();
+    }
+
+    std::size_t tabIndex() const {
+        const auto it = std::ranges::find_if(tabs, [this](const auto& tab) { return tab.get() == current; });
+        return it == tabs.end() ? TabStrip::noTab : static_cast<std::size_t>(it - tabs.begin());
+    }
+
+    void update(std::wstring message = {}, bool error = false) {
+        const auto filename = current ? note().stem().wstring() : L"";
+        const auto heading = filename + (dirty() ? L" *" : L"");
+        const auto caption = current ? heading + L" | Striker Note" : L"Striker Note";
+        SetWindowTextW(window, caption.c_str());
+        std::vector<TabStrip::Item> labels;
+        labels.reserve(tabs.size());
+        for (const auto& tab : tabs)
+            labels.push_back({tab->path.stem().wstring(), tab->dirty()});
+        tabStrip.update(std::move(labels), tabIndex());
+        const auto vaultTitle = root.filename().wstring();
+        SetWindowTextW(vaultName, vaultTitle.empty() ? L"Vault" : vaultTitle.c_str());
+        EnableWindow(previewButton, current != nullptr);
+        if (!current) {
+            SetWindowTextW(emptyState, root.empty() ? L"Open a vault to start writing."
+                                                    : L"Choose a note from the file list.");
+        }
+        ShowWindow(emptyState, current ? SW_HIDE : SW_SHOWNA);
+        ShowWindow(title, current ? SW_SHOWNA : SW_HIDE);
+        SetWindowTextW(previewButton, livePreview ? L"Source mode" : L"Live Preview");
+        if (!titleError.empty()) {
+            message = titleError;
+            error = true;
+        } else if (current && !current->saveError.empty()) {
+            message = current->saveError;
+            error = true;
+        }
+        feedbackError = error;
+        SetWindowTextW(feedback, message.c_str());
+        const auto showFeedback = !message.empty();
+        if (feedbackVisible != showFeedback) {
+            feedbackVisible = showFeedback;
+            layout();
+        }
+        const auto footer = current ? note().lexically_relative(root).wstring() +
+            (livePreview ? L"    Live Preview" : L"    Source") +
+            (dirty() ? (current->saveError.empty() ? L"  ·  Saving…" : L"  ·  Unsaved") : L"  ·  UTF-8") :
+            root.empty() ? L"Open a vault to start writing.  Ctrl+O" : L"Choose a Markdown file in " + root.wstring();
+        SetWindowTextW(status, footer.c_str());
+    }
+
+    void applyTheme(bool repaint) {
+        const auto& theme = ui::colors();
+        const BOOL dark = theme.dark;
+        DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &theme.toolbar, sizeof(COLORREF));
+        DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &theme.text, sizeof(COLORREF));
+        TreeView_SetBkColor(tree, theme.sidebar);
+        TreeView_SetTextColor(tree, theme.text);
+        SetWindowTextW(themeButton, theme.dark ? L"Switch to light theme" : L"Switch to dark theme");
+        if (!repaint) return;
+        setVaultIcons(GetDpiForWindow(window));
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+
+    void toggleTheme() {
+        stopWheel();
+        ui::setDark(!ui::colors().dark);
+        setSetting(L"Theme", ui::colors().dark ? L"dark" : L"light");
+        applyTheme(true);
+        if (current) SetFocus(editorView());
+    }
+
+    void showError(const wchar_t* message) const {
+        MessageBoxW(window, message, L"Striker Note", MB_OK | MB_ICONWARNING);
+    }
+
+    void togglePreview() {
+        stopWheel();
+        livePreview = !livePreview;
+        setSetting(L"EditorMode", livePreview ? L"live" : L"source");
+        if (current) {
+            current->view.setLivePreview(livePreview);
+            SetFocus(editorView());
+        }
+        update();
+    }
+
+    bool loadDocument(Document& doc, bool preserveSelection = false) {
+        if (current == &doc) stopWheel();
+        const auto& path = doc.path;
+        try {
+            const auto before = fileStamp(path);
+            auto bytes = readBytes(path);
+            auto text = decode(bytes);
+            const auto after = fileStamp(path);
+            if (!before || before != after) {
+                update(L"The note changed while it was opening. Try opening it again.", true);
+                return false;
+            }
+            CHARRANGE selection{};
+            POINT scroll{};
+            if (preserveSelection) {
+                SendMessageW(doc.editor, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+                SendMessageW(current == &doc ? editorView() : doc.editor,
+                             EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+            }
+            doc.settingText = true;
+            const BOOL loaded = SetWindowTextW(doc.editor, text.c_str());
+            doc.settingText = false;
+            if (!loaded) {
+                showError(L"The editor could not display this note.");
+                return false;
+            }
+            SendMessageW(doc.editor, EM_SETMODIFY, FALSE, 0);
+            SendMessageW(doc.editor, EM_EMPTYUNDOBUFFER, 0, 0);
+            doc.view.textChanged();
+            doc.preview.reset();
+            if (preserveSelection) {
+                SendMessageW(doc.editor, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+                SendMessageW(current == &doc ? editorView() : doc.editor,
+                             EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+            }
+            doc.originalBytes = std::move(bytes);
+            doc.originalText = std::move(text);
+            doc.stamp = after;
+            return true;
+        } catch (const std::runtime_error&) {
+            if (preserveSelection) update(L"Could not reload the externally changed note.", true);
+            else showError(L"Could not open this note. Check that it is readable UTF-8 Markdown.");
+            return false;
+        }
+    }
+
+    bool save(Document& doc) {
+        doc.savePending = false;
+        if (!doc.dirty()) return true;
+        const auto fail = [&](const wchar_t* error) {
+            doc.saveError = std::wstring(L"Autosave failed. ") + error;
+            update();
+            return false;
+        };
+        try {
+            auto text = preserveEndings(doc.originalText, richEditText(doc.editor, true));
+            auto bytes = encode(text, doc.originalBytes.starts_with(utf8Bom));
+            if (bytes != doc.originalBytes) {
+                switch (replaceNote(doc.path, bytes, doc.originalBytes)) {
+                    case WriteResult::conflict:
+                        return fail(L"The file changed on disk. Your edits are still in the editor.");
+                    case WriteResult::failed:
+                        return fail(L"Check that the file is writable.");
+                    case WriteResult::saved:
+                        break;
+                }
+                doc.stamp = fileStamp(doc.path);
+                searchIndex.changed(doc.path);
+            }
+            doc.originalBytes = std::move(bytes);
+            doc.originalText = std::move(text);
+            doc.saveError.clear();
+            SendMessageW(doc.editor, EM_SETMODIFY, FALSE, 0);
+            update();
+            return true;
+        } catch (const std::runtime_error&) {
+            return fail(L"Your edits are still in the editor.");
+        }
+    }
+
+    void autosave() {
+        const auto now = GetTickCount64();
+        if ((wheel.active() || draggingSidebar) && now < autosaveDeadline) {
+            // Keep synchronous file flushing out of short interactive gestures.
+            // The existing deadline still bounds how long edits can wait.
+            const auto delay = std::min<ULONGLONG>(150, autosaveDeadline - now);
+            SetTimer(window, autosaveTimer, static_cast<UINT>(delay), nullptr);
+            return;
+        }
+        KillTimer(window, autosaveTimer);
+        autosaveDeadline = 0;
+        for (const auto& doc : tabs)
+            if (doc->savePending) save(*doc);
+    }
+
+    void scheduleAutosave() {
+        current->savePending = true;
+        const auto now = GetTickCount64();
+        if (!autosaveDeadline) autosaveDeadline = now + 2000;
+        const auto remaining = autosaveDeadline > now ? autosaveDeadline - now : 1;
+        SetTimer(window, autosaveTimer, static_cast<UINT>(std::min<ULONGLONG>(650, remaining)), nullptr);
+    }
+
+    bool confirmClose(Document& doc) {
+        if (save(doc)) return true;
+        const auto question = doc.path.filename().wstring() + L"\n\n" + doc.saveError +
+                              L"\n\nDiscard the unsaved edits?";
+        const int answer = MessageBoxW(window, question.c_str(), L"Striker Note",
+                                       MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+        return answer == IDYES;
+    }
+
+    bool confirmCloseAll() {
+        for (const auto& doc : tabs) {
+            if (!confirmClose(*doc)) return false;
+        }
+        return true;
+    }
+
+    void refresh() {
+        if (!current) return;
+        const auto disk = fileStamp(note());
+        if (disk == current->stamp) return;
+        if (dirty() || !disk) {
+            if (!current->saveError.empty()) return;
+            update(disk ? L"The file changed on disk. Your edits are still in the editor."
+                           : L"The note is missing or unavailable on disk.", true);
+            return;
+        }
+        if (loadDocument(*current, true)) {
+            searchIndex.changed(note());
+            refreshFind(false);
+            update(L"Reloaded the note after an external edit.");
+        }
+    }
+
+    void closeSearch() {
+        searchPanel.hide();
+        SetFocus(current ? editorView() : tree);
+    }
+
+    void toggleSearch() {
+        if (searchPanel.visible()) {
+            closeSearch();
+            return;
+        }
+        if (root.empty()) {
+            update(L"Open a vault to search for notes.");
+            return;
+        }
+        stopWheel();
+        searchIndex.refresh();
+        searchPanel.show();
+    }
+
+    void requestSearch(std::wstring query) {
+        sentSearch = query;
+        searchGeneration = 0;
+        if (query.find_first_not_of(L" \t") == std::wstring::npos) {
+            std::vector<SearchHit> hits;
+            for (const auto& path : recent) {
+                std::error_code error;
+                if (!fs::is_regular_file(path, error)) continue;
+                const auto folder = path.parent_path().lexically_relative(root);
+                hits.push_back({path, path.stem().wstring(), folder == L"." ? L"" : folder.wstring(),
+                                {}, L"Recently opened", {}, {}, -1});
+            }
+            searchPanel.setHits(std::move(hits), L"Type a title or words from a note.");
+            return;
+        }
+        std::vector<SearchDraft> drafts;
+        try {
+            for (const auto& doc : tabs)
+                if (doc->dirty()) drafts.push_back({doc->path, richEditText(doc->editor, false)});
+        } catch (const std::runtime_error&) {
+            searchPanel.setHits({}, L"Could not read the open note for search.");
+            return;
+        }
+        searchGeneration = searchIndex.query(std::move(query), std::move(drafts));
+    }
+
+    void finishSearch() {
+        auto result = searchIndex.takeResults();
+        if (result && searchPanel.visible() && result->generation == searchGeneration &&
+            sentSearch == searchPanel.queryText())
+            searchPanel.setHits(std::move(result->hits), L"No matching notes.");
+    }
+
+    void selectText(long from, long to) {
+        CHARRANGE selection{from, to};
+        SendMessageW(editorView(), EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+        SendMessageW(editorView(), EM_SCROLLCARET, 0, 0);
+    }
+
+    void openSearchHit(const SearchHit& hit) {
+        searchPanel.hide();
+        const auto previous = location();
+        visit(hit.path);
+        if (!current || !samePath(note(), hit.path) || hit.position < 0) return;
+        try {
+            const auto raw = richEditText(editor(), false);
+            auto from = hit.position;
+            auto to = from + static_cast<long>(hit.matched.size());
+            if (static_cast<std::size_t>(from) > raw.size() ||
+                std::wstring_view(raw).substr(from, hit.matched.size()) != hit.matched) {
+                const auto matches = findNoteText(raw, hit.matched);
+                if (matches.empty()) {
+                    update(L"The matching passage changed. Search again to find it.", true);
+                    return;
+                }
+                const auto closest = std::ranges::min_element(matches, {}, [from](const auto& match) {
+                    return std::abs(match.first - from);
+                });
+                std::tie(from, to) = *closest;
+            }
+            if (samePath(previous.file, note()) && previous.selection.cpMin != from)
+                history.push_back(previous);
+            selectText(from, to);
+        } catch (const std::runtime_error&) {
+            update(L"Could not jump to the matching passage.", true);
+        }
+    }
+
+    void updateFindStatus() const {
+        const auto label = findMatches.empty() ? std::wstring(L"0 matches") :
+            std::to_wstring(findCurrent + 1) + L" / " + std::to_wstring(findMatches.size());
+        SetWindowTextW(findStatus, GetWindowTextLengthW(findInput) ? label.c_str() : L"");
+        EnableWindow(findPrevious, !findMatches.empty());
+        EnableWindow(findNext, !findMatches.empty());
+    }
+
+    void refreshFind(bool jump) {
+        if (!finding || !current) return;
+        std::wstring query(static_cast<std::size_t>(GetWindowTextLengthW(findInput)) + 1, L'\0');
+        query.resize(GetWindowTextW(findInput, query.data(), static_cast<int>(query.size())));
+        findMatches.clear();
+        findCurrent = -1;
+        if (!query.empty()) {
+            try {
+                findMatches = findNoteText(richEditText(editor(), false), query);
+            } catch (const std::runtime_error&) {
+                update(L"Could not search this note.", true);
+            }
+        }
+        if (!findMatches.empty()) {
+            const auto cursor = location().selection.cpMin;
+            const auto nearest = std::ranges::lower_bound(findMatches, cursor, {},
+                                                            &std::pair<long, long>::first);
+            findCurrent = nearest == findMatches.end() ? 0 : static_cast<int>(nearest - findMatches.begin());
+            if (jump) selectText(findMatches[findCurrent].first, findMatches[findCurrent].second);
+        }
+        updateFindStatus();
+    }
+
+    void showFind() {
+        if (!current) return;
+        searchPanel.hide();
+        const bool opening = !finding;
+        finding = true;
+        if (opening) {
+            layout();
+            refreshFind(true);
+        }
+        SetFocus(findInput);
+        SendMessageW(findInput, EM_SETSEL, 0, -1);
+    }
+
+    void closeFind() {
+        if (!finding) return;
+        finding = false;
+        findMatches.clear();
+        layout();
+        SetFocus(editorView());
+    }
+
+    void stepFind(bool backwards) {
+        if (findMatches.empty()) return;
+        const int count = static_cast<int>(findMatches.size());
+        findCurrent = (findCurrent + (backwards ? count - 1 : 1)) % count;
+        selectText(findMatches[findCurrent].first, findMatches[findCurrent].second);
+        SetFocus(findInput);
+        updateFindStatus();
+    }
+
+    bool searchKeys(const MSG& message) {
+        if (searchPanel.keyboard(message)) return true;
+        if (searchPanel.visible() && message.message == WM_LBUTTONDOWN &&
+            message.hwnd != searchButton && !searchPanel.contains(message.hwnd))
+            searchPanel.hide();
+        if (!finding || message.message != WM_KEYDOWN) return false;
+        if (message.wParam == VK_F3 || (message.hwnd == findInput && message.wParam == VK_RETURN)) {
+            stepFind(GetKeyState(VK_SHIFT) < 0);
+            return true;
+        }
+        const bool findFocus = message.hwnd == findInput || message.hwnd == findPrevious ||
+                               message.hwnd == findNext || message.hwnd == findClose;
+        if (message.wParam == VK_ESCAPE && (findFocus || message.hwnd == editorView())) {
+            closeFind();
+            return true;
+        }
+        return false;
+    }
+
+    Location location() const {
+        Location result{note(), {}, {}};
+        if (current) {
+            SendMessageW(editor(), EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&result.selection));
+            SendMessageW(editorView(), EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&result.scroll));
+        }
+        return result;
+    }
+
+    void selectNoteInTree() const {
+        const auto entry = std::ranges::find_if(treeEntries, [this](const TreeEntry& item) {
+            return samePath(item.path, note());
+        });
+        TreeView_SelectItem(tree, entry == treeEntries.end() ? nullptr : entry->item);
+    }
+
+    void resetTitle() {
+        titleError.clear();
+        SetWindowTextW(title, current ? note().stem().c_str() : L"");
+    }
+
+    bool commitTitle(bool retainDraft) {
+        if (!current) return true;
+        std::wstring value(static_cast<std::size_t>(GetWindowTextLengthW(title)) + 1, L'\0');
+        value.resize(GetWindowTextW(title, value.data(), static_cast<int>(value.size())));
+        if (value == note().stem().native()) {
+            if (!titleError.empty() && retainDraft) {
+                titleError.clear();
+                update();
+            }
+            return true;
+        }
+        const auto reject = [&](std::wstring message) {
+            if (!retainDraft) resetTitle();
+            titleError = std::move(message);
+            update();
+            return false;
+        };
+        const auto extension = note().extension().native();
+        if (const auto* error = invalidTitle(value, extension.size())) return reject(error);
+        const auto previous = note();
+        const auto renamed = previous.parent_path() / (value + extension);
+        if (current->dirty() && !save(*current)) return reject(current->saveError);
+        if (!MoveFileExW(previous.c_str(), renamed.c_str(), 0)) {
+            const auto error = GetLastError();
+            return reject(error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS
+                ? L"A file with that name already exists in this folder."
+                : L"Windows could not rename the note. Check the name and folder permissions.");
+        }
+        links.cancel();
+        current->path = renamed;
+        searchIndex.refresh();
+        for (auto& path : recent)
+            if (samePath(path, previous)) path = renamed;
+        for (auto& location : history)
+            if (samePath(location.file, previous)) location.file = renamed;
+        for (auto& entry : treeEntries) {
+            if (!samePath(entry.path, previous)) continue;
+            entry.path = renamed;
+            entry.label = value;
+            TVITEMW item{};
+            item.mask = TVIF_TEXT;
+            item.hItem = entry.item;
+            item.pszText = entry.label.data();
+            TreeView_SetItem(tree, &item);
+            TVSORTCB order{TreeView_GetParent(tree, entry.item), compareTreeItems,
+                           reinterpret_cast<LPARAM>(this)};
+            TreeView_SortChildrenCB(tree, &order, FALSE);
+            InvalidateRect(tree, nullptr, FALSE);
+            break;
+        }
+        setSetting(L"LastNote", renamed.native());
+        resetTitle();
+        update();
+        return true;
+    }
+
+    void activate(Document* doc) {
+        if (current == doc) return;
+        stopWheel();
+        if (current) {
+            commitTitle(false);
+            if (current->saveError.empty()) save(*current);
+            ShowWindow(editorView(), SW_HIDE);
+        }
+        current = doc;
+        finding = false;
+        findMatches.clear();
+        if (current) {
+            std::erase_if(recent, [this](const auto& path) { return samePath(path, note()); });
+            recent.insert(recent.begin(), note());
+            if (recent.size() > 12) recent.pop_back();
+        }
+        resetTitle();
+        if (current) current->view.setLivePreview(livePreview);
+        layout();
+        selectNoteInTree();
+        setSetting(L"LastNote", note().native());
+        update();
+        if (!current) {
+            SetFocus(tree);
+            return;
+        }
+        ShowWindow(editorView(), SW_SHOWNA);
+        current->view.ensureLayout();
+        editorRail.update(editorView());
+        SetFocus(editorView());
+        refresh();
+    }
+
+    bool openNote(const fs::path& path) {
+        const auto found = std::ranges::find_if(tabs, [&](const auto& tab) { return samePath(tab->path, path); });
+        if (found != tabs.end()) {
+            activate(found->get());
+            return true;
+        }
+        auto doc = std::make_unique<Document>();
+        doc->path = path;
+        if (!createEditor(*doc)) {
+            showError(L"Could not start the note editor.");
+            return false;
+        }
+        if (!loadDocument(*doc)) return false;
+        tabs.push_back(std::move(doc));
+        activate(tabs.back().get());
+        return true;
+    }
+
+    void closeTab(std::size_t index) {
+        if (index >= tabs.size()) return;
+        links.cancel();
+        const auto active = tabs[index].get() == current;
+        if (active) commitTitle(false);
+        if (!confirmClose(*tabs[index])) return;
+        if (active && tabs.size() == 1) activate(nullptr);
+        else if (active) {
+            const auto adjacent = index + 1 < tabs.size() ? index + 1 : index - 1;
+            activate(tabs[adjacent].get());
+        }
+        tabs.erase(tabs.begin() + index);
+        update();
+    }
+
+    void cycleTab(bool backwards) {
+        if (tabs.size() < 2) return;
+        const auto index = tabIndex();
+        const auto count = tabs.size();
+        const auto next = backwards ? (index + count - 1) % count : (index + 1) % count;
+        visit(tabs[next]->path);
+    }
+
+    void visit(const fs::path& path, std::wstring_view heading = {}) {
+        commitTitle(false);
+        links.cancel();
+        const bool changedNote = !samePath(path, note());
+        const auto from = location();
+        if (changedNote && !openNote(path)) {
+            selectNoteInTree();
+            update();
+            return;
+        }
+        if (changedNote) selectNoteInTree();
+        else update();
+        bool jumped = false;
+        if (!heading.empty()) {
+            std::optional<long> position;
+            try {
+                position = current->preview.headingPosition(heading);
+            } catch (const std::runtime_error&) {
+                update(L"Could not read the heading from this note.", true);
+                if (changedNote && !from.file.empty()) history.push_back(from);
+                SetFocus(editorView());
+                return;
+            }
+            if (position) {
+                CHARRANGE caret{*position, *position};
+                SendMessageW(editor(), EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&caret));
+                SendMessageW(editorView(), EM_SCROLLCARET, 0, 0);
+                update();
+                jumped = true;
+            } else {
+                update(L"Heading not found: " + std::wstring(heading), true);
+            }
+        }
+        if ((changedNote || jumped) && !from.file.empty()) history.push_back(from);
+        SetFocus(editorView());
+    }
+
+    static int CALLBACK compareTreeItems(LPARAM first, LPARAM second, LPARAM state) {
+        const auto& entries = reinterpret_cast<const App*>(state)->treeEntries;
+        const auto& left = entries[static_cast<std::size_t>(first - 1)];
+        const auto& right = entries[static_cast<std::size_t>(second - 1)];
+        if (left.folder != right.folder) return left.folder ? -1 : 1;
+        return _wcsicmp(left.label.c_str(), right.label.c_str());
+    }
+
+    void goBack() {
+        links.cancel();
+        if (history.empty()) return;
+        const auto previous = history.back();
+        if (!samePath(previous.file, note()) && !openNote(previous.file)) return;
+        history.pop_back();
+        SendMessageW(editor(), EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&previous.selection));
+        SendMessageW(editorView(), EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&previous.scroll));
+        SetFocus(editorView());
+        update();
+    }
+
+    bool followAt(long position) {
+        if (position < 0 || !current) return false;
+        try {
+            auto target = current->preview.wikiLinkAt(position);
+            if (!target) return false;
+            if (target->file.empty()) {
+                visit(note(), target->heading);
+            } else {
+                links.request(window, linkMessage, root, note(), std::move(*target));
+                update(L"Finding linked note…");
+            }
+            return true;
+        } catch (const std::runtime_error&) {
+            update(L"Could not read the wikilink.", true);
+            return false;
+        }
+    }
+
+    void followAtCaret() {
+        const auto current = location();
+        followAt(current.selection.cpMin);
+    }
+
+    void finishLink() {
+        const auto result = links.takeResult();
+        if (!result) return;
+        switch (result->status) {
+            case LinkStatus::found: visit(result->file, result->heading); break;
+            case LinkStatus::missing: update(L"Linked note not found in this vault.", true); break;
+            case LinkStatus::ambiguous:
+                update(L"More than one note matches this link. Include a folder path.", true);
+                break;
+            case LinkStatus::invalid: update(L"This link does not name a Markdown note in this vault.", true); break;
+        }
+    }
+
+    void addItem(HTREEITEM parent, const fs::path& path, bool folder) {
+        auto label = folder ? path.filename().wstring() : path.stem().wstring();
+        if (label.empty()) label = path.wstring();
+        TVINSERTSTRUCTW entry{};
+        entry.hParent = parent;
+        entry.hInsertAfter = TVI_LAST;
+        entry.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+        entry.item.pszText = label.data();
+        entry.item.lParam = static_cast<LPARAM>(treeEntries.size() + 1);
+        entry.item.cChildren = folder ? 1 : 0;
+        entry.item.iImage = entry.item.iSelectedImage = folder ? 0 : 1;
+        const auto item = TreeView_InsertItem(tree, &entry);
+        if (!item) return;
+        treeEntries.push_back({path, item, std::move(label), folder});
+        if (samePath(path, note())) TreeView_SelectItem(tree, item);
+    }
+
+    void addChildren(HTREEITEM parent, const fs::path& folder) {
+        struct Entry { fs::path path; bool folder; };
+        std::vector<Entry> entries;
+        std::error_code error;
+        fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied, error);
+        for (; !error && it != fs::directory_iterator(); it.increment(error)) {
+            const auto path = it->path();
+            const auto attributes = GetFileAttributesW(path.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES) continue;
+            const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (directory && (path.filename().native().starts_with(L".") ||
+                              (attributes & FILE_ATTRIBUTE_REPARSE_POINT))) continue;
+            if (directory || isMarkdown(path)) entries.push_back({path, directory});
+        }
+        std::sort(entries.begin(), entries.end(), [](const Entry& left, const Entry& right) {
+            if (left.folder != right.folder) return left.folder;
+            return _wcsicmp(left.path.filename().c_str(), right.path.filename().c_str()) < 0;
+        });
+        for (const auto& entry : entries) addItem(parent, entry.path, entry.folder);
+        if (entries.empty() && parent != TVI_ROOT) {
+            TVITEMW item{};
+            item.mask = TVIF_CHILDREN;
+            item.hItem = parent;
+            TreeView_SetItem(tree, &item);
+        }
+        treeRail.update(sidebarVisible ? tree : nullptr);
+        if (error) update(L"Could not list every file in this folder.", true);
+    }
+
+    void openRoot(const fs::path& path, const fs::path& restore = {}) {
+        searchPanel.hide();
+        finding = false;
+        findMatches.clear();
+        recent.clear();
+        links.cancel();
+        history.clear();
+        stopWheel();
+        current = nullptr;
+        resetTitle();
+        tabs.clear();
+        root = path.lexically_normal();
+        if (root != root.root_path() && !root.has_filename()) root = root.parent_path();
+        searchIndex.setVault(window, searchMessage, root);
+        TreeView_DeleteAllItems(tree);
+        treeEntries.clear();
+        setSetting(L"LastVault", root.native());
+        setSetting(L"LastNote", {});
+        if (restore.empty() || !openNote(restore)) {
+            update();
+            layout();
+        }
+        addChildren(TVI_ROOT, root);
+    }
+
+    fs::path pickPath(bool folder) {
+        links.cancel();
+        IFileOpenDialog* picker = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&picker)))) {
+            showError(L"Could not open the Windows picker.");
+            return {};
+        }
+        picker->SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+                           (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
+        picker->SetTitle(folder ? L"Open a vault in Striker Note" : L"Open a note in a new tab");
+        if (!folder) {
+            const COMDLG_FILTERSPEC filters[] = {{L"Markdown notes", L"*.md"}};
+            picker->SetFileTypes(1, filters);
+            IShellItem* startingFolder = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(root.c_str(), nullptr,
+                                                       IID_PPV_ARGS(&startingFolder)))) {
+                picker->SetFolder(startingFolder);
+                startingFolder->Release();
+            }
+        }
+        fs::path selected;
+        if (SUCCEEDED(picker->Show(window))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(picker->GetResult(&item))) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                    selected = path;
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        picker->Release();
+        return selected;
+    }
+
+    void chooseVault() {
+        const auto selected = pickPath(true);
+        if (!selected.empty() && confirmCloseAll()) openRoot(selected);
+    }
+
+    void chooseNote() {
+        if (root.empty()) {
+            chooseVault();
+            return;
+        }
+        const auto selected = pickPath(false);
+        if (selected.empty()) return;
+        std::error_code error;
+        const auto canonicalVault = fs::canonical(root, error);
+        if (error) return;
+        const auto canonicalNote = fs::canonical(selected, error);
+        if (error) return;
+        const auto relative = canonicalNote.lexically_relative(canonicalVault);
+        if (relative.empty() || *relative.begin() == L".." || !isMarkdown(selected)) {
+            update(L"Choose a Markdown note inside this vault.", true);
+            return;
+        }
+        visit(root / relative);
+    }
+
+    void openSelected(HTREEITEM selected = nullptr) {
+        TVITEMW item{};
+        item.mask = TVIF_PARAM;
+        item.hItem = selected ? selected : TreeView_GetSelection(tree);
+        if (!item.hItem || !TreeView_GetItem(tree, &item) || item.lParam <= 0 ||
+            static_cast<std::size_t>(item.lParam) > treeEntries.size())
+            return;
+        const auto& entry = treeEntries[static_cast<std::size_t>(item.lParam - 1)];
+        if (!entry.folder && isMarkdown(entry.path)) visit(entry.path);
+    }
+
+    void restore(int argc, wchar_t** argv) {
+        std::error_code error;
+        if (argc > 1) {
+            const auto path = fs::absolute(argv[1], error).lexically_normal();
+            if (!error && fs::is_directory(path, error)) {
+                openRoot(path);
+            } else if (isMarkdown(path) && fs::is_regular_file(path, error)) {
+                openRoot(path.parent_path(), path);
+                if (current) SetFocus(editorView());
+            } else {
+                showError(L"Pass an existing vault folder or Markdown file.");
+            }
+            return;
+        }
+        const fs::path lastVault = getSetting(L"LastVault");
+        const fs::path lastNote = getSetting(L"LastNote");
+        if (!lastVault.empty() && fs::is_directory(lastVault, error)) {
+            const auto relative = lastNote.lexically_relative(lastVault);
+            const bool restoreNote = !relative.empty() && *relative.begin() != L".." &&
+                                     fs::is_regular_file(lastNote, error);
+            openRoot(lastVault, restoreNote ? lastNote : fs::path{});
+            if (restoreNote && current) SetFocus(editorView());
+        }
+    }
+};
+
+void copyMarkdown(HWND editor, bool cut) {
+    CHARRANGE selection{};
+    SendMessageW(editor, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    if (selection.cpMin == selection.cpMax) return;
+    try {
+        const auto source = richEditText(editor, false);
+        const auto start = std::min(static_cast<std::size_t>(selection.cpMin), source.size());
+        const auto text = std::wstring_view(source).substr(start, selection.cpMax - selection.cpMin);
+        std::wstring windowsText;
+        windowsText.reserve(text.size());
+        for (auto ch : text) {
+            windowsText.push_back(ch);
+            if (ch == L'\r') windowsText.push_back(L'\n');
+        }
+        const auto size = (windowsText.size() + 1) * sizeof(wchar_t);
+        const HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, size);
+        if (!memory) return;
+        void* target = GlobalLock(memory);
+        if (target) {
+            CopyMemory(target, windowsText.c_str(), size);
+            GlobalUnlock(memory);
+        }
+        bool copied = false;
+        if (target && OpenClipboard(editor)) {
+            copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory);
+            CloseClipboard();
+        }
+        if (!copied) GlobalFree(memory);
+        else if (cut) SendMessageW(editor, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
+    } catch (const std::runtime_error&) {
+        MessageBeep(MB_ICONWARNING);
+    }
+}
+
+bool markdownShortcut(const MSG& message, HWND editor) {
+    if (message.hwnd != editor || message.message != WM_KEYDOWN || GetKeyState(VK_MENU) < 0)
+        return false;
+    const bool control = GetKeyState(VK_CONTROL) < 0;
+    const bool shift = GetKeyState(VK_SHIFT) < 0;
+    UINT action = 0;
+    switch (message.wParam) {
+        case 'C': if (control) action = WM_COPY; break;
+        case 'X': if (control) action = WM_CUT; break;
+        case 'V': if (control) action = WM_PASTE; break;
+        case VK_INSERT:
+            if (control) action = WM_COPY;
+            else if (shift) action = WM_PASTE;
+            break;
+        case VK_DELETE: if (shift) action = WM_CUT; break;
+        case 'B':
+        case 'I':
+        case 'U': return control;
+    }
+    if (!action) return false;
+    SendMessageW(editor, action, 0, 0);
+    return true;
+}
+
+LRESULT CALLBACK editorProc(HWND editor, UINT message, WPARAM wParam, LPARAM lParam,
+                            UINT_PTR, DWORD_PTR data) {
+    auto& doc = *reinterpret_cast<Document*>(data);
+    switch (message) {
+        case WM_COPY:
+        case WM_CUT:
+            copyMarkdown(editor, message == WM_CUT);
+            return 0;
+        case WM_PASTE:
+            return DefSubclassProc(editor, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
+        case WM_NCDESTROY:
+            doc.editor = nullptr;
+            RemoveWindowSubclass(editor, editorProc, 1);
+            break;
+    }
+    return DefSubclassProc(editor, message, wParam, lParam);
+}
+
+LRESULT CALLBACK treeProc(HWND tree, UINT message, WPARAM wParam, LPARAM lParam,
+                          UINT_PTR, DWORD_PTR data) {
+    auto& app = *reinterpret_cast<App*>(data);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(tree, treeProc, 1);
+    // ScrollRail owns the appearance of the native scroll area.
+    if (message == WM_NCPAINT) return 0;
+    const auto result = DefSubclassProc(tree, message, wParam, lParam);
+    if (message == WM_PAINT || message == WM_SIZE ||
+        message == WM_VSCROLL || message == WM_MOUSEWHEEL)
+        app.queueScrollbars();
+    return result;
+}
+
+LRESULT CALLBACK treeViewportProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+                                  UINT_PTR, DWORD_PTR) {
+    if (message == WM_NOTIFY) return SendMessageW(GetParent(window), message, wParam, lParam);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, treeViewportProc, 1);
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+
+LRESULT CALLBACK titleProc(HWND title, UINT message, WPARAM wParam, LPARAM lParam,
+                           UINT_PTR, DWORD_PTR data) {
+    auto& app = *reinterpret_cast<App*>(data);
+    if (message == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
+        if (wParam == VK_ESCAPE) {
+            app.resetTitle();
+            app.update();
+        }
+        if (wParam == VK_ESCAPE || app.commitTitle(true)) SetFocus(app.editorView());
+        return 0;
+    }
+    if (message == WM_CHAR && (wParam == VK_RETURN || wParam == VK_ESCAPE)) return 0;
+    if (message == WM_KILLFOCUS) app.commitTitle(false);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(title, titleProc, 1);
+    return DefSubclassProc(title, message, wParam, lParam);
+}
+
+LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        auto* creation = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        auto* app = static_cast<App*>(creation->lpCreateParams);
+        app->window = window;
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+    }
+    auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (!app) return DefWindowProcW(window, message, wParam, lParam);
+    switch (message) {
+        case WM_NCCALCSIZE: {
+            auto* area = wParam ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0]
+                                : reinterpret_cast<RECT*>(lParam);
+            if (IsZoomed(window)) {
+                MONITORINFO monitor{sizeof(MONITORINFO), {}, {}, 0};
+                if (GetMonitorInfoW(MonitorFromRect(area, MONITOR_DEFAULTTONEAREST), &monitor))
+                    IntersectRect(area, area, &monitor.rcWork);
+            }
+            return 0;
+        }
+        case WM_NCHITTEST: return app->hitFrame({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        case WM_CREATE:
+            return app->createControls() ? 0 : -1;
+        case WM_SIZE:
+            app->layout();
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            app->paint();
+            return 0;
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC: {
+            const HWND child = reinterpret_cast<HWND>(lParam);
+            const HDC dc = reinterpret_cast<HDC>(wParam);
+            const auto& theme = ui::colors();
+            const auto error = theme.dark ? RGB(255, 124, 133) : RGB(170, 29, 43);
+            SetTextColor(dc, child == app->feedback ? (app->feedbackError ? error : theme.accent) :
+                         child == app->title ? theme.accent :
+                         child == app->status || child == app->emptyState || child == app->findStatus
+                             ? theme.secondary : theme.text);
+            const COLORREF surface = child == app->vaultName || child == app->treeViewport
+                ? theme.sidebar : theme.paper;
+            SetBkColor(dc, surface);
+            SetDCBrushColor(dc, surface);
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+        }
+        case WM_DRAWITEM: {
+            const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (item->CtlType == ODT_BUTTON) {
+                if (!app->drawIconButton(*item))
+                    ui::paintButton(*item, app->uiFont, GetDpiForWindow(window),
+                                    false, ui::colors().paper);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_DPICHANGED: {
+            const auto* rectangle = reinterpret_cast<const RECT*>(lParam);
+            app->setFonts();
+            SetWindowPos(window, nullptr, rectangle->left, rectangle->top,
+                         rectangle->right - rectangle->left, rectangle->bottom - rectangle->top,
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
+            limits->ptMinTrackSize = {MulDiv(640, GetDpiForWindow(window), 96),
+                                      MulDiv(400, GetDpiForWindow(window), 96)};
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wParam) == openVaultId) app->chooseVault();
+            else if (LOWORD(wParam) == searchId) app->toggleSearch();
+            else if (LOWORD(wParam) == findId && !lParam) app->showFind();
+            else if (LOWORD(wParam) == findId && HIWORD(wParam) == EN_CHANGE) app->refreshFind(true);
+            else if (LOWORD(wParam) == findPreviousId || LOWORD(wParam) == findNextId)
+                app->stepFind(LOWORD(wParam) == findPreviousId);
+            else if (LOWORD(wParam) == findCloseId) app->closeFind();
+            else if (LOWORD(wParam) == titleId && HIWORD(wParam) == EN_CHANGE && !app->titleError.empty()) {
+                app->titleError.clear();
+                app->update();
+            }
+            else if (LOWORD(wParam) == saveId && app->current) {
+                app->commitTitle(true);
+                app->save(*app->current);
+            }
+            else if (LOWORD(wParam) == previewId) app->togglePreview();
+            else if (LOWORD(wParam) == backId) app->goBack();
+            else if (LOWORD(wParam) == followLinkId) app->followAtCaret();
+            else if (LOWORD(wParam) == themeId) app->toggleTheme();
+            else if (LOWORD(wParam) == sidebarId) app->toggleSidebar();
+            else if (LOWORD(wParam) == openNoteId) app->chooseNote();
+            else if (LOWORD(wParam) == minimizeId) ShowWindow(window, SW_MINIMIZE);
+            else if (LOWORD(wParam) == maximizeId)
+                ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
+            else if (LOWORD(wParam) == closeWindowId) PostMessageW(window, WM_CLOSE, 0, 0);
+            else if (LOWORD(wParam) == closeTabId) app->closeTab(app->tabIndex());
+            else if (LOWORD(wParam) == nextTabId || LOWORD(wParam) == prevTabId)
+                app->cycleTab(LOWORD(wParam) == prevTabId);
+            else if (app->current && reinterpret_cast<HWND>(lParam) == app->editor() &&
+                     HIWORD(wParam) == EN_CHANGE && !app->current->settingText) {
+                app->current->view.textChanged();
+                app->scheduleAutosave();
+                app->refreshFind(false);
+                app->update();
+            }
+            return 0;
+        case WM_NOTIFY: {
+            const auto* notification = reinterpret_cast<const NMHDR*>(lParam);
+            if (app->current && notification->hwndFrom == app->editor() &&
+                notification->code == EN_SELCHANGE && !app->current->settingText) {
+                app->current->view.selectionChanged();
+                return 0;
+            }
+            if (notification->hwndFrom != app->tree) break;
+            if (notification->code == NM_CUSTOMDRAW)
+                return app->paintTree(*reinterpret_cast<NMTVCUSTOMDRAW*>(lParam));
+            if (notification->code == TVN_ITEMEXPANDINGW) {
+                const auto* detail = reinterpret_cast<const NMTREEVIEWW*>(lParam);
+                const auto item = detail->itemNew;
+                if (detail->action == TVE_EXPAND && item.lParam &&
+                    !TreeView_GetChild(app->tree, item.hItem)) {
+                    const auto folder = app->treeEntries[static_cast<std::size_t>(item.lParam - 1)].path;
+                    app->addChildren(item.hItem, folder);
+                }
+            } else if (notification->code == NM_CLICK) {
+                const auto click = GetMessagePos();
+                POINT point{GET_X_LPARAM(click), GET_Y_LPARAM(click)};
+                ScreenToClient(app->tree, &point);
+                TVHITTESTINFO hit{};
+                hit.pt = point;
+                if (TreeView_HitTest(app->tree, &hit) && (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT)))
+                    PostMessageW(window, openTreeNoteMessage, 0, reinterpret_cast<LPARAM>(hit.hItem));
+            } else if (notification->code == TVN_KEYDOWN &&
+                       reinterpret_cast<const NMTVKEYDOWN*>(lParam)->wVKey == VK_RETURN) {
+                app->openSelected();
+            }
+            return 0;
+        }
+        case WM_TIMER:
+            if (wParam == refreshTimer) app->refresh();
+            else if (wParam == frameTimer) app->stepFrame();
+            else if (wParam == autosaveTimer) app->autosave();
+            return 0;
+        case linkMessage:
+            app->finishLink();
+            return 0;
+        case searchMessage:
+            app->finishSearch();
+            return 0;
+        case scrollLayoutMessage:
+            app->scrollLayoutQueued = false;
+            app->syncScrollbars();
+            return 0;
+        case openTreeNoteMessage:
+            app->openSelected(reinterpret_cast<HTREEITEM>(lParam));
+            return 0;
+        case WM_CLOSE:
+            app->stopWheel();
+            app->links.cancel();
+            app->commitTitle(false);
+            if (app->confirmCloseAll()) DestroyWindow(window);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(com)) return 1;
+    const HMODULE richEdit = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES};
+    if (!richEdit || !InitCommonControlsEx(&controls)) {
+        MessageBoxW(nullptr, L"Could not start the Windows editing controls.",
+                    L"Striker Note", MB_OK | MB_ICONERROR);
+        if (richEdit) FreeLibrary(richEdit);
+        CoUninitialize();
+        return 1;
+    }
+
+    App app;
+    app.frameClock = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            TIMER_MODIFY_STATE | SYNCHRONIZE);
+    app.instance = instance;
+    WNDCLASSW type{};
+    type.lpfnWndProc = windowProc;
+    type.hInstance = instance;
+    type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(appIconId));
+    type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    type.lpszClassName = windowClass;
+    RegisterClassW(&type);
+    const HWND window = CreateWindowExW(0, windowClass, L"Striker Note", WS_OVERLAPPEDWINDOW |
+                                       WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1080, 740,
+                                       nullptr, nullptr, instance, &app);
+    if (!window) {
+        FreeLibrary(richEdit);
+        CoUninitialize();
+        return 1;
+    }
+    ACCEL shortcuts[] = {
+        {FVIRTKEY | FCONTROL, 'O', openVaultId},
+        {FVIRTKEY | FCONTROL, 'P', searchId},
+        {FVIRTKEY | FCONTROL, 'F', findId},
+        {FVIRTKEY | FCONTROL | FSHIFT, 'O', openNoteId},
+        {FVIRTKEY | FCONTROL | FSHIFT, 'B', sidebarId},
+        {FVIRTKEY | FCONTROL, 'S', saveId},
+        {FVIRTKEY | FCONTROL, 'E', previewId},
+        {FVIRTKEY | FCONTROL, 'W', closeTabId},
+        {FVIRTKEY | FCONTROL, VK_TAB, nextTabId},
+        {FVIRTKEY | FCONTROL | FSHIFT, VK_TAB, prevTabId},
+        {FVIRTKEY | FCONTROL, VK_RETURN, followLinkId},
+        {FVIRTKEY | FALT, VK_LEFT, backId}
+    };
+    const HACCEL accelerator = CreateAcceleratorTableW(shortcuts, static_cast<int>(std::size(shortcuts)));
+    int argc = 0;
+    auto** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    ShowWindow(window, show);
+    app.restore(argc, argv);
+    LocalFree(argv);
+
+    MSG message{};
+    while (true) {
+        if (app.frameClockArmed) {
+            const auto ready = MsgWaitForMultipleObjectsEx(1, &app.frameClock, INFINITE,
+                                                           QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (ready == WAIT_OBJECT_0) {
+                app.stepFrame();
+            } else if (ready == WAIT_FAILED) {
+                CancelWaitableTimer(app.frameClock);
+                app.frameClockArmed = false;
+                app.armFrameTimer();
+            }
+            if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) continue;
+            if (message.message == WM_QUIT) break;
+        } else if (GetMessageW(&message, nullptr, 0, 0) <= 0) {
+            break;
+        }
+        if (!app.searchKeys(message) && !markdownShortcut(message, app.editorView()) &&
+            !TranslateAcceleratorW(window, accelerator, &message) &&
+            !(message.message == WM_KEYDOWN && message.wParam == VK_TAB &&
+              message.hwnd != app.editorView() && IsDialogMessageW(window, &message))) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    DestroyAcceleratorTable(accelerator);
+    FreeLibrary(richEdit);
+    CoUninitialize();
+    return static_cast<int>(message.wParam);
+}
