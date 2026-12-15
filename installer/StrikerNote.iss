@@ -37,6 +37,11 @@ Source: "..\licenses\Scintilla.txt"; DestDir: "{app}\licenses"; Flags: ignorever
 [Icons]
 Name: "{autoprograms}\Striker Note"; Filename: "{app}\StrikerNote.exe"; IconFilename: "{app}\StrikerNote.ico"
 
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\Applications\StrikerNote.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Striker Note"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\StrikerNote.exe\SupportedTypes"; ValueType: string; ValueName: ".md"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Applications\StrikerNote.exe\shell\open\command"; ValueType: string; ValueData: """{app}\StrikerNote.exe"" ""%1"""
+
 [Run]
 Filename: "{app}\StrikerNote.exe"; WorkingDir: "{app}"; Description: "Launch Striker Note"; Flags: nowait postinstall
 

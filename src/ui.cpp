@@ -153,12 +153,14 @@ void drawIcon(HDC dc, RECT rect, UINT dpi, Icon icon, COLORREF tint) {
             stroke({point(-4, -4), point(5, 5)});
             stroke({point(4, -4), point(-5, 5)});
             break;
+        case Icon::up: stroke({point(-4, 2), point(0, -2), point(4, 2)}); break;
+        case Icon::down: stroke({point(-4, -2), point(0, 2), point(4, -2)}); break;
     }
     RestoreDC(dc, saved);
 }
 
 void paintIconButton(const DRAWITEMSTRUCT& item, UINT dpi, Icon icon, COLORREF background,
-                     int iconWidth) {
+                     int iconWidth, bool danger) {
     const auto& theme = colors();
     fill(item.hDC, item.rcItem, background);
     POINT cursor{};
@@ -167,14 +169,15 @@ void paintIconButton(const DRAWITEMSTRUCT& item, UINT dpi, Icon icon, COLORREF b
     const bool hover = PtInRect(&item.rcItem, cursor) != FALSE;
     const bool focused = (item.itemState & ODS_FOCUS) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-    auto ink = theme.secondary;
-    if (hover || focused || pressed) {
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    auto ink = disabled ? theme.rule : theme.secondary;
+    if (!disabled && (hover || focused || pressed)) {
         auto inset = item.rcItem;
         const int pad = MulDiv(3, dpi, 96);
         InflateRect(&inset, -pad, -pad);
-        rounded(item.hDC, inset, icon == Icon::close && hover ? RGB(154, 61, 59) :
+        rounded(item.hDC, inset, danger && hover ? RGB(154, 61, 59) :
                 pressed ? theme.selection : theme.hover, MulDiv(4, dpi, 96));
-        ink = icon == Icon::close && hover ? RGB(255, 255, 255) : theme.text;
+        ink = danger && hover ? RGB(255, 255, 255) : theme.text;
     }
     auto iconArea = item.rcItem;
     if (iconWidth) iconArea.right = iconArea.left + iconWidth;
