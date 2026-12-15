@@ -397,6 +397,13 @@ void MarkdownPreview::update(std::wstring_view source) {
         blockLines.push_back({line.start, line.end, line.blockAvailable && !line.heading,
                               line.paragraph, line.setextUnderline, line.rule});
     auto blocks = parseBlocks(source, blockLines, formatBlockText);
+    std::unordered_map<std::wstring_view, const MarkdownBlock*> previousCode;
+    if (syntaxHighlighting_) {
+        for (const auto& block : blocks_) {
+            if (block.kind == MarkdownBlock::Kind::code)
+                previousCode.emplace(std::wstring_view(text_).substr(block.start, block.end - block.start), &block);
+        }
+    }
     using Fence = Line::Fence;
     for (std::size_t i = 0; i < parsed.size();) {
         const auto& opener = parsed[i];
@@ -421,17 +428,38 @@ void MarkdownPreview::update(std::wstring_view source) {
                 break;
             default: break;
         }
-        CodeLexer lexer(language);
         do {
             const auto& line = parsed[i++];
             const auto raw = source.substr(line.start, line.end - line.start);
-            auto cell = formatText(raw, line.start, {}, false);
-            if (line.fence == Fence::body) cell.syntax = lexer.line(raw);
-            block.rows.push_back({line.start, {std::move(cell)}});
+            block.rows.push_back({line.start, {formatText(raw, line.start, {}, false)}});
             block.lastText = line.end;
             block.closingFence = line.fence == Fence::close;
         } while (i < parsed.size() && !block.closingFence && parsed[i].fence != Fence::none);
         block.end = i < parsed.size() ? parsed[i].start : static_cast<long>(source.size());
+        const auto pastBody = block.rows.size() - (block.closingFence ? 1 : 0);
+        if (syntaxHighlighting_ && !name.empty() && pastBody > 1) {
+            const auto entire = source.substr(block.start, block.end - block.start);
+            if (const auto cached = previousCode.find(entire); cached != previousCode.end()) {
+                for (std::size_t row = 1; row < pastBody; ++row)
+                    block.rows[row].cells.front().syntax = cached->second->rows[row].cells.front().syntax;
+            } else {
+                const auto from = block.rows[1].start;
+                const auto to = block.closingFence ? block.rows.back().start : block.lastText;
+                // Preserve the existing tuned C# and CSS presentation.
+                auto runs = language == CodeLanguage::csharp || language == CodeLanguage::css
+                    ? std::vector<std::vector<CodeToken>>{} : highlightCode(name, source.substr(from, to - from));
+                if (!runs.empty()) {
+                    for (std::size_t row = 1; row < pastBody && row <= runs.size(); ++row)
+                        block.rows[row].cells.front().syntax = std::move(runs[row - 1]);
+                } else if (language != CodeLanguage::plain) {
+                    CodeLexer lexer(language);
+                    for (std::size_t row = 1; row < pastBody; ++row) {
+                        auto& cell = block.rows[row].cells.front();
+                        cell.syntax = lexer.line(cell.text);
+                    }
+                }
+            }
+        }
         blocks.push_back(std::move(block));
     }
     std::ranges::sort(blocks, {}, &MarkdownBlock::start);

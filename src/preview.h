@@ -15,6 +15,7 @@ std::wstring richEditText(HWND editor, bool useCrLf);
 
 class MarkdownPreview {
 public:
+    explicit MarkdownPreview(bool syntaxHighlighting = true) : syntaxHighlighting_(syntaxHighlighting) {}
     void attach(HWND editor) { editor_ = editor; }
     void reset();
     void update(std::wstring_view source);
@@ -70,6 +71,7 @@ private:
     static std::size_t activeLine(const std::vector<Line>& lines, long start, long end);
 
     HWND editor_ = nullptr;
+    bool syntaxHighlighting_;
     std::wstring text_;
     std::vector<Line> lines_;
     std::vector<MarkdownBlock> blocks_;

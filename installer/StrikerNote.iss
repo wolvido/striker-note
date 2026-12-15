@@ -32,6 +32,7 @@ SolidCompression=yes
 [Files]
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "StrikerNote.exe"; Flags: ignoreversion
 Source: "..\src\striker.ico"; DestDir: "{app}"; DestName: "StrikerNote.ico"; Flags: ignoreversion
+Source: "..\licenses\Scintilla.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Striker Note"; Filename: "{app}\StrikerNote.exe"; IconFilename: "{app}\StrikerNote.ico"

@@ -13,6 +13,7 @@ struct CodeToken {
 };
 
 CodeLanguage codeLanguage(std::wstring_view name);
+std::vector<std::vector<CodeToken>> highlightCode(std::wstring_view language, std::wstring_view body);
 
 class CodeLexer {
 public:

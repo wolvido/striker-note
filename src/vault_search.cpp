@@ -80,7 +80,7 @@ Note makeNote(const fs::path& path, const fs::path& root, std::wstring text) {
     note.folder = folder == L"." ? std::wstring{} : folder.wstring();
     note.text = editorLines(text);
     note.lowerText = fold(note.text);
-    MarkdownPreview markdown;
+    MarkdownPreview markdown(false);
     markdown.update(note.text);
     const auto& lines = markdown.lines();
     for (std::size_t i = 0; i < lines.size(); ++i) {

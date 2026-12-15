@@ -16,7 +16,7 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 - Striker Note saves edits to the original UTF-8 file after a brief pause. **Ctrl+S** saves immediately.
 - Edit the title above the note and press **Enter** to rename its Markdown file. **Esc** cancels the title edit. Striker Note remembers the last vault and note in your Windows user settings.
 - Use **Ctrl+E** to switch between Live Preview and Source. Live Preview formats ATX headings, basic emphasis, and inline code. Move the caret onto a line to reveal its Markdown. Copy and save use the underlying Markdown.
-- In Live Preview, backticks display inline code. Use a fenced block with a language label such as `csharp` or `css` for syntax highlighting. C#, C and C++, JavaScript and TypeScript, Python, CSS, and JSON have color support. Other languages display as plain monospace code.
+- In Live Preview, backticks display inline code. Use a fenced block with a language label such as `csharp`, `rust`, `go`, `sql`, `bash`, `yaml`, or `toml` for syntax highlighting. Common language names and file extensions work as labels. Unrecognized languages display as plain monospace code.
 - Tables display as aligned grids. Callouts display with a title and body. Click a block to edit its Markdown, or click the chevron on a foldable callout to expand or collapse it. The `+` and `-` in the source set the default state.
 - Unordered lists, blockquotes, and tag-only lines render as bullets, inset quotes, and tag chips in Live Preview. Click them to edit their Markdown.
 - Put `___`, `***`, or `---` on a line to draw a divider in Live Preview. Leave a blank line before `---` when it follows a paragraph, because dashes directly below text may make a heading.
@@ -31,7 +31,7 @@ Markdown inside fenced code blocks stays literal. Long table cells can be trunca
 
 ## Build
 
-On Windows, use CMake with a C++20 compiler and a Windows resource compiler. From a terminal configured for Visual Studio Build Tools:
+On Windows, use CMake with a C++20 compiler, a Windows resource compiler, and Python 3 to generate lexer settings. The first configuration downloads a pinned SciTE source archive for its native Lexilla library and language settings. The installed editor highlights code offline. [Third-party license](licenses/Scintilla.txt)
 
 ```powershell
 cmake -S . -B build
