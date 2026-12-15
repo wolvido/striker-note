@@ -768,7 +768,7 @@ public:
     }
 
     void stopFrameClockIfIdle() {
-        if (draggingSidebar || wheel.active() || treeWheel.active()) return;
+        if (draggingSidebar || wheel.active() || treeWheel.active() || treeView.animating()) return;
         if (frameClockArmed) {
             CancelWaitableTimer(frameClock);
             frameClockArmed = false;
@@ -790,9 +790,11 @@ public:
             }
         }
         if (wheel.active()) stepWheel();
-        if (treeWheel.active()) {
-            double offset = 0;
-            const bool next = treeWheel.advanceView(offset);
+        const bool folding = treeView.animating();
+        if (folding) treeView.advance();
+        if (folding || treeWheel.active()) {
+            double offset = treeOffset;
+            const bool next = treeWheel.active() && treeWheel.advanceView(offset);
             setTreeOffset(offset);
             if (!next) stopFrameClockIfIdle();
         }
@@ -809,7 +811,7 @@ public:
         MapWindowPoints(tree, window, reinterpret_cast<POINT*>(&area), 2);
         const int page = area.bottom - area.top;
         const int row = std::max(1, TreeView_GetItemHeight(tree));
-        const auto contentHeight = static_cast<long long>(treeView.rows.size()) * row;
+        const auto contentHeight = static_cast<long long>(treeView.rowTop(treeView.rows.size()) * row + 0.5);
         const auto maximum = static_cast<int>(std::clamp(contentHeight - page, 0LL,
                                                         static_cast<long long>(INT_MAX)));
         area.left = area.right;
@@ -844,7 +846,7 @@ public:
             return;
         }
         const auto info = treeScrollInfo();
-        const auto top = static_cast<double>(found - treeView.rows.begin()) * info.row;
+        const auto top = treeView.rowTop(found - treeView.rows.begin()) * info.row;
         stopTreeWheel();
         if (top < treeOffset) setTreeOffset(top);
         else if (top + info.row > treeOffset + info.page)
@@ -852,21 +854,45 @@ public:
         else InvalidateRect(tree, nullptr, FALSE);
     }
 
-    void rebuildTreeRows() {
-        treeView.rows.clear();
-        for (auto item = TreeView_GetRoot(tree); item; item = TreeView_GetNextVisible(tree, item)) {
+    std::vector<VaultTreeView::Row> visibleRows(HTREEITEM parent = nullptr) const {
+        std::vector<VaultTreeView::Row> rows;
+        int parentDepth = -1;
+        for (auto ancestor = parent; ancestor; ancestor = TreeView_GetParent(tree, ancestor))
+            ++parentDepth;
+        auto item = parent ? TreeView_GetChild(tree, parent) : TreeView_GetRoot(tree);
+        for (; item; item = TreeView_GetNextVisible(tree, item)) {
+            int depth = 0;
+            for (auto ancestor = TreeView_GetParent(tree, item); ancestor; ancestor = TreeView_GetParent(tree, ancestor))
+                ++depth;
+            if (depth <= parentDepth) break;
             TVITEMW native{};
             native.mask = TVIF_PARAM | TVIF_CHILDREN | TVIF_STATE;
             native.stateMask = TVIS_EXPANDED;
             native.hItem = item;
             if (!TreeView_GetItem(tree, &native) || native.lParam < 1 ||
                 static_cast<std::size_t>(native.lParam) > treeEntries.size()) continue;
-            int depth = 0;
-            for (auto parent = TreeView_GetParent(tree, item); parent; parent = TreeView_GetParent(tree, parent))
-                ++depth;
-            treeView.rows.push_back({item, treeEntries[native.lParam - 1].label, depth,
-                                    native.cChildren != 0, (native.state & TVIS_EXPANDED) != 0});
+            rows.push_back({item, treeEntries[native.lParam - 1].label, depth,
+                            native.cChildren != 0, (native.state & TVIS_EXPANDED) != 0});
         }
+        return rows;
+    }
+
+    void folderChanged(HTREEITEM item) {
+        const bool expanded = (TreeView_GetItemState(tree, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+        std::vector<VaultTreeView::Row> children;
+        if (expanded && !treeView.folding(item)) children = visibleRows(item);
+        const auto info = treeScrollInfo();
+        treeView.setExpanded(item, expanded, std::move(children), static_cast<double>(info.page) / info.row);
+        syncTreeScroll();
+        InvalidateRect(tree, nullptr, FALSE);
+        if (treeView.animating()) armFrameClock();
+        else stopFrameClockIfIdle();
+    }
+
+    void rebuildTreeRows() {
+        treeView.finish();
+        treeView.rows = visibleRows();
+        stopFrameClockIfIdle();
         syncTreeScroll();
         InvalidateRect(tree, nullptr, FALSE);
     }
@@ -914,7 +940,7 @@ public:
     }
 
     void armFrameClock() {
-        if (draggingSidebar || wheel.active() || treeWheel.active()) {
+        if (draggingSidebar || wheel.active() || treeWheel.active() || treeView.animating()) {
             if (frameClockArmed || frameTimerArmed) return;
             if (frameClock) {
                 DWM_TIMING_INFO timing{};
@@ -1819,7 +1845,9 @@ public:
         searchIndex.setVault(window, searchMessage, root);
         TreeView_DeleteAllItems(tree);
         treeEntries.clear();
+        treeView.finish();
         treeView.rows.clear();
+        stopFrameClockIfIdle();
         setSetting(L"LastVault", root.native());
         setSetting(L"LastNote", {});
         if (restore.empty() || !openNote(restore)) {
@@ -1911,7 +1939,7 @@ public:
             const auto action = (state & TVIS_EXPANDED) ? TVE_COLLAPSE : TVE_EXPAND;
             // Win32 only emits the expand notifications for the first programmatic expansion.
             if (TreeView_Expand(tree, item.hItem, action) && (state & TVIS_EXPANDEDONCE))
-                rebuildTreeRows();
+                folderChanged(item.hItem);
         } else if (isMarkdown(entry.path)) visit(entry.path);
     }
 
@@ -2041,16 +2069,13 @@ LRESULT CALLBACK treeProc(HWND tree, UINT message, WPARAM wParam, LPARAM lParam,
         app.treeView.paint(tree, viewport.right, app.treeOffset, app.treeScrollInfo().row);
         return 0;
     }
-    if (message == WM_LBUTTONDBLCLK) return 0;
     if (message == WM_MOUSEWHEEL && app.scrollTreeWheel(wParam)) return 0;
-    if (message == WM_LBUTTONDOWN) {
+    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
         app.stopTreeWheel();
         SetFocus(tree);
         const auto y = GET_Y_LPARAM(lParam);
         if (y < 0) return 0;
-        const auto index = static_cast<std::size_t>((app.treeOffset + y) / app.treeScrollInfo().row);
-        if (index < app.treeView.rows.size()) {
-            const auto item = app.treeView.rows[index].item;
+        if (const auto item = app.treeView.itemAt((app.treeOffset + y) / app.treeScrollInfo().row)) {
             TreeView_SelectItem(tree, item);
             app.openSelected(item);
             app.revealTreeSelection();
@@ -2229,7 +2254,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     app->addChildren(item.hItem, folder);
                 }
             } else if (notification->code == TVN_ITEMEXPANDEDW) {
-                app->rebuildTreeRows();
+                app->folderChanged(reinterpret_cast<const NMTREEVIEWW*>(lParam)->itemNew.hItem);
             } else if (notification->code == TVN_KEYDOWN &&
                        reinterpret_cast<const NMTVKEYDOWN*>(lParam)->wVKey == VK_RETURN) {
                 app->openSelected();

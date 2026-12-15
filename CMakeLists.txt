@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StrikerNote VERSION 0.12.2 LANGUAGES CXX RC)
+project(StrikerNote VERSION 0.12.3 LANGUAGES CXX RC)
 
 include(FetchContent)
 if(POLICY CMP0135)
