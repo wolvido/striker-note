@@ -36,6 +36,7 @@ On Windows, use CMake with a C++20 compiler, a Windows resource compiler, and Py
 ```powershell
 cmake -S . -B build
 cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure --no-tests=error
 .\build\Release\StrikerNote.exe
 ```
 
@@ -43,7 +44,7 @@ LLVM-MinGW also works with Ninja. Select its `clang++.exe` as `CMAKE_CXX_COMPILE
 
 ## Release
 
-Set the version in `CMakeLists.txt` and push the matching `vMAJOR.MINOR.PATCH` tag. The release workflow builds the x64 installer and its SHA-256 metadata, then publishes both files together. Keep the installer filename `StrikerNoteSetup.exe` so the latest-download link stays valid.
+Set the version in `CMakeLists.txt` and push the matching `vMAJOR.MINOR.PATCH` tag. The release workflow runs the sidebar motion and Markdown preview regression tests before packaging the x64 installer and publishing it with its SHA-256 metadata. Keep the installer filename `StrikerNoteSetup.exe` so the latest-download link stays valid.
 
 To package a local Release build with Inno Setup 6 installed:
 

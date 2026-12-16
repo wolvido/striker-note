@@ -36,7 +36,7 @@ bool SearchPanel::attach(HWND owner, HINSTANCE instance,
     empty_ = child(L"STATIC", SS_LEFT | SS_NOPREFIX);
     buffer_ = child(MSFTEDIT_CLASS, ES_MULTILINE | ES_READONLY);
     if (!input_ || !list_ || !heading_ || !empty_ || !buffer_ ||
-        !rail_.attach(panel_, instance, false) || !listRail_.attach(panel_, instance, false) ||
+        !rail_.attach(panel_, instance) || !listRail_.attach(panel_, instance) ||
         !SetWindowSubclass(list_, listProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
         !excerpt_.attach(panel_, buffer_, instance, markdown_, [](WPARAM) { return false; },
             [] {}, [](long) { return false; }, [this] { rail_.update(wide_ ? excerpt_.window() : nullptr); }))

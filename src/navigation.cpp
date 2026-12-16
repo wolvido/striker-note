@@ -117,8 +117,7 @@ LRESULT CALLBACK SidebarSplitter::windowProc(HWND window, UINT message, WPARAM w
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-bool ScrollRail::attach(HWND parent, HINSTANCE instance, bool sidebar) {
-    sidebar_ = sidebar;
+bool ScrollRail::attach(HWND parent, HINSTANCE instance) {
     window_ = createChild(parent, instance, railClass, LoadCursorW(nullptr, IDC_ARROW),
                           windowProc, this, false);
     return window_ != nullptr;
@@ -145,21 +144,6 @@ void ScrollRail::update(HWND target, std::optional<int> rightEdge) {
     position(area, top, info.rgstate[3] & STATE_SYSTEM_UNAVAILABLE ? top : info.xyThumbBottom, changedTarget);
 }
 
-void ScrollRail::updatePixels(HWND target, RECT area, int page, int maximum, int offset) {
-    target_ = target;
-    page_ = page;
-    maximum_ = maximum;
-    offset_ = offset;
-    if (!target || maximum <= 0 || page <= 0) {
-        if (shown_) ShowWindow(window_, SW_HIDE);
-        shown_ = false;
-        return;
-    }
-    const int size = std::clamp(MulDiv(page, page, page + maximum), std::min(page, 24), page);
-    const int top = MulDiv(offset, page - size, maximum);
-    position(area, top, top + size);
-}
-
 void ScrollRail::position(const RECT& area, int top, int bottom, bool changedTarget) {
     if (!shown_ || !EqualRect(&area_, &area) || changedTarget) {
         area_ = area;
@@ -178,13 +162,8 @@ void ScrollRail::position(const RECT& area, int top, int bottom, bool changedTar
     }
 }
 
-void ScrollRail::drag(int y) {
-    const int track = page_ - (thumbBottom_ - thumbTop_);
-    if (track > 0) pixelScroll_(MulDiv(std::clamp(y - grab_, 0, track), maximum_, track));
-}
-
 void ScrollRail::clipTarget(const RECT* bar) {
-    if (sidebar_ || !target_) return;
+    if (!target_) return;
     if (!bar) {
         if (targetClipped_ && SetWindowRgn(target_, nullptr, FALSE)) targetClipped_ = false;
         return;
@@ -209,7 +188,7 @@ void ScrollRail::paint() const {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(window_, &state);
     const auto& theme = ui::colors();
-    ui::fill(dc, state.rcPaint, sidebar_ ? theme.sidebar : theme.paper);
+    ui::fill(dc, state.rcPaint, theme.paper);
     if (thumbBottom_ > thumbTop_) {
         const auto dpi = GetDpiForWindow(window_);
         const int half = std::max(1, MulDiv(hover_ ? 3 : 2, dpi, 96));
@@ -224,15 +203,6 @@ void ScrollRail::paint() const {
 void ScrollRail::click(LPARAM position) {
     if (!target_ || thumbBottom_ <= thumbTop_) return;
     POINT screen{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
-    if (pixelScroll_) {
-        if (screen.y < thumbTop_ || screen.y >= thumbBottom_)
-            pixelScroll_(offset_ + (screen.y < thumbTop_ ? -page_ : page_));
-        else {
-            grab_ = screen.y - thumbTop_;
-            SetCapture(window_);
-        }
-        return;
-    }
     if (screen.y < thumbTop_ || screen.y >= thumbBottom_) {
         SendMessageW(target_, WM_VSCROLL, screen.y < thumbTop_ ? SB_PAGEUP : SB_PAGEDOWN, 0);
         return;
@@ -251,8 +221,6 @@ LRESULT CALLBACK ScrollRail::windowProc(HWND window, UINT message, WPARAM wParam
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: rail->paint(); return 0;
         case WM_MOUSEMOVE:
-            if (rail->pixelScroll_ && GetCapture() == window)
-                rail->drag(GET_Y_LPARAM(lParam));
             if (!rail->hover_) {
                 rail->hover_ = true;
                 trackLeave(window);
@@ -273,15 +241,6 @@ LRESULT CALLBACK ScrollRail::windowProc(HWND window, UINT message, WPARAM wParam
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-namespace {
-LARGE_INTEGER wheelTime() {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    return now;
-}
-
-} // namespace
-
 bool WheelScroll::start(HWND view, int delta, int lineHeight, double viewOffset) {
     SCROLLINFO scroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE, 0, 0, 0, 0, 0};
     if (!GetScrollInfo(view, SB_VERT, &scroll)) return false;
@@ -300,7 +259,7 @@ bool WheelScroll::start(int delta, int lineHeight, int page, int minimum, int ma
     if (maximum <= minimum) return false;
     const double step = lines == WHEEL_PAGESCROLL ? std::max(lineHeight, page - lineHeight)
                                                  : lines * static_cast<double>(lineHeight);
-    const auto now = wheelTime();
+    const auto now = std::chrono::steady_clock::now();
     const auto t = active_ ? progress(now) : 1.0;
     const double from = viewOffset;
     const double speed = active_ ?
@@ -319,13 +278,8 @@ bool WheelScroll::start(int delta, int lineHeight, int page, int minimum, int ma
     return true;
 }
 
-double WheelScroll::progress(LARGE_INTEGER now) const {
-    static const auto frequency = [] {
-        LARGE_INTEGER counter{};
-        QueryPerformanceFrequency(&counter);
-        return static_cast<double>(counter.QuadPart);
-    }();
-    const auto elapsed = (now.QuadPart - motion_.begin.QuadPart) * 1000.0 / frequency;
+double WheelScroll::progress(std::chrono::steady_clock::time_point now) const {
+    const double elapsed = std::chrono::duration<double, std::milli>(now - motion_.begin).count();
     return std::clamp(elapsed / motion_.milliseconds, 0.0, 1.0);
 }
 
@@ -336,9 +290,8 @@ double WheelScroll::position(double fraction) const {
     return motion_.from + (motion_.to - motion_.from) * eased + carry;
 }
 
-bool WheelScroll::advanceView(double& offset) {
-    const auto fraction = progress(wheelTime());
+void WheelScroll::advanceView(double& offset, std::chrono::steady_clock::time_point now) {
+    const auto fraction = progress(now);
     offset = position(fraction);
     active_ = fraction < 1.0;
-    return active_;
 }

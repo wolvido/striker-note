@@ -112,8 +112,9 @@ std::size_t frontmatterEnd(std::wstring_view text) {
 }
 } // namespace
 
-std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text) {
+std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text) const {
     std::vector<Line> lines;
+    lines.reserve(lines_.size());
     const auto yamlEnd = frontmatterEnd(text);
     wchar_t fence = 0;
     std::size_t fenceWidth = 0;
@@ -152,6 +153,21 @@ std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text
                 continue;
             }
             if (!fence && ch != L'\t') {
+                // Both parses reached this line outside front matter and
+                // fences. Inline spans and wiki links are line-relative, so
+                // they survive edits before this paragraph without rebasing.
+                if (lines.size() < lines_.size()) {
+                    const auto& old = lines_[lines.size()];
+                    if (old.blockAvailable &&
+                        std::wstring_view(text_).substr(old.start, old.end - old.start) == source) {
+                        lines.push_back(old);
+                        lines.back().start = line.start;
+                        lines.back().end = line.end;
+                        if (newline == text.npos) break;
+                        start = newline + 1;
+                        continue;
+                    }
+                }
                 line.blockAvailable = true;
                 const auto tail = trimmed(source.substr(first + width));
                 if (tail.empty() && (ch == L'-' || ch == L'='))

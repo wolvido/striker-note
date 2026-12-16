@@ -63,7 +63,7 @@ public:
     BlockText formatLine(const Line& line, bool editing = false) const;
 
 private:
-    static std::vector<Line> parse(std::wstring_view text);
+    std::vector<Line> parse(std::wstring_view text) const;
     static void parseInline(std::wstring_view text, Line& line, std::size_t start);
     static BlockText formatBlockText(std::wstring_view text, long sourceStart);
     static BlockText formatText(std::wstring_view text, long sourceStart,

@@ -8,6 +8,7 @@
 #include <uxtheme.h>
 
 #include "navigation.h"
+#include "directory_loader.h"
 #include "note_io.h"
 #include "editor_view.h"
 #include "preview.h"
@@ -30,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -76,6 +78,7 @@ constexpr UINT linkMessage = WM_APP + 2;
 constexpr UINT scrollLayoutMessage = WM_APP + 5;
 constexpr UINT searchMessage = WM_APP + 6;
 constexpr UINT updateMessage = WM_APP + 7;
+constexpr UINT directoryMessage = WM_APP + 8;
 constexpr ULONG_PTR openPathRequest = 1;
 constexpr DWORD launchPathLimit = 32768;
 
@@ -304,7 +307,18 @@ public:
     HFONT editorFont{};
     HFONT titleFont{};
     fs::path root;
-    struct TreeEntry { fs::path path; HTREEITEM item; std::wstring label; bool folder; };
+    struct TreeEntry {
+        fs::path path;
+        HTREEITEM item;
+        std::wstring label;
+        bool folder;
+        bool loading = false;
+        bool requested = false;
+    };
+    DirectoryLoader directories;
+    std::optional<DirectoryLoader::Listing> inserting;
+    std::vector<std::pair<fs::path, fs::path>> pendingRenames;
+    unsigned scans = 0;
     std::vector<TreeEntry> treeEntries;
     struct Location {
         fs::path file;
@@ -314,14 +328,15 @@ public:
     std::vector<Location> history;
     TabStrip tabStrip;
     SidebarSplitter splitter;
-    ScrollRail treeRail;
+    SidebarLayout sidebar;
+    std::optional<double> thumbGrab;
     VaultTreeView treeView;
     ScrollRail editorRail;
     WheelScroll wheel;
-    WheelScroll treeWheel;
-    double treeOffset = 0;
     HANDLE frameClock{};
     bool frameClockArmed = false;
+    SidebarLayout::Time nextFrame{};
+    SidebarLayout::Clock::duration framePeriod{};
     bool frameTimerArmed = false;
     std::vector<std::unique_ptr<Document>> tabs;
     Document* current{};
@@ -442,15 +457,11 @@ public:
             return false;
         if (!treeView.initialize() ||
             !splitter.attach(window, instance, [this](int x, bool commit) { resizeSidebar(x, commit); }) ||
-            !treeRail.attach(window, instance, true) || !editorRail.attach(window, instance, false) ||
+            !editorRail.attach(window, instance) ||
             !SetWindowSubclass(treeSurface, treeProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
             !SetWindowSubclass(tree, treeProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
             !SetWindowSubclass(title, titleProc, 1, reinterpret_cast<DWORD_PTR>(this)))
             return false;
-        treeRail.setPixelScroll([this](int offset) {
-            stopTreeWheel();
-            setTreeOffset(offset);
-        });
         setFonts();
         applyTheme(false);
         update();
@@ -602,7 +613,7 @@ public:
         place(tabStrip.window(), tabLeft, 0, std::max(0, captionLeft - tabLeft - px(8)), view.toolbar);
         if (view.sidebar) {
             place(vaultName, px(9), footer + px(2), settingsX - px(12), view.footer - px(4));
-            place(treeSurface, px(10), top + px(3), viewportWidth, treeHeight);
+            place(treeSurface, px(10), top + px(3), treeWidth, treeHeight);
             place(tree, px(10), top + px(3), viewportWidth, treeHeight);
             place(splitter.window(), view.sidebar - px(4), top,
                   px(8) + view.line, std::max(0, footer - top), SWP_SHOWWINDOW);
@@ -760,7 +771,7 @@ public:
     }
 
     void syncScrollbars() {
-        syncTreeScroll();
+        syncTreeSize();
         const auto edge = draggingSidebar ? std::optional<int>(workspace().area.right) : std::nullopt;
         editorRail.update(settingsSelected ? nullptr : editorView(), edge);
     }
@@ -776,7 +787,7 @@ public:
     }
 
     void stopFrameClockIfIdle() {
-        if (draggingSidebar || wheel.active() || treeWheel.active() || treeView.animating()) return;
+        if (pendingSidebarWidth || wheel.active() || sidebar.active()) return;
         if (frameClockArmed) {
             CancelWaitableTimer(frameClock);
             frameClockArmed = false;
@@ -797,73 +808,61 @@ public:
                 layout(previousSidebar);
             }
         }
-        if (wheel.active()) stepWheel();
-        const bool folding = treeView.animating();
-        if (folding) treeView.advance();
-        if (folding || treeWheel.active()) {
-            double offset = treeOffset;
-            const bool next = treeWheel.active() && treeWheel.advanceView(offset);
-            setTreeOffset(offset);
-            if (!next) stopFrameClockIfIdle();
+        const auto now = SidebarLayout::Clock::now();
+        const bool drawTree = sidebar.active();
+        const bool drawEditor = current && wheel.active();
+        if (drawTree) sidebar.advance(now);
+        if (drawEditor) {
+            double offset = 0;
+            wheel.advanceView(offset, now);
+            current->view.setOffset(offset);
         }
-    }
-
-    struct TreeScroll {
-        int row, page, maximum;
-        RECT rail;
-    };
-
-    TreeScroll treeScrollInfo() const {
-        RECT area{};
-        GetClientRect(tree, &area);
-        MapWindowPoints(tree, window, reinterpret_cast<POINT*>(&area), 2);
-        const int page = area.bottom - area.top;
-        const int row = std::max(1, TreeView_GetItemHeight(tree));
-        const auto contentHeight = static_cast<long long>(treeView.rowTop(treeView.rows.size()) * row + 0.5);
-        const auto maximum = static_cast<int>(std::clamp(contentHeight - page, 0LL,
-                                                        static_cast<long long>(INT_MAX)));
-        area.left = area.right;
-        area.right += GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(tree));
-        return {row, page, maximum, area};
-    }
-
-    void stopTreeWheel() {
-        treeWheel.cancel();
+        // All motion is sampled before any surface presents this frame.
+        if (drawTree) InvalidateRect(treeSurface, nullptr, FALSE);
+        if (drawTree) UpdateWindow(treeSurface);
+        if (drawEditor) UpdateWindow(editorView());
         stopFrameClockIfIdle();
     }
 
-    void syncTreeScroll() {
-        const auto info = treeScrollInfo();
-        treeOffset = std::clamp(treeOffset, 0.0, static_cast<double>(info.maximum));
-        treeRail.updatePixels(sidebarVisible ? tree : nullptr, info.rail, info.page,
-                              info.maximum, static_cast<int>(treeOffset + 0.5));
+    int railWidth() const {
+        return GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(treeSurface)) + 1;
     }
 
-    void setTreeOffset(double offset) {
-        treeOffset = offset;
-        syncTreeScroll();
-        InvalidateRect(treeSurface, nullptr, FALSE);
-        UpdateWindow(treeSurface);
+    void syncTreeSize() {
+        RECT area{};
+        GetClientRect(treeSurface, &area);
+        sidebar.resize(TreeView_GetItemHeight(tree), area.bottom);
+    }
+
+    static bool animateTree() {
+        BOOL enabled = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0);
+        return enabled != FALSE;
+    }
+
+    void redrawTree() {
+        // During motion the next scheduled frame also includes any change
+        // in hover, selection or loading state. Do not present an older
+        // position between two samples just to repaint those details.
+        if (sidebar.active()) armFrameClock();
+        else {
+            InvalidateRect(treeSurface, nullptr, FALSE);
+            stopFrameClockIfIdle();
+        }
+    }
+
+    void stopTreeWheel() {
+        sidebar.jump(sidebar.offset());
+        stopFrameClockIfIdle();
     }
 
     void revealTreeSelection() {
-        const auto selected = TreeView_GetSelection(tree);
-        const auto found = std::ranges::find(treeView.rows, selected, &VaultTreeView::Row::item);
-        if (found == treeView.rows.end()) {
-            InvalidateRect(treeSurface, nullptr, FALSE);
-            return;
-        }
-        const auto info = treeScrollInfo();
-        const auto top = treeView.rowTop(found - treeView.rows.begin()) * info.row;
-        stopTreeWheel();
-        if (top < treeOffset) setTreeOffset(top);
-        else if (top + info.row > treeOffset + info.page)
-            setTreeOffset(top + info.row - info.page);
-        else InvalidateRect(treeSurface, nullptr, FALSE);
+        sidebar.reveal(TreeView_GetSelection(tree));
+        redrawTree();
     }
 
-    std::vector<VaultTreeView::Row> visibleRows(HTREEITEM parent = nullptr) const {
-        std::vector<VaultTreeView::Row> rows;
+    std::vector<SidebarLayout::Row> visibleRows(HTREEITEM parent = nullptr) const {
+        std::vector<SidebarLayout::Row> rows;
         int parentDepth = -1;
         for (auto ancestor = parent; ancestor; ancestor = TreeView_GetParent(tree, ancestor))
             ++parentDepth;
@@ -887,50 +886,66 @@ public:
 
     void folderChanged(HTREEITEM item) {
         const bool expanded = (TreeView_GetItemState(tree, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
-        std::vector<VaultTreeView::Row> children;
-        if (expanded && !treeView.folding(item)) children = visibleRows(item);
-        const auto info = treeScrollInfo();
-        treeView.setExpanded(item, expanded, std::move(children), static_cast<double>(info.page) / info.row);
-        syncTreeScroll();
-        InvalidateRect(treeSurface, nullptr, FALSE);
-        if (treeView.animating()) armFrameClock();
-        else stopFrameClockIfIdle();
+        if (!expanded && scans) {
+            // A pending child can finish loading into the cache, but must
+            // not reopen itself when its parent is expanded again.
+            for (auto& entry : treeEntries) {
+                if (!entry.requested) continue;
+                for (auto p = TreeView_GetParent(tree, entry.item); p; p = TreeView_GetParent(tree, p)) {
+                    if (p != item) continue;
+                    entry.requested = false;
+                    sidebar.pending(entry.item, false);
+                    break;
+                }
+            }
+        }
+        std::vector<SidebarLayout::Row> children;
+        if (expanded && !sidebar.transitioning(item)) children = visibleRows(item);
+        sidebar.expand(item, expanded, std::move(children), SidebarLayout::Clock::now(), animateTree());
+        redrawTree();
     }
 
     void rebuildTreeRows() {
-        treeView.finish();
-        treeView.rows = visibleRows();
-        stopFrameClockIfIdle();
-        syncTreeScroll();
-        InvalidateRect(treeSurface, nullptr, FALSE);
+        sidebar.reset(visibleRows());
+        redrawTree();
     }
 
     bool scrollTreeWheel(WPARAM movement) {
         if (!sidebarVisible || (GET_KEYSTATE_WPARAM(movement) & (MK_CONTROL | MK_SHIFT))) return false;
-        syncTreeScroll();
-        const auto info = treeScrollInfo();
-        if (!treeWheel.start(GET_WHEEL_DELTA_WPARAM(movement), info.row, info.page, 0, info.maximum, treeOffset)) {
-            stopTreeWheel();
-            UINT lines = 3;
-            SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
-            const auto distance = lines == WHEEL_PAGESCROLL ? info.page : lines * static_cast<double>(info.row);
-            setTreeOffset(treeOffset - GET_WHEEL_DELTA_WPARAM(movement) * distance / WHEEL_DELTA);
-            return true;
-        }
-        armFrameClock();
+        UINT lines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+        const double page = double(sidebar.pagePixels()) / sidebar.rowPixels();
+        const double step = lines == WHEEL_PAGESCROLL ? std::max(1.0, page - 1) : lines;
+        sidebar.wheel(-GET_WHEEL_DELTA_WPARAM(movement) * step / WHEEL_DELTA,
+                      SidebarLayout::Clock::now(), animateTree());
+        redrawTree();
         return true;
     }
 
-    void stepWheel() {
-        if (!current || !wheel.active()) {
-            stopWheel();
+    void clickTree(int x, int y) {
+        if (y < 0) return;
+        SetFocus(tree);
+        RECT bounds{};
+        GetClientRect(treeSurface, &bounds);
+        if (x >= bounds.right - railWidth()) {
+            const auto thumb = sidebar.thumb();
+            if (!thumb.size) return;
+            if (y >= thumb.top && y < thumb.top + thumb.size) {
+                stopTreeWheel();
+                thumbGrab = y - thumb.top;
+                SetCapture(treeSurface);
+            } else {
+                const double page = double(sidebar.pagePixels()) / sidebar.rowPixels();
+                sidebar.jump(sidebar.offset() + (y < thumb.top ? -page : page));
+                redrawTree();
+            }
             return;
         }
-        double offset = 0;
-        const bool next = wheel.advanceView(offset);
-        current->view.setOffset(offset);
-        if (!next) stopWheel();
-        UpdateWindow(editorView());
+        if (const auto item = sidebar.itemAt(y)) {
+            TreeView_SelectItem(tree, item);
+            openSelected(item);
+            redrawTree();
+        }
     }
 
     bool scrollWheel(WPARAM movement) {
@@ -948,7 +963,7 @@ public:
     }
 
     void armFrameClock() {
-        if (draggingSidebar || wheel.active() || treeWheel.active() || treeView.animating()) {
+        if (pendingSidebarWidth || wheel.active() || sidebar.active()) {
             if (frameClockArmed || frameTimerArmed) return;
             if (frameClock) {
                 DWM_TIMING_INFO timing{};
@@ -958,13 +973,24 @@ public:
                     timing.rateRefresh.uiNumerator && timing.rateRefresh.uiDenominator)
                     refresh = static_cast<double>(timing.rateRefresh.uiNumerator) /
                               timing.rateRefresh.uiDenominator;
-                const auto period = static_cast<LONG>(1000.0 / std::clamp(refresh, 30.0, 240.0) + 0.5);
-                LARGE_INTEGER due{};
-                due.QuadPart = -10000LL * period;
-                frameClockArmed = SetWaitableTimer(frameClock, &due, period, nullptr, nullptr, FALSE) != FALSE;
-            }
-            if (!frameClockArmed) armFrameTimer();
+                framePeriod = std::chrono::duration_cast<SidebarLayout::Clock::duration>(
+                    std::chrono::duration<double>(1.0 / std::clamp(refresh, 30.0, 240.0)));
+                nextFrame = SidebarLayout::Clock::now();
+                scheduleNextFrame();
+            } else armFrameTimer();
         }
+    }
+
+    void scheduleNextFrame() {
+        const auto now = SidebarLayout::Clock::now();
+        // Follow the original deadline, skipping missed refreshes without
+        // accumulating the rounding error of a whole-millisecond period.
+        if (now >= nextFrame) nextFrame += framePeriod * (1 + (now - nextFrame) / framePeriod);
+        LARGE_INTEGER due{};
+        using Tick = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
+        due.QuadPart = -std::chrono::ceil<Tick>(nextFrame - now).count();
+        frameClockArmed = SetWaitableTimer(frameClock, &due, 0, nullptr, nullptr, FALSE) != FALSE;
+        if (!frameClockArmed) armFrameTimer();
     }
 
     void armFrameTimer() {
@@ -1305,7 +1331,7 @@ public:
 
     void autosave() {
         const auto now = GetTickCount64();
-        if ((wheel.active() || treeWheel.active() || draggingSidebar) && now < autosaveDeadline) {
+        if ((wheel.active() || sidebar.active() || draggingSidebar) && now < autosaveDeadline) {
             // Keep synchronous file flushing out of short interactive gestures.
             // The existing deadline still bounds how long edits can wait.
             const auto delay = std::min<ULONGLONG>(150, autosaveDeadline - now);
@@ -1585,6 +1611,7 @@ public:
         }
         links.cancel();
         current->path = renamed;
+        if (scans) pendingRenames.emplace_back(previous, renamed);
         searchIndex.refresh();
         for (auto& path : recent)
             if (samePath(path, previous)) path = renamed;
@@ -1798,41 +1825,83 @@ public:
         const auto item = TreeView_InsertItem(tree, &entry);
         if (!item) return;
         treeEntries.push_back({path, item, std::move(label), folder});
-        if (samePath(path, note())) TreeView_SelectItem(tree, item);
     }
 
-    void addChildren(HTREEITEM parent, const fs::path& folder) {
-        struct Entry { fs::path path; bool folder; };
-        std::vector<Entry> entries;
-        std::error_code error;
-        fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied, error);
-        for (; !error && it != fs::directory_iterator(); it.increment(error)) {
-            const auto path = it->path();
-            const auto attributes = GetFileAttributesW(path.c_str());
-            if (attributes == INVALID_FILE_ATTRIBUTES) continue;
-            const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            if (directory && (path.filename().native().starts_with(L".") ||
-                              (attributes & FILE_ATTRIBUTE_REPARSE_POINT))) continue;
-            if (directory || isMarkdown(path)) entries.push_back({path, directory});
+    void loadDirectory(std::size_t parent, const fs::path& folder) {
+        ++scans;
+        directories.request(window, directoryMessage, parent, folder);
+    }
+
+    // Defer the native expansion until all children exist. A second press
+    // changes intent immediately and can reuse the same in-flight listing.
+    bool deferExpansion(const TVITEMW& item) {
+        if (!item.lParam) return false;
+        const auto id = static_cast<std::size_t>(item.lParam);
+        auto& entry = treeEntries.at(id - 1);
+        if (!entry.loading) {
+            if (TreeView_GetChild(tree, item.hItem)) return false;
+            entry.loading = true;
+            loadDirectory(id, entry.path);
         }
-        std::sort(entries.begin(), entries.end(), [](const Entry& left, const Entry& right) {
-            if (left.folder != right.folder) return left.folder;
-            return _wcsicmp(left.path.filename().c_str(), right.path.filename().c_str()) < 0;
-        });
-        // Insert at the head to avoid walking all previous siblings for every file.
-        for (auto entry = entries.rbegin(); entry != entries.rend(); ++entry)
-            addItem(parent, entry->path, entry->folder);
-        if (entries.empty() && parent != TVI_ROOT) {
-            TVITEMW item{};
-            item.mask = TVIF_CHILDREN;
-            item.hItem = parent;
-            TreeView_SetItem(tree, &item);
+        entry.requested = !entry.requested;
+        sidebar.pending(entry.item, entry.requested);
+        redrawTree();
+        return true;
+    }
+
+    void insertDirectory() {
+        if (!inserting) inserting = directories.take();
+        if (!inserting) return;
+        const auto id = inserting->parent;
+        const auto parent = id ? treeEntries.at(id - 1).item : TVI_ROOT;
+        auto& entries = inserting->entries;
+        const auto until = SidebarLayout::Clock::now() + std::chrono::milliseconds(3);
+        // This tree supplies keyboard navigation. Its native layout only needs
+        // to catch up once per batch, after the sibling list is consistent.
+        const bool redraw = (GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE) != 0;
+        if (redraw) SendMessageW(tree, WM_SETREDRAW, FALSE, 0);
+        // Reverse insertion keeps the already sorted order without repeated
+        // native sibling scans. Yield to input between large batches.
+        while (!entries.empty()) {
+            auto& entry = entries.back();
+            for (const auto& [previous, renamed] : pendingRenames)
+                if (samePath(entry.path, previous)) entry.path = renamed;
+            addItem(parent, entry.path, entry.folder);
+            entries.pop_back();
+            if (SidebarLayout::Clock::now() >= until) break;
         }
-        if (parent == TVI_ROOT) {
+        if (redraw) SendMessageW(tree, WM_SETREDRAW, TRUE, 0);
+        if (!entries.empty()) return;
+        const bool failed = bool(inserting->error);
+        inserting.reset();
+        if (!pendingRenames.empty()) {
+            TVSORTCB order{parent, compareTreeItems, reinterpret_cast<LPARAM>(this)};
+            TreeView_SortChildrenCB(tree, &order, FALSE);
+        }
+        if (!--scans) pendingRenames.clear();
+        if (!id) {
             rebuildTreeRows();
-            revealTreeSelection();
+            selectNoteInTree();
+        } else {
+            auto& entry = treeEntries.at(id - 1);
+            entry.loading = false;
+            bool open = std::exchange(entry.requested, false);
+            for (auto ancestor = TreeView_GetParent(tree, parent); ancestor; ancestor = TreeView_GetParent(tree, ancestor))
+                if (!TreeView_GetItemState(tree, ancestor, TVIS_EXPANDED)) open = false;
+            if (TreeView_GetChild(tree, parent)) {
+                if (open) TreeView_Expand(tree, parent, TVE_EXPAND);
+            } else if (!failed) {
+                TVITEMW item{};
+                item.mask = TVIF_CHILDREN;
+                item.hItem = parent;
+                TreeView_SetItem(tree, &item);
+                sidebar.emptyFolder(parent);
+            }
+            sidebar.pending(parent, false);
+            redrawTree();
         }
-        if (error) update(L"Could not list every file in this folder.", true);
+        if (failed) update(L"Could not list every file in this folder.", true);
+        if (scans) PostMessageW(window, directoryMessage, 0, 0);
     }
 
     void openRoot(const fs::path& path, const fs::path& restore = {}) {
@@ -1844,7 +1913,7 @@ public:
         history.clear();
         stopWheel();
         stopTreeWheel();
-        treeOffset = 0;
+        sidebar.jump(0);
         current = nullptr;
         resetTitle();
         tabs.clear();
@@ -1853,8 +1922,11 @@ public:
         searchIndex.setVault(window, searchMessage, root);
         TreeView_DeleteAllItems(tree);
         treeEntries.clear();
-        treeView.finish();
-        treeView.rows.clear();
+        directories.reset();
+        inserting.reset();
+        scans = 0;
+        pendingRenames.clear();
+        sidebar.reset({});
         stopFrameClockIfIdle();
         setSetting(L"LastVault", root.native());
         setSetting(L"LastNote", {});
@@ -1862,7 +1934,7 @@ public:
             update();
             layout();
         }
-        addChildren(TVI_ROOT, root);
+        loadDirectory(0, root);
     }
 
     fs::path pickPath(bool folder) {
@@ -2072,29 +2144,32 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
         if (message == WM_PAINT) {
             RECT viewport{};
             GetClientRect(sender, &viewport);
-            app.treeView.paint(sender, viewport.right, app.treeOffset, app.treeScrollInfo().row,
+            app.treeView.paint(sender, viewport.right, app.railWidth(), app.sidebar,
                                TreeView_GetSelection(app.tree));
             return 0;
         }
     }
     if (message == WM_MOUSEWHEEL && app.scrollTreeWheel(wParam)) return 0;
     if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
-        app.stopTreeWheel();
-        SetFocus(app.tree);
-        const auto y = GET_Y_LPARAM(lParam);
-        if (y < 0) return 0;
-        if (const auto item = app.treeView.itemAt((app.treeOffset + y) / app.treeScrollInfo().row)) {
-            TreeView_SelectItem(app.tree, item);
-            app.openSelected(item);
-            app.revealTreeSelection();
-        }
+        app.clickTree(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         return 0;
+    }
+    if (message == WM_CAPTURECHANGED) app.thumbGrab.reset();
+    if (message == WM_LBUTTONUP && app.thumbGrab && GetCapture() == sender) ReleaseCapture();
+    if (message == WM_MOUSEMOVE && app.thumbGrab && GetCapture() == sender) {
+        const auto& model = app.sidebar;
+        const auto track = model.pagePixels() - model.thumb().size;
+        if (track > 0) {
+            app.sidebar.jump(model.maximum() * (GET_Y_LPARAM(lParam) - *app.thumbGrab) / track);
+            app.redrawTree();
+        }
     }
     if (message == WM_KEYDOWN) app.stopTreeWheel();
     const auto result = DefSubclassProc(sender, message, wParam, lParam);
     if (message == WM_KEYDOWN || message == TVM_ENSUREVISIBLE) app.revealTreeSelection();
     if (message == WM_SIZE && sender == app.treeSurface) {
         app.treeView.resize(sender);
+        app.syncTreeSize();
         app.queueScrollbars();
     }
     if (message == WM_MOUSEMOVE || message == WM_MOUSELEAVE ||
@@ -2103,7 +2178,7 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, sender, 0};
             TrackMouseEvent(&track);
         }
-        InvalidateRect(app.treeSurface, nullptr, FALSE);
+        app.redrawTree();
     }
     return result;
 }
@@ -2255,12 +2330,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (notification->hwndFrom != app->tree) break;
             if (notification->code == TVN_ITEMEXPANDINGW) {
                 const auto* detail = reinterpret_cast<const NMTREEVIEWW*>(lParam);
-                const auto item = detail->itemNew;
-                if (detail->action == TVE_EXPAND && item.lParam &&
-                    !TreeView_GetChild(app->tree, item.hItem)) {
-                    const auto folder = app->treeEntries[static_cast<std::size_t>(item.lParam - 1)].path;
-                    app->addChildren(item.hItem, folder);
-                }
+                if (detail->action == TVE_EXPAND && app->deferExpansion(detail->itemNew)) return TRUE;
             } else if (notification->code == TVN_ITEMEXPANDEDW) {
                 app->folderChanged(reinterpret_cast<const NMTREEVIEWW*>(lParam)->itemNew.hItem);
             } else if (notification->code == TVN_KEYDOWN &&
@@ -2276,6 +2346,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             else if (wParam == updateTimer) app->checkUpdates(false);
             else if (wParam == updateProgressTimer)
                 SendMessageW(app->updateProgress, PBM_SETPOS, app->updater.progress.load(), 0);
+            return 0;
+        case directoryMessage:
+            if (!app->inserting) app->insertDirectory();
             return 0;
         case linkMessage:
             app->finishLink();
@@ -2318,6 +2391,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (app->confirmCloseAll()) DestroyWindow(window);
             return 0;
         case WM_DESTROY:
+            app->directories.reset();
             PostQuitMessage(0);
             return 0;
         case WM_NCDESTROY:
@@ -2419,29 +2493,49 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     PostMessageW(window, WM_TIMER, updateTimer, 0);
 
     MSG message{};
-    while (true) {
-        if (!app.launchRequests.empty() && IsWindow(window)) app.acceptLaunches();
-        if (app.frameClockArmed) {
-            const auto ready = MsgWaitForMultipleObjectsEx(1, &app.frameClock, INFINITE,
-                                                           QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if (ready == WAIT_OBJECT_0) {
-                app.stepFrame();
-            } else if (ready == WAIT_FAILED) {
-                CancelWaitableTimer(app.frameClock);
-                app.frameClockArmed = false;
-                app.armFrameTimer();
-            }
-            if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) continue;
-            if (message.message == WM_QUIT) break;
-        } else if (GetMessageW(&message, nullptr, 0, 0) <= 0) {
-            break;
-        }
+    const auto dispatch = [&] {
         if (!app.searchKeys(message) && !markdownShortcut(message, app.editorView()) &&
             !TranslateAcceleratorW(window, accelerator, &message) &&
             !(message.message == WM_KEYDOWN && message.wParam == VK_TAB &&
               message.hwnd != app.editorView() && IsDialogMessageW(window, &message))) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+    };
+    bool quitting = false;
+    while (!quitting) {
+        if (!app.launchRequests.empty() && IsWindow(window)) app.acceptLaunches();
+        // A synchronous window message can start motion while we are idle.
+        // Always include the clock in the wait, even before it is armed.
+        // Populate large folders in idle slices. Pending input, paint and
+        // the next animation deadline all take priority over more inserts.
+        const auto ready = MsgWaitForMultipleObjectsEx(app.frameClock ? 1 : 0, &app.frameClock,
+            app.inserting ? 0 : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (ready == WAIT_TIMEOUT) {
+            app.insertDirectory();
+            continue;
+        }
+        if (ready == WAIT_FAILED) {
+            if (!app.frameClock) break;
+            CloseHandle(app.frameClock);
+            app.frameClock = nullptr;
+            app.frameClockArmed = false;
+            app.armFrameClock();
+            continue;
+        }
+        const bool tick = app.frameClock && ready == WAIT_OBJECT_0;
+        const auto limit = SidebarLayout::Clock::now() + std::chrono::milliseconds(2);
+        do {
+            if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) break;
+            if (message.message == WM_QUIT) {
+                quitting = true;
+                break;
+            }
+            dispatch();
+        } while (tick && SidebarLayout::Clock::now() < limit);
+        if (tick && !quitting && app.frameClockArmed && IsWindow(window)) {
+            app.scheduleNextFrame();
+            app.stepFrame();
         }
     }
     DestroyAcceleratorTable(accelerator);

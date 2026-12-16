@@ -29,6 +29,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build --config Release --parallel
           exit $LASTEXITCODE
+      - name: Test interactions
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
       - name: Build interactive installer
         shell: pwsh
         run: ./installer/Package.ps1 -Exe build/Release/StrikerNote.exe

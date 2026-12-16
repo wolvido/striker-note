@@ -44,7 +44,8 @@ private:
         std::size_t block = std::wstring::npos;
         std::size_t row = 0;
         int heading = 0;
-        std::optional<BlockText> formatted;
+        std::optional<std::size_t> paragraph;
+        std::optional<BlockText> formatted{};
     };
     struct Cell {
         TextLayout layout;
@@ -68,7 +69,7 @@ private:
     void reflowWidth(bool visibleOnly);
     bool visibleWidthLayoutIsStale() const;
     const std::vector<Cell>& lineLayout(std::size_t index);
-    std::vector<Cell> layoutCells(const Line& line) const;
+    std::vector<Cell> layoutCells(Line& line) const;
     Cell layoutCell(const BlockText& text, float left, float width, int heading,
                     ColumnAlignment align, bool wrap, bool monospace = false) const;
     void rebuildPreview();

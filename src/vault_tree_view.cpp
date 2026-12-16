@@ -2,8 +2,6 @@
 #include "ui.h"
 
 #include <algorithm>
-#include <cmath>
-#include <iterator>
 
 using Microsoft::WRL::ComPtr;
 
@@ -61,82 +59,8 @@ bool VaultTreeView::createTarget(HWND tree) {
     return true;
 }
 
-void VaultTreeView::finish() {
-    if (animating() && fold_.to == 0)
-        rows.erase(rows.begin() + fold_.first, rows.begin() + fold_.end);
-    fold_ = {};
-}
-
-void VaultTreeView::setExpanded(HTREEITEM item, bool expanded, std::vector<Row> children, double pageRows) {
-    if (animating() && !folding(item)) finish();
-    const auto parent = std::ranges::find(rows, item, &Row::item);
-    if (parent == rows.end() || parent->expanded == expanded) return;
-    parent->expanded = expanded;
-    if (!animating()) {
-        const auto first = static_cast<std::size_t>(parent - rows.begin()) + 1;
-        auto end = first;
-        if (expanded) {
-            end += children.size();
-            rows.insert(rows.begin() + first, std::make_move_iterator(children.begin()),
-                        std::make_move_iterator(children.end()));
-        } else {
-            while (end < rows.size() && rows[end].depth > parent->depth) ++end;
-        }
-        if (first == end) return;
-        fold_.first = first;
-        fold_.end = end;
-        fold_.visible = expanded ? 0.0 : static_cast<double>(end - first);
-    }
-    // Reversals start at the last displayed height, even between frame ticks.
-    fold_.from = fold_.visible;
-    fold_.to = expanded ? static_cast<double>(fold_.end - fold_.first) : 0.0;
-    fold_.extent = std::max(1.0, pageRows);
-    fold_.start = Clock::now();
-    BOOL motion = TRUE;
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &motion, 0);
-    if (!motion || fold_.from == fold_.to) finish();
-}
-
-void VaultTreeView::advance() {
-    if (!animating()) return;
-    const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - fold_.start).count();
-    const double distance = std::abs(fold_.to - fold_.from) / (fold_.end - fold_.first);
-    const double t = elapsed / (65.0 + 75.0 * distance);
-    if (t >= 1.0) {
-        finish();
-        return;
-    }
-    // A thousand children should take more than one frame to fill the screen.
-    // Compress offscreen distances while interpolating, then recover the row count.
-    const double extent = fold_.extent;
-    const auto compressed = [extent](double rows) { return rows / (rows + extent); };
-    const double progress = t * t * (3.0 - 2.0 * t);
-    const auto height = std::lerp(compressed(fold_.from), compressed(fold_.to), progress);
-    fold_.visible = extent * height / (1.0 - height);
-}
-
-// Coordinates are measured in rows. The same moving boundary drives drawing,
-// pointer hit testing and the scrollbar's content height.
-double VaultTreeView::rowTop(std::size_t index) const {
-    if (!animating() || index < fold_.end) return static_cast<double>(index);
-    return static_cast<double>(index - fold_.end + fold_.first) + fold_.visible;
-}
-
-std::size_t VaultTreeView::indexAt(double position) const {
-    if (animating() && position >= rowTop(fold_.end))
-        return fold_.end + static_cast<std::size_t>(position - rowTop(fold_.end));
-    return static_cast<std::size_t>(position);
-}
-
-HTREEITEM VaultTreeView::itemAt(double position) const {
-    const auto index = indexAt(position);
-    if (index >= rows.size()) return nullptr;
-    if (animating() && fold_.to == 0 && index >= fold_.first && index < fold_.end)
-        return nullptr;
-    return rows[index].item;
-}
-
-void VaultTreeView::paint(HWND tree, int width, double offset, int rowHeight, HTREEITEM selection) {
+void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& layout,
+                          HTREEITEM selection) {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(tree, &state);
     const auto& palette = ui::colors();
@@ -146,33 +70,24 @@ void VaultTreeView::paint(HWND tree, int width, double offset, int rowHeight, HT
         return;
     }
     const auto scale = 96.0f / GetDpiForWindow(tree);
-    const auto row = rowHeight * scale;
-    const auto viewTop = static_cast<float>(offset * scale);
-    const auto right = width * scale;
-    const auto bottom = target_->GetSize().height;
-    const auto first = indexAt(offset / rowHeight);
-    const auto boundary = static_cast<float>(rowTop(fold_.end)) * row - viewTop;
+    const auto row = layout.rowPixels() * scale;
+    const auto right = (width - rail) * scale;
     POINT cursor{};
     GetCursorPos(&cursor);
     const bool overTree = WindowFromPoint(cursor) == tree;
     ScreenToClient(tree, &cursor);
     target_->BeginDraw();
     target_->Clear(color(palette.sidebar));
-    for (auto index = first; index < rows.size(); ++index) {
-        const bool child = animating() && index >= fold_.first && index < fold_.end;
-        const auto top = static_cast<float>(rowTop(index)) * row - viewTop;
-        if (top >= bottom) break;
-        if (child && top >= boundary) {
-            index = fold_.end - 1;
-            continue;
-        }
-        const bool clipped = child && top + row > boundary;
+    const auto hover = overTree && cursor.x < width - rail ? layout.itemAt(cursor.y) : nullptr;
+    for (const auto& pos : layout.visible()) {
+        const auto top = static_cast<float>(pos.top * scale);
+        const auto bottom = static_cast<float>(pos.bottom * scale);
+        const bool clipped = bottom < top + row - 0.001f;
         if (clipped)
-            target_->PushAxisAlignedClip(D2D1::RectF(0, 0, right, boundary), D2D1_ANTIALIAS_MODE_ALIASED);
-        const auto& entry = rows[index];
+            target_->PushAxisAlignedClip(D2D1::RectF(0, 0, right, bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+        const auto& entry = layout.row(pos.index);
         const bool selected = entry.item == selection;
-        if (selected || (overTree && cursor.x >= 0 && cursor.x < width &&
-                         cursor.y * scale >= top && cursor.y * scale < top + row)) {
+        if (selected || hover == entry.item) {
             ink_->SetColor(color(selected ? palette.selection : palette.hover));
             target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(1, top, right - 1, top + row), 5, 5),
                                           ink_.Get());
@@ -181,10 +96,11 @@ void VaultTreeView::paint(HWND tree, int width, double offset, int rowHeight, HT
         const auto caret = left - 11.0f;
         const auto mid = top + row / 2.0f;
         if (entry.hasChildren) {
+            const bool expanded = entry.expanded || entry.pending;
             ink_->SetColor(color(palette.secondary));
-            const auto a = entry.expanded ? D2D1::Point2F(caret - 3, mid - 2) : D2D1::Point2F(caret - 2, mid - 3);
-            const auto b = entry.expanded ? D2D1::Point2F(caret, mid + 2) : D2D1::Point2F(caret + 2, mid);
-            const auto c = entry.expanded ? D2D1::Point2F(caret + 3, mid - 2) : D2D1::Point2F(caret - 2, mid + 3);
+            const auto a = expanded ? D2D1::Point2F(caret - 3, mid - 2) : D2D1::Point2F(caret - 2, mid - 3);
+            const auto b = expanded ? D2D1::Point2F(caret, mid + 2) : D2D1::Point2F(caret + 2, mid);
+            const auto c = expanded ? D2D1::Point2F(caret + 3, mid - 2) : D2D1::Point2F(caret - 2, mid + 3);
             target_->DrawLine(a, b, ink_.Get());
             target_->DrawLine(b, c, ink_.Get());
         }
@@ -193,6 +109,19 @@ void VaultTreeView::paint(HWND tree, int width, double offset, int rowHeight, HT
                           D2D1::RectF(left, top, right - 7, top + row), ink_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
         if (clipped) target_->PopAxisAlignedClip();
+    }
+    const auto thumb = layout.thumb();
+    if (thumb.size > 0) {
+        const bool hot = overTree && cursor.x >= width - rail;
+        const auto center = (width - rail * 0.5f) * scale;
+        const float half = hot ? 3 : 2;
+        const auto top = static_cast<float>(thumb.top * scale);
+        const auto bottom = static_cast<float>((thumb.top + thumb.size) * scale);
+        const auto tint = palette.dark ? (hot ? RGB(135, 152, 147) : RGB(90, 103, 99)) :
+                                         (hot ? RGB(89, 111, 116) : RGB(144, 163, 166));
+        ink_->SetColor(color(tint));
+        target_->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(center - half, top, center + half, bottom), half, half), ink_.Get());
     }
     if (FAILED(target_->EndDraw())) {
         ink_.Reset();

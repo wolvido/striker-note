@@ -79,9 +79,13 @@ EditorView::Cell EditorView::layoutCell(const BlockText& text, float left, float
     return cell;
 }
 
-std::vector<EditorView::Cell> EditorView::layoutCells(const Line& line) const {
+std::vector<EditorView::Cell> EditorView::layoutCells(Line& line) const {
     const auto* block = blockOf(line);
     if (!block) {
+        // Build the source-position map only for measured or visible rows.
+        if (line.paragraph && !line.formatted)
+            line.formatted = preview_->formatLine(preview_->lines()[*line.paragraph],
+                                                   line.start == revealed_.line);
         return {line.formatted ?
             layoutCell(*line.formatted, 0, layoutWidth_, line.heading, ColumnAlignment::left, true) :
             Cell{makeLayout(line), nullptr, 0, layoutWidth_}};
@@ -249,11 +253,11 @@ void EditorView::rebuildPreview() {
         if (parsed && start >= revealedThrough && !parsed->spans.empty()) {
             if (start != revealed_.line) {
                 line.heading = parsed->heading;
-                line.formatted = preview_->formatLine(*parsed);
+                line.paragraph = paragraph;
             } else if (std::ranges::any_of(parsed->spans, [](const auto& span) {
                 return span.style == MarkdownPreview::Style::code;
             })) {
-                line.formatted = preview_->formatLine(*parsed, true);
+                line.paragraph = paragraph;
             }
         }
         const auto content = std::wstring_view(text_).substr(start, end - start);
