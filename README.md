@@ -44,10 +44,12 @@ LLVM-MinGW also works with Ninja. Select its `clang++.exe` as `CMAKE_CXX_COMPILE
 
 ## Release
 
-Set the version in `CMakeLists.txt` and push the matching `vMAJOR.MINOR.PATCH` tag. The release workflow runs the sidebar motion and Markdown preview regression tests before packaging the x64 installer and publishing it with its SHA-256 metadata. Keep the installer filename `StrikerNoteSetup.exe` so the latest-download link stays valid.
-
-To package a local Release build with Inno Setup 6 installed:
+Build releases locally on Windows with PowerShell 7 and Inno Setup 6. From the repository root, use the configured x64 Release build directory. The script builds the app, runs the regression tests and writes the installer and SHA-256 update metadata to `build/local-release`.
 
 ```powershell
-.\installer\Package.ps1 -Exe .\build\Release\StrikerNote.exe
+.\installer\Release.ps1 -Build build
 ```
+
+For an existing LLVM-MinGW build in `build/cmake`, omit `-Build`. Use `-Compiler` to specify a custom path to ISCC.exe.
+
+To publish, set the version in `CMakeLists.txt`, commit the changes and push the matching `vMAJOR.MINOR.PATCH` tag. Run the same command with `-Publish`. It uses Git's GitHub credentials to upload both files to a draft GitHub Release and checks their hashes before making it public. Pushing a tag alone does not publish an update.
