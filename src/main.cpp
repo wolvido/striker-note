@@ -63,6 +63,7 @@ constexpr UINT updateCheckId = 123;
 constexpr UINT updateInstallId = 124;
 constexpr UINT updateAutoId = 125;
 constexpr UINT switchVaultId = 126;
+constexpr UINT treeSurfaceId = 127;
 constexpr UINT appIconId = 201;
 constexpr UINT_PTR refreshTimer = 1;
 constexpr UINT_PTR frameTimer = 3;
@@ -246,7 +247,7 @@ const wchar_t* invalidTitle(std::wstring_view title, std::size_t extensionLength
 
 LRESULT CALLBACK editorProc(HWND editor, UINT message, WPARAM wParam, LPARAM lParam,
                             UINT_PTR, DWORD_PTR data);
-LRESULT CALLBACK treeProc(HWND tree, UINT message, WPARAM wParam, LPARAM lParam,
+LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lParam,
                           UINT_PTR, DWORD_PTR data);
 LRESULT CALLBACK titleProc(HWND title, UINT message, WPARAM wParam, LPARAM lParam,
                            UINT_PTR, DWORD_PTR data);
@@ -280,6 +281,7 @@ public:
     HWND window{};
     const wchar_t* launchProperty{};
     HWND tree{};
+    HWND treeSurface{};
     HWND vaultName{};
     HWND emptyState{};
     HWND status{};
@@ -411,6 +413,9 @@ public:
         maximizeButton = control(L"BUTTON", L"Maximize", BS_OWNERDRAW, maximizeId);
         closeWindowButton = control(L"BUTTON", L"Close window", BS_OWNERDRAW, closeWindowId);
         vaultName = control(L"BUTTON", L"Switch vault", WS_TABSTOP | BS_OWNERDRAW, switchVaultId);
+        // Keep the native hierarchy and keyboard focus behind a separate Direct2D
+        // surface. TreeView scrolls its own pixels during expansion outside WM_PAINT.
+        treeSurface = control(L"STATIC", L"", SS_NOTIFY, treeSurfaceId);
         tree = CreateWindowExW(0, WC_TREEVIEWW, L"Vault files", WS_CHILD | WS_VISIBLE |
             WS_TABSTOP | WS_CLIPSIBLINGS | TVS_HASBUTTONS | TVS_LINESATROOT |
             TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOSCROLL | TVS_NOTOOLTIPS,
@@ -419,7 +424,7 @@ public:
         status = control(L"STATIC", L"", SS_LEFTNOWORDWRAP | SS_CENTERIMAGE | SS_PATHELLIPSIS);
         if (!openButton || !title || !feedback || !previewButton || !themeButton || !sidebarButton ||
             !minimizeButton || !maximizeButton || !closeWindowButton || !vaultName ||
-            !emptyState || !tree || !status || !searchButton || !findInput ||
+            !emptyState || !treeSurface || !tree || !status || !searchButton || !findInput ||
             !findPrevious || !findNext || !findClose || !findStatus || !settingsButton ||
             !settingsTitle || !settingsVersion || !updateCheck || !updateInstall || !updateAuto ||
             !updateStatus || !updateProgress)
@@ -438,6 +443,7 @@ public:
         if (!treeView.initialize() ||
             !splitter.attach(window, instance, [this](int x, bool commit) { resizeSidebar(x, commit); }) ||
             !treeRail.attach(window, instance, true) || !editorRail.attach(window, instance, false) ||
+            !SetWindowSubclass(treeSurface, treeProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
             !SetWindowSubclass(tree, treeProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
             !SetWindowSubclass(title, titleProc, 1, reinterpret_cast<DWORD_PTR>(this)))
             return false;
@@ -596,6 +602,7 @@ public:
         place(tabStrip.window(), tabLeft, 0, std::max(0, captionLeft - tabLeft - px(8)), view.toolbar);
         if (view.sidebar) {
             place(vaultName, px(9), footer + px(2), settingsX - px(12), view.footer - px(4));
+            place(treeSurface, px(10), top + px(3), viewportWidth, treeHeight);
             place(tree, px(10), top + px(3), viewportWidth, treeHeight);
             place(splitter.window(), view.sidebar - px(4), top,
                   px(8) + view.line, std::max(0, footer - top), SWP_SHOWWINDOW);
@@ -718,6 +725,7 @@ public:
         stopTreeWheel();
         sidebarVisible = !sidebarVisible;
         const auto show = sidebarVisible ? SW_SHOWNA : SW_HIDE;
+        ShowWindow(treeSurface, show);
         ShowWindow(tree, show);
         ShowWindow(vaultName, show);
         ShowWindow(splitter.window(), show);
@@ -834,15 +842,15 @@ public:
     void setTreeOffset(double offset) {
         treeOffset = offset;
         syncTreeScroll();
-        InvalidateRect(tree, nullptr, FALSE);
-        UpdateWindow(tree);
+        InvalidateRect(treeSurface, nullptr, FALSE);
+        UpdateWindow(treeSurface);
     }
 
     void revealTreeSelection() {
         const auto selected = TreeView_GetSelection(tree);
         const auto found = std::ranges::find(treeView.rows, selected, &VaultTreeView::Row::item);
         if (found == treeView.rows.end()) {
-            InvalidateRect(tree, nullptr, FALSE);
+            InvalidateRect(treeSurface, nullptr, FALSE);
             return;
         }
         const auto info = treeScrollInfo();
@@ -851,7 +859,7 @@ public:
         if (top < treeOffset) setTreeOffset(top);
         else if (top + info.row > treeOffset + info.page)
             setTreeOffset(top + info.row - info.page);
-        else InvalidateRect(tree, nullptr, FALSE);
+        else InvalidateRect(treeSurface, nullptr, FALSE);
     }
 
     std::vector<VaultTreeView::Row> visibleRows(HTREEITEM parent = nullptr) const {
@@ -884,7 +892,7 @@ public:
         const auto info = treeScrollInfo();
         treeView.setExpanded(item, expanded, std::move(children), static_cast<double>(info.page) / info.row);
         syncTreeScroll();
-        InvalidateRect(tree, nullptr, FALSE);
+        InvalidateRect(treeSurface, nullptr, FALSE);
         if (treeView.animating()) armFrameClock();
         else stopFrameClockIfIdle();
     }
@@ -894,7 +902,7 @@ public:
         treeView.rows = visibleRows();
         stopFrameClockIfIdle();
         syncTreeScroll();
-        InvalidateRect(tree, nullptr, FALSE);
+        InvalidateRect(treeSurface, nullptr, FALSE);
     }
 
     bool scrollTreeWheel(WPARAM movement) {
@@ -2055,47 +2063,47 @@ LRESULT CALLBACK editorProc(HWND editor, UINT message, WPARAM wParam, LPARAM lPa
     return DefSubclassProc(editor, message, wParam, lParam);
 }
 
-LRESULT CALLBACK treeProc(HWND tree, UINT message, WPARAM wParam, LPARAM lParam,
+LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lParam,
                           UINT_PTR, DWORD_PTR data) {
     auto& app = *reinterpret_cast<App*>(data);
-    if (message == WM_NCDESTROY) RemoveWindowSubclass(tree, treeProc, 1);
-    // Draw the logical tree on a fixed surface, while retaining the native tree
-    // for hierarchy, focus, keyboard navigation and accessibility.
-    if (message == WM_NCPAINT) return 0;
-    if (message == WM_ERASEBKGND) return 1;
-    if (message == WM_PAINT) {
-        RECT viewport{};
-        GetClientRect(tree, &viewport);
-        app.treeView.paint(tree, viewport.right, app.treeOffset, app.treeScrollInfo().row);
-        return 0;
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(sender, treeProc, 1);
+    if (sender == app.treeSurface) {
+        if (message == WM_ERASEBKGND) return 1;
+        if (message == WM_PAINT) {
+            RECT viewport{};
+            GetClientRect(sender, &viewport);
+            app.treeView.paint(sender, viewport.right, app.treeOffset, app.treeScrollInfo().row,
+                               TreeView_GetSelection(app.tree));
+            return 0;
+        }
     }
     if (message == WM_MOUSEWHEEL && app.scrollTreeWheel(wParam)) return 0;
     if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
         app.stopTreeWheel();
-        SetFocus(tree);
+        SetFocus(app.tree);
         const auto y = GET_Y_LPARAM(lParam);
         if (y < 0) return 0;
         if (const auto item = app.treeView.itemAt((app.treeOffset + y) / app.treeScrollInfo().row)) {
-            TreeView_SelectItem(tree, item);
+            TreeView_SelectItem(app.tree, item);
             app.openSelected(item);
             app.revealTreeSelection();
         }
         return 0;
     }
     if (message == WM_KEYDOWN) app.stopTreeWheel();
-    const auto result = DefSubclassProc(tree, message, wParam, lParam);
+    const auto result = DefSubclassProc(sender, message, wParam, lParam);
     if (message == WM_KEYDOWN || message == TVM_ENSUREVISIBLE) app.revealTreeSelection();
-    if (message == WM_SIZE) {
-        app.treeView.resize(tree);
+    if (message == WM_SIZE && sender == app.treeSurface) {
+        app.treeView.resize(sender);
         app.queueScrollbars();
     }
     if (message == WM_MOUSEMOVE || message == WM_MOUSELEAVE ||
         message == WM_SETFOCUS || message == WM_KILLFOCUS) {
         if (message == WM_MOUSEMOVE) {
-            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, tree, 0};
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, sender, 0};
             TrackMouseEvent(&track);
         }
-        InvalidateRect(tree, nullptr, FALSE);
+        InvalidateRect(app.treeSurface, nullptr, FALSE);
     }
     return result;
 }

@@ -22,7 +22,7 @@ public:
 
     bool initialize();
     void resize(HWND tree);
-    void paint(HWND tree, int width, double offset, int rowHeight);
+    void paint(HWND tree, int width, double offset, int rowHeight, HTREEITEM selection);
     void setExpanded(HTREEITEM item, bool expanded, std::vector<Row> children, double pageRows);
     bool animating() const { return fold_.end != 0; }
     bool folding(HTREEITEM item) const { return animating() && rows[fold_.first - 1].item == item; }

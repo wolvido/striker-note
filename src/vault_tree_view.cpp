@@ -136,7 +136,7 @@ HTREEITEM VaultTreeView::itemAt(double position) const {
     return rows[index].item;
 }
 
-void VaultTreeView::paint(HWND tree, int width, double offset, int rowHeight) {
+void VaultTreeView::paint(HWND tree, int width, double offset, int rowHeight, HTREEITEM selection) {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(tree, &state);
     const auto& palette = ui::colors();
@@ -152,7 +152,6 @@ void VaultTreeView::paint(HWND tree, int width, double offset, int rowHeight) {
     const auto bottom = target_->GetSize().height;
     const auto first = indexAt(offset / rowHeight);
     const auto boundary = static_cast<float>(rowTop(fold_.end)) * row - viewTop;
-    const auto selection = TreeView_GetSelection(tree);
     POINT cursor{};
     GetCursorPos(&cursor);
     const bool overTree = WindowFromPoint(cursor) == tree;
