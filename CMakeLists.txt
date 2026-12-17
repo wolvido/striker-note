@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StrikerNote VERSION 0.13.0 LANGUAGES CXX RC)
+project(StrikerNote VERSION 0.14.0 LANGUAGES CXX RC)
 
 include(FetchContent)
 if(POLICY CMP0135)
@@ -28,17 +28,17 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/lexer_catalog.h
 configure_file(src/version.h.in generated/version.h @ONLY)
 configure_file(src/striker.manifest.in generated/striker.manifest @ONLY)
 
-add_library(StrikerCore STATIC src/preview.cpp src/blocks.cpp src/note_io.cpp
-  src/sidebar_layout.cpp src/directory_loader.cpp src/code_syntax.cpp src/lexilla_syntax.cpp
+add_library(StrikerCore STATIC src/preview.cpp src/blocks.cpp src/note_io.cpp src/document_session.cpp src/vault_paths.cpp
+  src/sidebar_layout.cpp src/vault_catalog.cpp src/code_syntax.cpp src/lexilla_syntax.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/generated/lexer_catalog.h")
 target_compile_features(StrikerCore PUBLIC cxx_std_20)
 target_compile_definitions(StrikerCore PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_include_directories(StrikerCore PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(StrikerCore PRIVATE StrikerLexilla ole32)
 
-add_executable(StrikerNote WIN32 src/main.cpp src/navigation.cpp src/editor_view.cpp
+add_executable(StrikerNote WIN32 src/main.cpp src/workspace.cpp src/navigation.cpp src/editor_view.cpp
   src/editor_preview.cpp src/tabs.cpp src/ui.cpp src/vault_links.cpp src/vault_search.cpp
-  src/search_panel.cpp src/updater.cpp src/vault_tree_view.cpp src/windows.rc)
+  src/search_panel.cpp src/updater.cpp src/vault_tree.cpp src/vault_tree_view.cpp src/windows.rc)
 set_source_files_properties(src/windows.rc PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/striker.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/striker.ico")
 target_link_libraries(StrikerNote PRIVATE StrikerCore comctl32 ole32 shell32 uuid gdi32 advapi32 uxtheme imm32 d2d1 dwrite dwmapi winhttp bcrypt)
@@ -69,4 +69,8 @@ if(BUILD_TESTING)
   endfunction()
   striker_test(SidebarLayout tests/sidebar_layout_test.cpp)
   striker_test(Preview tests/preview_test.cpp)
+  striker_test(Document tests/document_test.cpp)
+  add_test(NAME Workspace COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/workspace_test.py" "$<TARGET_FILE:StrikerNote>")
+  set_tests_properties(Workspace PROPERTIES TIMEOUT 90)
 endif()

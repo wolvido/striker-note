@@ -8,7 +8,10 @@
 #include <uxtheme.h>
 
 #include "navigation.h"
-#include "directory_loader.h"
+#include "vault_tree.h"
+#include "vault_links.h"
+#include "workspace.h"
+#include "vault_paths.h"
 #include "note_io.h"
 #include "editor_view.h"
 #include "preview.h"
@@ -82,7 +85,12 @@ constexpr UINT directoryMessage = WM_APP + 8;
 constexpr ULONG_PTR openPathRequest = 1;
 constexpr DWORD launchPathLimit = 32768;
 
+// Ephemeral sessions support isolated automation without opening the user's
+// vault, writing preferences, contacting GitHub or forwarding to another app.
+const bool ephemeral = GetEnvironmentVariableW(L"STRIKER_NOTE_EPHEMERAL", nullptr, 0) != 0;
+
 std::wstring instanceName() {
+    if (ephemeral) return L"Local\\Wolvido.StrikerNote.Test." + std::to_wstring(GetCurrentProcessId());
     std::wstring path(launchPathLimit, L'\0');
     const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
     if (!length || length >= path.size()) return {};
@@ -127,6 +135,7 @@ bool forwardLaunch(HWND target, const fs::path& path) {
 }
 
 std::wstring getSetting(const wchar_t* name) {
+    if (ephemeral) return {};
     DWORD bytes = 0;
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, name, RRF_RT_REG_SZ, nullptr,
                      nullptr, &bytes) != ERROR_SUCCESS) return {};
@@ -138,114 +147,9 @@ std::wstring getSetting(const wchar_t* name) {
 }
 
 void setSetting(const wchar_t* name, const std::wstring& value) {
+    if (ephemeral) return;
     RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, name, REG_SZ, value.c_str(),
                     static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
-}
-
-struct Lines {
-    std::vector<std::wstring_view> content;
-    std::vector<std::wstring_view> endings;
-
-    explicit Lines(std::wstring_view text) {
-        std::size_t start = 0;
-        while (true) {
-            const auto end = text.find_first_of(L"\r\n", start);
-            content.push_back(text.substr(start, end - start));
-            if (end == text.npos) break;
-            const auto width = text.substr(end, 2) == L"\r\n" ? 2u : 1u;
-            endings.push_back(text.substr(end, width));
-            start = end + width;
-        }
-    }
-};
-
-std::wstring preserveEndings(std::wstring_view original, std::wstring_view edited) {
-    const Lines oldLines(original);
-    const Lines newLines(edited);
-    const auto& old = oldLines.content;
-    const auto& now = newLines.content;
-    std::size_t prefix = 0;
-    while (prefix < std::min(old.size(), now.size()) && old[prefix] == now[prefix])
-        ++prefix;
-    std::size_t suffix = 0;
-    while (suffix < std::min(old.size(), now.size()) - prefix &&
-           old[old.size() - 1 - suffix] == now[now.size() - 1 - suffix]) ++suffix;
-    const std::wstring_view defaultEnding = oldLines.endings.empty()
-        ? L"\n" : oldLines.endings.front();
-
-    std::wstring result;
-    result.reserve(edited.size());
-    for (std::size_t i = 0; i < now.size(); ++i) {
-        result.append(now[i]);
-        if (i == newLines.endings.size()) break;
-        const auto oldIndex = i >= now.size() - suffix ? old.size() - (now.size() - i) : i;
-        const bool corresponding = i < prefix || i >= now.size() - suffix ||
-                                   now.size() == old.size();
-        result.append(corresponding && oldIndex < oldLines.endings.size()
-            ? oldLines.endings[oldIndex] : defaultEnding);
-    }
-    return result;
-}
-
-struct FileStamp {
-    FILETIME time{};
-    DWORD sizeHigh{};
-    DWORD sizeLow{};
-
-    bool operator==(const FileStamp& rhs) const {
-        return CompareFileTime(&time, &rhs.time) == 0 &&
-               sizeHigh == rhs.sizeHigh && sizeLow == rhs.sizeLow;
-    }
-};
-
-std::optional<FileStamp> fileStamp(const fs::path& path) {
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
-        return std::nullopt;
-    return FileStamp{data.ftLastWriteTime, data.nFileSizeHigh, data.nFileSizeLow};
-}
-
-bool isMarkdown(const fs::path& path) {
-    return _wcsicmp(path.extension().c_str(), L".md") == 0;
-}
-
-bool samePath(const fs::path& left, const fs::path& right) {
-    return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
-}
-
-fs::path pathInVault(const fs::path& file, const fs::path& vault) {
-    if (vault.empty() || file.empty()) return {};
-    auto part = file.begin();
-    for (const auto& parent : vault) {
-        if (part == file.end() || !samePath(*part, parent)) return {};
-        ++part;
-    }
-    fs::path relative;
-    for (; part != file.end(); ++part) relative /= *part;
-    return relative;
-}
-
-const wchar_t* invalidTitle(std::wstring_view title, std::size_t extensionLength) {
-    if (title.empty() || title.find_first_not_of(L" .") == title.npos)
-        return L"Enter a note title.";
-    if (title.back() == L'.' || title.back() == L' ')
-        return L"A note title cannot end with a space or a period.";
-    if (title.find_first_of(L"<>:\"/\\|?*") != title.npos ||
-        std::ranges::any_of(title, [](wchar_t ch) { return ch < L' '; }))
-        return L"A note title cannot contain < > : \" / \\ | ? * or control characters.";
-    if (title.size() + extensionLength > 255) return L"The note title is too long.";
-    auto device = title.substr(0, title.find(L'.'));
-    while (!device.empty() && device.back() == L' ') device.remove_suffix(1);
-    const auto equals = [](std::wstring_view value, std::wstring_view expected) {
-        return CompareStringOrdinal(value.data(), static_cast<int>(value.size()),
-                                    expected.data(), static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
-    };
-    for (const auto reserved : {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"})
-        if (equals(device, reserved)) return L"Windows reserves this file name.";
-    if (device.size() == 4 && (equals(device.substr(0, 3), L"COM") || equals(device.substr(0, 3), L"LPT")) &&
-        std::wstring_view(L"123456789¹²³").find(device.back()) != device.npos)
-        return L"Windows reserves this file name.";
-    return nullptr;
 }
 
 LRESULT CALLBACK editorProc(HWND editor, UINT message, WPARAM wParam, LPARAM lParam,
@@ -254,30 +158,6 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
                           UINT_PTR, DWORD_PTR data);
 LRESULT CALLBACK titleProc(HWND title, UINT message, WPARAM wParam, LPARAM lParam,
                            UINT_PTR, DWORD_PTR data);
-
-class App;
-
-struct Document {
-    HWND editor{};
-    fs::path path;
-    std::string originalBytes;
-    std::wstring originalText;
-    std::wstring saveError;
-    std::optional<FileStamp> stamp;
-    MarkdownPreview preview;
-    EditorView view;
-    bool settingText = false;
-    bool savePending = false;
-    unsigned saveRetries = 0;
-
-    ~Document() {
-        if (editor) DestroyWindow(editor);
-    }
-
-    bool dirty() const {
-        return !settingText && SendMessageW(editor, EM_GETMODIFY, 0, 0) != 0;
-    }
-};
 
 class App {
 public:
@@ -307,25 +187,15 @@ public:
     HFONT editorFont{};
     HFONT titleFont{};
     fs::path root;
-    struct TreeEntry {
-        fs::path path;
-        HTREEITEM item;
-        std::wstring label;
-        bool folder;
-        bool loading = false;
-        bool requested = false;
-    };
-    DirectoryLoader directories;
-    std::optional<DirectoryLoader::Listing> inserting;
-    std::vector<std::pair<fs::path, fs::path>> pendingRenames;
-    unsigned scans = 0;
-    std::vector<TreeEntry> treeEntries;
-    struct Location {
-        fs::path file;
-        CHARRANGE selection;
-        POINT scroll;
-    };
-    std::vector<Location> history;
+    VaultCatalog catalog;
+    VaultRevision snapshot;
+    VaultTree hierarchy;
+    std::optional<WikiTarget> waitingLink;
+    Workspace documents;
+    Document* current() const { return documents.current(); }
+    bool settingsOpen() const { return documents.settingsOpen(); }
+    bool settingsSelected() const { return documents.settingsSelected(); }
+    const auto& tabs() const { return documents.tabs(); }
     TabStrip tabStrip;
     SidebarSplitter splitter;
     SidebarLayout sidebar;
@@ -338,16 +208,11 @@ public:
     SidebarLayout::Time nextFrame{};
     SidebarLayout::Clock::duration framePeriod{};
     bool frameTimerArmed = false;
-    std::vector<std::unique_ptr<Document>> tabs;
-    Document* current{};
     VaultLinks links;
     SearchPanel searchPanel;
     Updater updater;
-    bool settingsOpen = false;
-    bool settingsSelected = false;
-    bool automaticUpdates = getSetting(L"AutomaticUpdates") != L"off";
+    bool automaticUpdates = !ephemeral && getSetting(L"AutomaticUpdates") != L"off";
     VaultSearch searchIndex;
-    std::vector<fs::path> recent;
     std::wstring sentSearch;
     unsigned searchGeneration = 0;
     bool finding = false;
@@ -360,7 +225,6 @@ public:
     std::optional<int> pendingSidebarWidth;
     bool draggingSidebar = false;
     bool scrollLayoutQueued = false;
-    ULONGLONG autosaveDeadline = 0;
     std::wstring titleError;
     bool feedbackVisible = false;
     bool feedbackError = false;
@@ -372,12 +236,12 @@ public:
         }
     }
 
-    HWND editor() const { return current ? current->editor : nullptr; }
-    HWND editorView() const { return current ? current->view.window() : nullptr; }
+    HWND editor() const { return current() ? current()->editor : nullptr; }
+    HWND editorView() const { return current() ? current()->view.window() : nullptr; }
 
     const fs::path& note() const {
         static const fs::path empty;
-        return current ? current->path : empty;
+        return current() ? current()->path() : empty;
     }
 
     HWND control(const wchar_t* name, const wchar_t* text, DWORD style, UINT id = 0) const {
@@ -448,11 +312,11 @@ public:
                 [this](SearchHit hit) { openSearchHit(hit); }, [this] { closeSearch(); }))
             return false;
         if (!tabStrip.attach(window, instance, [this](std::size_t index, bool close) {
-                if (settingsOpen && index == tabs.size()) {
+                if (settingsOpen() && index == tabs().size()) {
                     if (close) closeSettings();
                     else showSettings();
                 } else if (close) closeTab(index);
-                else if (index < tabs.size()) visit(tabs[index]->path);
+                else if (index < tabs().size()) selectTab(index);
             }, [this] { chooseNote(); }))
             return false;
         if (!treeView.initialize() ||
@@ -478,15 +342,14 @@ public:
         if (!doc.editor ||
             !SetWindowSubclass(doc.editor, editorProc, 1, reinterpret_cast<DWORD_PTR>(&doc)))
             return false;
-        doc.preview.attach(doc.editor);
         RevokeDragDrop(doc.editor);
         SendMessageW(doc.editor, EM_EXLIMITTEXT, 0, std::numeric_limits<int>::max() - 1);
         SendMessageW(doc.editor, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_SELCHANGE);
         if (!doc.view.attach(window, doc.editor, instance, doc.preview,
-                [this, &doc](WPARAM input) { return current == &doc && scrollWheel(input); },
-                [this, &doc] { if (current == &doc) stopWheel(); },
-                [this, &doc](long position) { return current == &doc && followAt(position); },
-                [this, &doc] { if (current == &doc) queueScrollbars(); }))
+                [this, &doc](WPARAM input) { return current() == &doc && scrollWheel(input); },
+                [this, &doc] { if (current() == &doc) stopWheel(); },
+                [this, &doc](long position) { return current() == &doc && followAt(position); },
+                [this, &doc] { if (current() == &doc) queueScrollbars(); }))
             return false;
         return true;
     }
@@ -623,15 +486,15 @@ public:
         place(previewButton, previewX, footer + px(4), px(94), view.footer - px(8));
         place(emptyState, left + px(20), top + bodyHeight / 2 - px(16),
               std::max(0, bodyWidth - px(40)), px(32),
-              !current && !settingsSelected ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+              !current() && !settingsSelected() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
         place(status, left + px(20), footer,
               std::max(0, (view.sidebar ? previewX : settingsX) - left - px(28)), view.footer);
         const auto inset = px(EditorView::sideInset);
         const auto columnWidth = std::max(0, bodyWidth - 2 * inset);
-        place(feedback, left + inset, top + px(current ? 89 : 32), columnWidth, px(48),
-              feedbackVisible && !settingsSelected ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        place(feedback, left + inset, top + px(current() ? 89 : 32), columnWidth, px(48),
+              feedbackVisible && !settingsSelected() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
         const auto header = px(feedbackVisible ? 142 : 91);
-        const bool showFind = finding && current && !settingsSelected;
+        const bool showFind = finding && current() && !settingsSelected();
         const auto find = findBounds(view);
         const int findX = find.left + px(10);
         const int findY = find.top + px(2);
@@ -647,30 +510,30 @@ public:
         place(findPrevious, previousX, findY, px(28), findHeight, findVisibility);
         place(findNext, nextX, findY, px(28), findHeight, findVisibility);
         place(findClose, closeX, findY, px(28), findHeight, findVisibility);
-        if (current) {
+        if (current()) {
             place(title, left + inset, top + px(32), columnWidth, px(52),
-                  settingsSelected ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
+                  settingsSelected() ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
             // Keep enough surface for the widest viewport during the drag.
             // Only the logical width changes as the divider moves.
             const int editorWidth = draggingSidebar
                 ? std::max(bodyWidth, width - px(sidebarMinimum) - view.line) : bodyWidth;
-            current->view.setViewportWidth(draggingSidebar
+            current()->view.setViewportWidth(draggingSidebar
                 ? std::optional(std::max(1, bodyWidth - railWidth)) : std::nullopt);
             place(editorView(), left, top + header, editorWidth, std::max(0, bodyHeight - header),
-                  settingsSelected ? SWP_HIDEWINDOW : 0);
+                  settingsSelected() ? SWP_HIDEWINDOW : 0);
         }
         const int settingsLeft = left + px(25);
         const int settingsWidth = std::max(0, bodyWidth - px(48));
-        const UINT settingsVisibility = settingsSelected ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        const UINT settingsVisibility = settingsSelected() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
         place(settingsTitle, settingsLeft, top + px(26), settingsWidth, px(49), settingsVisibility);
         place(settingsVersion, settingsLeft, top + px(85), settingsWidth, px(24), settingsVisibility);
         place(updateAuto, settingsLeft, top + px(118), settingsWidth, px(28), settingsVisibility);
         place(updateCheck, settingsLeft, top + px(160), px(150), px(34), settingsVisibility);
         place(updateInstall, settingsLeft + px(158), top + px(160), px(140), px(34),
-              settingsSelected && updater.release ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+              settingsSelected() && updater.release ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
         place(updateStatus, settingsLeft, top + px(208), settingsWidth, px(42), settingsVisibility);
         place(updateProgress, settingsLeft, top + px(256), std::min(settingsWidth, px(430)), px(12),
-              settingsSelected && updater.state == Updater::State::downloading ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+              settingsSelected() && updater.state == Updater::State::downloading ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
         if (!positions || !EndDeferWindowPos(positions)) {
             if (damage) DeleteObject(damage);
             return;
@@ -705,7 +568,7 @@ public:
         }
         const int footer = height - view.footer;
         ui::fill(dc, {0, footer - view.line, width, footer}, theme.rule);
-        if (finding && current && !settingsSelected) {
+        if (finding && current() && !settingsSelected()) {
             auto find = findBounds(view);
             ui::rounded(dc, find, theme.rule, view.px(7));
             InflateRect(&find, -view.line, -view.line);
@@ -743,7 +606,7 @@ public:
         SetWindowTextW(sidebarButton, sidebarVisible ? L"Hide file sidebar" : L"Show file sidebar");
         layout();
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-        if (current) SetFocus(editorView());
+        if (current() && !settingsSelected()) SetFocus(editorView());
     }
 
     void resizeSidebar(int x, bool commit) {
@@ -773,7 +636,7 @@ public:
     void syncScrollbars() {
         syncTreeSize();
         const auto edge = draggingSidebar ? std::optional<int>(workspace().area.right) : std::nullopt;
-        editorRail.update(settingsSelected ? nullptr : editorView(), edge);
+        editorRail.update(settingsSelected() ? nullptr : editorView(), edge);
     }
 
     void queueScrollbars() {
@@ -810,12 +673,12 @@ public:
         }
         const auto now = SidebarLayout::Clock::now();
         const bool drawTree = sidebar.active();
-        const bool drawEditor = current && wheel.active();
+        const bool drawEditor = current() && wheel.active();
         if (drawTree) sidebar.advance(now);
         if (drawEditor) {
             double offset = 0;
             wheel.advanceView(offset, now);
-            current->view.setOffset(offset);
+            current()->view.setOffset(offset);
         }
         // All motion is sampled before any surface presents this frame.
         if (drawTree) InvalidateRect(treeSurface, nullptr, FALSE);
@@ -876,29 +739,18 @@ public:
             native.mask = TVIF_PARAM | TVIF_CHILDREN | TVIF_STATE;
             native.stateMask = TVIS_EXPANDED;
             native.hItem = item;
-            if (!TreeView_GetItem(tree, &native) || native.lParam < 1 ||
-                static_cast<std::size_t>(native.lParam) > treeEntries.size()) continue;
-            rows.push_back({item, treeEntries[native.lParam - 1].label, depth,
-                            native.cChildren != 0, (native.state & TVIS_EXPANDED) != 0});
+            if (!TreeView_GetItem(tree, &native) || !native.lParam) continue;
+            const auto& node = *reinterpret_cast<const VaultTree::Node*>(native.lParam);
+            rows.push_back({item, node.label, depth, native.cChildren != 0,
+                            (native.state & TVIS_EXPANDED) != 0, node.requested});
         }
         return rows;
     }
 
     void folderChanged(HTREEITEM item) {
         const bool expanded = (TreeView_GetItemState(tree, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
-        if (!expanded && scans) {
-            // A pending child can finish loading into the cache, but must
-            // not reopen itself when its parent is expanded again.
-            for (auto& entry : treeEntries) {
-                if (!entry.requested) continue;
-                for (auto p = TreeView_GetParent(tree, entry.item); p; p = TreeView_GetParent(tree, p)) {
-                    if (p != item) continue;
-                    entry.requested = false;
-                    sidebar.pending(entry.item, false);
-                    break;
-                }
-            }
-        }
+        if (!expanded) hierarchy.cancelDescendants(item, sidebar);
+        else catalog.poll(true);
         std::vector<SidebarLayout::Row> children;
         if (expanded && !sidebar.transitioning(item)) children = visibleRows(item);
         sidebar.expand(item, expanded, std::move(children), SidebarLayout::Clock::now(), animateTree());
@@ -949,12 +801,12 @@ public:
     }
 
     bool scrollWheel(WPARAM movement) {
-        if (!current || (GET_KEYSTATE_WPARAM(movement) & (MK_CONTROL | MK_SHIFT))) return false;
+        if (!current() || (GET_KEYSTATE_WPARAM(movement) & (MK_CONTROL | MK_SHIFT))) return false;
         const auto delta = GET_WHEEL_DELTA_WPARAM(movement);
         if (!delta) return true;
-        current->view.ensureLayout();
+        current()->view.ensureLayout();
         if (!wheel.start(editorView(), delta, MulDiv(24, GetDpiForWindow(editorView()), 96),
-                         current->view.offset())) {
+                         current()->view.offset())) {
             stopWheel();
             return false;
         }
@@ -1048,42 +900,42 @@ public:
     }
 
     bool dirty() const {
-        return current && current->dirty();
+        return current() && current()->dirty();
     }
 
     std::size_t tabIndex() const {
-        const auto it = std::ranges::find_if(tabs, [this](const auto& tab) { return tab.get() == current; });
-        return it == tabs.end() ? TabStrip::noTab : static_cast<std::size_t>(it - tabs.begin());
+        const auto it = std::ranges::find_if(tabs(), [this](const auto& tab) { return tab.get() == current(); });
+        return it == tabs().end() ? TabStrip::noTab : static_cast<std::size_t>(it - tabs().begin());
     }
 
     void update(std::wstring message = {}, bool error = false) {
-        const auto filename = current ? note().stem().wstring() : L"";
+        const auto filename = current() ? note().stem().wstring() : L"";
         const auto heading = filename + (dirty() ? L" *" : L"");
-        const auto caption = settingsSelected ? L"Settings | Striker Note" :
-            current ? heading + L" | Striker Note" : L"Striker Note";
+        const auto caption = settingsSelected() ? L"Settings | Striker Note" :
+            current() ? heading + L" | Striker Note" : L"Striker Note";
         SetWindowTextW(window, caption.c_str());
         std::vector<TabStrip::Item> labels;
-        labels.reserve(tabs.size());
-        for (const auto& tab : tabs)
-            labels.push_back({tab->path.stem().wstring(), tab->dirty()});
-        if (settingsOpen) labels.push_back({L"Settings", false});
-        tabStrip.update(std::move(labels), settingsSelected ? tabs.size() : tabIndex());
+        labels.reserve(tabs().size());
+        for (const auto& tab : tabs())
+            labels.push_back({tab->path().stem().wstring(), tab->dirty(), !tab->session.error().empty()});
+        if (settingsOpen()) labels.push_back({L"Settings", false});
+        tabStrip.update(std::move(labels), settingsSelected() ? tabs().size() : tabIndex());
         const auto vaultTitle = root.filename().wstring();
         SetWindowTextW(vaultName, root.empty() ? L"Open vault" :
             (L"Switch vault. Current vault: " + (vaultTitle.empty() ? root.wstring() : vaultTitle)).c_str());
-        EnableWindow(previewButton, current && !settingsSelected);
-        if (!current) {
+        EnableWindow(previewButton, current() && !settingsSelected());
+        if (!current()) {
             SetWindowTextW(emptyState, root.empty() ? L"Open a vault to start writing."
                                                     : L"Choose a note from the file list.");
         }
-        ShowWindow(emptyState, !current && !settingsSelected ? SW_SHOWNA : SW_HIDE);
-        ShowWindow(title, current && !settingsSelected ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(emptyState, !current() && !settingsSelected() ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(title, current() && !settingsSelected() ? SW_SHOWNA : SW_HIDE);
         SetWindowTextW(previewButton, livePreview ? L"Source mode" : L"Live Preview");
         if (!titleError.empty()) {
             message = titleError;
             error = true;
-        } else if (current && !current->saveError.empty()) {
-            message = current->saveError;
+        } else if (current() && !current()->session.error().empty()) {
+            message = current()->session.error();
             error = true;
         }
         feedbackError = error;
@@ -1094,35 +946,41 @@ public:
             layout();
         }
         const auto relative = pathInVault(note(), root);
-        const auto footer = current ? (relative.empty() ? note() : relative).wstring() +
+        const auto footer = current() ? (relative.empty() ? note() : relative).wstring() +
             (livePreview ? L"    Live Preview" : L"    Source") +
-            (dirty() ? (current->saveError.empty() ? L"  ·  Saving…" : L"  ·  Unsaved") : L"  ·  UTF-8") :
+            (dirty() ? (current()->session.error().empty() ? L"  ·  Saving…" : L"  ·  Unsaved") : L"  ·  UTF-8") :
             root.empty() ? L"Open a vault to start writing.  Ctrl+O" : L"Choose a Markdown file in " + root.wstring();
-        SetWindowTextW(status, settingsSelected ? L"" : footer.c_str());
+        SetWindowTextW(status, settingsSelected() ? L"" : footer.c_str());
     }
 
     void showSettings() {
+        cancelLink();
         searchPanel.hide();
         stopWheel();
         commitTitle(false);
-        settingsOpen = settingsSelected = true;
+        documents.showSettings();
         update();
         layout();
         SetFocus(automaticUpdates ? updateAuto : updateCheck);
     }
 
     void leaveSettings() {
-        if (!settingsSelected) return;
-        settingsSelected = false;
-        if (current) ShowWindow(editorView(), SW_SHOWNA);
+        if (!settingsSelected()) return;
+        documents.leaveSettings();
+        restoreNoteView();
+    }
+
+    void restoreNoteView() {
+        if (current()) ShowWindow(editorView(), SW_SHOWNA);
         update();
         layout();
-        SetFocus(current ? editorView() : tree);
+        SetFocus(current() ? editorView() : tree);
     }
 
     void closeSettings() {
-        settingsOpen = false;
-        if (settingsSelected) leaveSettings();
+        const bool restore = settingsSelected();
+        documents.closeSettings();
+        if (restore) restoreNoteView();
         else update();
     }
 
@@ -1146,7 +1004,7 @@ public:
         EnableWindow(updateCheck, !updater.busy());
         EnableWindow(updateInstall, updater.release && !updater.busy());
         SendMessageW(updateProgress, PBM_SETPOS, updater.progress.load(), 0);
-        if (settingsSelected) layout();
+        if (settingsSelected()) layout();
     }
 
     void checkUpdates(bool manual) {
@@ -1211,7 +1069,7 @@ public:
         ui::setDark(!ui::colors().dark);
         setSetting(L"Theme", ui::colors().dark ? L"dark" : L"light");
         applyTheme(true);
-        if (current && !settingsSelected) SetFocus(editorView());
+        if (current() && !settingsSelected()) SetFocus(editorView());
     }
 
     void showError(const wchar_t* message) const {
@@ -1222,16 +1080,16 @@ public:
         stopWheel();
         livePreview = !livePreview;
         setSetting(L"EditorMode", livePreview ? L"live" : L"source");
-        if (current) {
-            current->view.setLivePreview(livePreview);
-            if (!settingsSelected) SetFocus(editorView());
+        if (current()) {
+            current()->view.setLivePreview(livePreview);
+            if (!settingsSelected()) SetFocus(editorView());
         }
         update();
     }
 
     bool loadDocument(Document& doc, bool preserveSelection = false) {
-        if (current == &doc) stopWheel();
-        const auto& path = doc.path;
+        if (current() == &doc) stopWheel();
+        const auto& path = doc.path();
         try {
             const auto before = fileStamp(path);
             auto bytes = readBytes(path);
@@ -1241,11 +1099,11 @@ public:
                 update(L"The note changed while it was opening. Try opening it again.", true);
                 return false;
             }
-            CHARRANGE selection{};
+            EditorView::Selection selection{};
             POINT scroll{};
             if (preserveSelection) {
-                SendMessageW(doc.editor, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
-                SendMessageW(current == &doc ? editorView() : doc.editor,
+                selection = doc.view.saveSelection();
+                SendMessageW(doc.view.window(),
                              EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
             }
             doc.settingText = true;
@@ -1260,13 +1118,11 @@ public:
             doc.view.textChanged();
             doc.preview.reset();
             if (preserveSelection) {
-                SendMessageW(doc.editor, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
-                SendMessageW(current == &doc ? editorView() : doc.editor,
+                doc.view.restoreSelection(selection);
+                SendMessageW(doc.view.window(),
                              EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
             }
-            doc.originalBytes = std::move(bytes);
-            doc.originalText = std::move(text);
-            doc.stamp = after;
+            doc.session.loaded(std::move(bytes), std::move(text), *after);
             return true;
         } catch (const std::runtime_error&) {
             if (preserveSelection) update(L"Could not reload the externally changed note.", true);
@@ -1275,115 +1131,80 @@ public:
         }
     }
 
-    bool save(Document& doc, bool background = false) {
-        doc.savePending = false;
-        if (!doc.dirty()) return true;
-        const auto fail = [&](std::wstring_view error) {
-            doc.saveError = L"Autosave failed. ";
-            doc.saveError.append(error);
-            update();
-            return false;
-        };
-        try {
-            auto text = preserveEndings(doc.originalText, richEditText(doc.editor, true));
-            auto bytes = encode(text, doc.originalBytes.starts_with(utf8Bom));
-            if (bytes != doc.originalBytes) {
-                const auto result = writeNote(doc.path, bytes, doc.originalBytes);
-                if (result.status == SaveStatus::conflict)
-                    return fail(L"The file changed on disk. Your edits are still in the editor.");
-                if (result.status == SaveStatus::blocked) {
-                    if (background && doc.saveRetries++ < 4) {
-                        doc.savePending = true;
-                        return false;
-                    }
-                    return fail(L"Another process has locked the file. Your edits are still in the editor.");
-                }
-                if (result.status == SaveStatus::recovery) {
-                    std::wstring message = L"Windows could not complete or restore the write. Your edits are still in the editor.";
-                    if (!result.recoveryFile.empty())
-                        message += L" Recovery copy in the note's folder: " + result.recoveryFile.filename().wstring();
-                    return fail(message);
-                }
-                if (result.status == SaveStatus::failed) {
-                    wchar_t systemMessage[256]{};
-                    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                        nullptr, result.error, 0, systemMessage, static_cast<DWORD>(std::size(systemMessage)), nullptr);
-                    std::wstring message(systemMessage);
-                    while (!message.empty() && std::iswspace(message.back())) message.pop_back();
-                    if (!message.empty()) message += L" ";
-                    message += L"(Windows error " + std::to_wstring(result.error) + L"). Your edits are still in the editor.";
-                    return fail(message);
-                }
-                doc.stamp = fileStamp(doc.path);
-                searchIndex.changed(doc.path);
-            }
-            doc.originalBytes = std::move(bytes);
-            doc.originalText = std::move(text);
-            doc.saveError.clear();
-            doc.saveRetries = 0;
-            SendMessageW(doc.editor, EM_SETMODIFY, FALSE, 0);
-            update();
-            return true;
-        } catch (const std::runtime_error&) {
-            return fail(L"Your edits are still in the editor.");
+    void scheduleAutosave() {
+        KillTimer(window, autosaveTimer);
+        std::optional<DocumentSession::Tick> next;
+        for (const auto& doc : tabs()) {
+            const auto due = doc->session.due();
+            if (due && (!next || *due < *next)) next = due;
         }
+        if (next) {
+            const auto now = GetTickCount64();
+            SetTimer(window, autosaveTimer, static_cast<UINT>(*next > now ? *next - now : 1), nullptr);
+        }
+    }
+
+    void flush(Document& doc) {
+        const auto result = doc.session.flush(doc.path(), GetTickCount64(),
+                                              [&] { return richEditText(doc.editor, true); });
+        if (result == DocumentSession::Outcome::written) searchIndex.changed(doc.path());
+        if (!doc.dirty()) SendMessageW(doc.editor, EM_SETMODIFY, FALSE, 0);
+    }
+
+    bool save(Document& doc) {
+        if (!doc.dirty()) return true;
+        flush(doc);
+        scheduleAutosave();
+        update();
+        return !doc.dirty();
     }
 
     void autosave() {
         const auto now = GetTickCount64();
-        if ((wheel.active() || sidebar.active() || draggingSidebar) && now < autosaveDeadline) {
-            // Keep synchronous file flushing out of short interactive gestures.
-            // The existing deadline still bounds how long edits can wait.
-            const auto delay = std::min<ULONGLONG>(150, autosaveDeadline - now);
-            SetTimer(window, autosaveTimer, static_cast<UINT>(delay), nullptr);
-            return;
+        bool attempted = false;
+        const bool gesture = wheel.active() || sidebar.active() || draggingSidebar;
+        for (const auto& doc : tabs()) {
+            if (gesture) doc->session.deferForGesture(now);
+            const auto due = doc->session.due();
+            if (due && *due <= now) {
+                flush(*doc);
+                attempted = true;
+            }
         }
-        KillTimer(window, autosaveTimer);
-        autosaveDeadline = 0;
-        for (const auto& doc : tabs)
-            if (doc->savePending) save(*doc, true);
-        if (std::ranges::any_of(tabs, [](const auto& doc) { return doc->savePending; })) {
-            autosaveDeadline = now + 300;
-            SetTimer(window, autosaveTimer, 300, nullptr);
-        }
-    }
-
-    void scheduleAutosave() {
-        current->savePending = true;
-        current->saveRetries = 0;
-        const auto now = GetTickCount64();
-        if (!autosaveDeadline) autosaveDeadline = now + 2000;
-        const auto remaining = autosaveDeadline > now ? autosaveDeadline - now : 1;
-        SetTimer(window, autosaveTimer, static_cast<UINT>(std::min<ULONGLONG>(650, remaining)), nullptr);
+        scheduleAutosave();
+        if (attempted) update();
     }
 
     bool confirmClose(Document& doc) {
         if (save(doc)) return true;
-        const auto question = doc.path.filename().wstring() + L"\n\n" + doc.saveError +
+        const auto question = doc.path().filename().wstring() + L"\n\n" + doc.session.error() +
                               L"\n\nDiscard the unsaved edits?";
+        KillTimer(window, autosaveTimer);
         const int answer = MessageBoxW(window, question.c_str(), L"Striker Note",
                                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+        scheduleAutosave();
         return answer == IDYES;
     }
 
     bool confirmCloseAll() {
-        for (const auto& doc : tabs) {
+        for (const auto& doc : tabs()) {
             if (!confirmClose(*doc)) return false;
         }
         return true;
     }
 
     void refresh() {
-        if (!current) return;
+        catalog.poll();
+        if (!current()) return;
         const auto disk = fileStamp(note());
-        if (disk == current->stamp) return;
+        if (disk == current()->session.stamp()) return;
         if (dirty() || !disk) {
-            if (!current->saveError.empty()) return;
+            if (!current()->session.error().empty()) return;
             update(disk ? L"The file changed on disk. Your edits are still in the editor."
                            : L"The note is missing or unavailable on disk.", true);
             return;
         }
-        if (loadDocument(*current, true)) {
+        if (loadDocument(*current(), true)) {
             searchIndex.changed(note());
             refreshFind(false);
             update(L"Reloaded the note after an external edit.");
@@ -1392,7 +1213,8 @@ public:
 
     void closeSearch() {
         searchPanel.hide();
-        SetFocus(current ? editorView() : tree);
+        if (settingsSelected()) SetFocus(updateCheck);
+        else SetFocus(current() ? editorView() : tree);
     }
 
     void toggleSearch() {
@@ -1405,7 +1227,8 @@ public:
             return;
         }
         stopWheel();
-        searchIndex.refresh();
+        cancelLink();
+        catalog.refresh();
         searchPanel.show();
     }
 
@@ -1414,7 +1237,8 @@ public:
         searchGeneration = 0;
         if (query.find_first_not_of(L" \t") == std::wstring::npos) {
             std::vector<SearchHit> hits;
-            for (const auto& path : recent) {
+            for (const auto& ref : documents.recent()) {
+                const auto& path = *ref;
                 std::error_code error;
                 if (!fs::is_regular_file(path, error)) continue;
                 const auto relative = pathInVault(path, root);
@@ -1425,10 +1249,11 @@ public:
             searchPanel.setHits(std::move(hits), L"Type a title or words from a note.");
             return;
         }
+        if (catalog.waiting()) return;
         std::vector<SearchDraft> drafts;
         try {
-            for (const auto& doc : tabs)
-                if (doc->dirty()) drafts.push_back({doc->path, richEditText(doc->editor, false)});
+            for (const auto& doc : tabs())
+                if (doc->dirty()) drafts.push_back({doc->path(), richEditText(doc->editor, false)});
         } catch (const std::runtime_error&) {
             searchPanel.setHits({}, L"Could not read the open note for search.");
             return;
@@ -1444,8 +1269,7 @@ public:
     }
 
     void selectText(long from, long to) {
-        CHARRANGE selection{from, to};
-        SendMessageW(editorView(), EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+        current()->view.restoreSelection({from, to});
         SendMessageW(editorView(), EM_SCROLLCARET, 0, 0);
     }
 
@@ -1453,9 +1277,9 @@ public:
         searchPanel.hide();
         const auto previous = location();
         visit(hit.path);
-        if (!current || !samePath(note(), hit.path) || hit.position < 0) return;
+        if (!current() || !samePath(note(), hit.path) || hit.position < 0) return;
         try {
-            const auto raw = richEditText(editor(), false);
+            const auto raw = current()->view.snapshot();
             auto from = hit.position;
             auto to = from + static_cast<long>(hit.matched.size());
             if (static_cast<std::size_t>(from) > raw.size() ||
@@ -1470,8 +1294,8 @@ public:
                 });
                 std::tie(from, to) = *closest;
             }
-            if (samePath(previous.file, note()) && previous.selection.cpMin != from)
-                history.push_back(previous);
+            if (previous.file == current()->reference() && previous.selection.caret != from)
+                documents.remember(previous, true);
             selectText(from, to);
         } catch (const std::runtime_error&) {
             update(L"Could not jump to the matching passage.", true);
@@ -1487,20 +1311,20 @@ public:
     }
 
     void refreshFind(bool jump) {
-        if (!finding || !current) return;
+        if (!finding || !current()) return;
         std::wstring query(static_cast<std::size_t>(GetWindowTextLengthW(findInput)) + 1, L'\0');
         query.resize(GetWindowTextW(findInput, query.data(), static_cast<int>(query.size())));
         findMatches.clear();
         findCurrent = -1;
         if (!query.empty()) {
             try {
-                findMatches = findNoteText(richEditText(editor(), false), query);
+                findMatches = findNoteText(current()->view.snapshot(), query);
             } catch (const std::runtime_error&) {
                 update(L"Could not search this note.", true);
             }
         }
         if (!findMatches.empty()) {
-            const auto cursor = location().selection.cpMin;
+            const auto cursor = location().selection.caret;
             const auto nearest = std::ranges::lower_bound(findMatches, cursor, {},
                                                             &std::pair<long, long>::first);
             findCurrent = nearest == findMatches.end() ? 0 : static_cast<int>(nearest - findMatches.begin());
@@ -1510,8 +1334,8 @@ public:
     }
 
     void showFind() {
-        if (!current) return;
-        leaveSettings();
+        if (!current() || settingsSelected()) return;
+        cancelLink();
         searchPanel.hide();
         const bool opening = !finding;
         finding = true;
@@ -1545,7 +1369,7 @@ public:
         if (searchPanel.visible() && message.message == WM_LBUTTONDOWN &&
             message.hwnd != searchButton && !searchPanel.contains(message.hwnd))
             searchPanel.hide();
-        if (!finding || message.message != WM_KEYDOWN) return false;
+        if (settingsSelected() || !finding || message.message != WM_KEYDOWN) return false;
         if (message.wParam == VK_F3 || (message.hwnd == findInput && message.wParam == VK_RETURN)) {
             stepFind(GetKeyState(VK_SHIFT) < 0);
             return true;
@@ -1560,29 +1384,26 @@ public:
     }
 
     Location location() const {
-        Location result{note(), {}, {}};
-        if (current) {
-            SendMessageW(editor(), EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&result.selection));
+        Location result{current() ? current()->reference() : nullptr};
+        if (current()) {
+            result.selection = current()->view.saveSelection();
             SendMessageW(editorView(), EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&result.scroll));
         }
         return result;
     }
 
     void selectNoteInTree() {
-        const auto entry = std::ranges::find_if(treeEntries, [this](const TreeEntry& item) {
-            return samePath(item.path, note());
-        });
-        TreeView_SelectItem(tree, entry == treeEntries.end() ? nullptr : entry->item);
+        TreeView_SelectItem(tree, hierarchy.find(note()));
         revealTreeSelection();
     }
 
     void resetTitle() {
         titleError.clear();
-        SetWindowTextW(title, current ? note().stem().c_str() : L"");
+        SetWindowTextW(title, current() ? note().stem().c_str() : L"");
     }
 
     bool commitTitle(bool retainDraft) {
-        if (!current) return true;
+        if (!current()) return true;
         std::wstring value(static_cast<std::size_t>(GetWindowTextLengthW(title)) + 1, L'\0');
         value.resize(GetWindowTextW(title, value.data(), static_cast<int>(value.size())));
         if (value == note().stem().native()) {
@@ -1598,40 +1419,14 @@ public:
             update();
             return false;
         };
-        const auto extension = note().extension().native();
-        if (const auto* error = invalidTitle(value, extension.size())) return reject(error);
-        const auto previous = note();
-        const auto renamed = previous.parent_path() / (value + extension);
-        if (current->dirty() && !save(*current)) return reject(current->saveError);
-        if (!MoveFileExW(previous.c_str(), renamed.c_str(), 0)) {
-            const auto error = GetLastError();
-            return reject(error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS
-                ? L"A file with that name already exists in this folder."
-                : L"Windows could not rename the note. Check the name and folder permissions.");
+        if (current()->dirty() && !save(*current())) {
+            if (!retainDraft) resetTitle();
+            return false;
         }
-        links.cancel();
-        current->path = renamed;
-        if (scans) pendingRenames.emplace_back(previous, renamed);
-        searchIndex.refresh();
-        for (auto& path : recent)
-            if (samePath(path, previous)) path = renamed;
-        for (auto& location : history)
-            if (samePath(location.file, previous)) location.file = renamed;
-        for (auto& entry : treeEntries) {
-            if (!samePath(entry.path, previous)) continue;
-            entry.path = renamed;
-            entry.label = value;
-            TVITEMW item{};
-            item.mask = TVIF_TEXT;
-            item.hItem = entry.item;
-            item.pszText = entry.label.data();
-            TreeView_SetItem(tree, &item);
-            TVSORTCB order{TreeView_GetParent(tree, entry.item), compareTreeItems,
-                           reinterpret_cast<LPARAM>(this)};
-            TreeView_SortChildrenCB(tree, &order, FALSE);
-            rebuildTreeRows();
-            break;
-        }
+        if (auto error = documents.rename(*current(), value); !error.empty()) return reject(std::move(error));
+        cancelLink();
+        const auto& renamed = note();
+        catalog.refresh();
         if (!pathInVault(renamed, root).empty()) setSetting(L"LastNote", renamed.native());
         resetTitle();
         update();
@@ -1639,89 +1434,90 @@ public:
     }
 
     void activate(Document* doc, bool selectNote = true) {
-        if (current == doc) {
+        if (current() == doc) {
             if (selectNote) leaveSettings();
             return;
         }
         stopWheel();
-        if (current) {
+        if (current()) {
             commitTitle(false);
-            if (current->saveError.empty()) save(*current);
             ShowWindow(editorView(), SW_HIDE);
         }
-        current = doc;
-        if (selectNote) settingsSelected = false;
+        documents.select(doc, selectNote);
         finding = false;
         findMatches.clear();
-        if (current) {
-            std::erase_if(recent, [this](const auto& path) { return samePath(path, note()); });
-            recent.insert(recent.begin(), note());
-            if (recent.size() > 12) recent.pop_back();
-        }
         resetTitle();
-        if (current) current->view.setLivePreview(livePreview);
+        if (current()) current()->view.setLivePreview(livePreview);
         layout();
         selectNoteInTree();
-        if (!current || !pathInVault(note(), root).empty()) setSetting(L"LastNote", note().native());
+        if (!current() || !pathInVault(note(), root).empty()) setSetting(L"LastNote", note().native());
         update();
-        if (!current) {
-            if (!settingsSelected) SetFocus(tree);
+        if (!current()) {
+            if (!settingsSelected()) SetFocus(tree);
             return;
         }
-        if (settingsSelected) return;
+        if (settingsSelected()) return;
         ShowWindow(editorView(), SW_SHOWNA);
-        current->view.ensureLayout();
+        current()->view.ensureLayout();
         editorRail.update(editorView());
         SetFocus(editorView());
         refresh();
     }
 
     bool openNote(const fs::path& path) {
-        const auto found = std::ranges::find_if(tabs, [&](const auto& tab) { return samePath(tab->path, path); });
-        if (found != tabs.end()) {
-            activate(found->get());
+        if (auto* open = documents.find(path)) {
+            activate(open);
             return true;
         }
-        auto doc = std::make_unique<Document>();
-        doc->path = path;
+        auto doc = std::make_unique<Document>(path);
         if (!createEditor(*doc)) {
             showError(L"Could not start the note editor.");
             return false;
         }
         if (!loadDocument(*doc)) return false;
-        tabs.push_back(std::move(doc));
-        activate(tabs.back().get());
+        activate(documents.add(std::move(doc)));
         return true;
     }
 
     void closeTab(std::size_t index) {
-        if (index >= tabs.size()) return;
-        links.cancel();
-        const auto active = tabs[index].get() == current;
+        if (index >= tabs().size()) return;
+        cancelLink();
+        const auto active = tabs()[index].get() == current();
         if (active) commitTitle(false);
-        if (!confirmClose(*tabs[index])) return;
-        if (active && tabs.size() == 1) activate(nullptr, !settingsSelected);
+        if (!confirmClose(*tabs()[index])) return;
+        if (active && tabs().size() == 1) activate(nullptr, !settingsSelected());
         else if (active) {
-            const auto adjacent = index + 1 < tabs.size() ? index + 1 : index - 1;
-            activate(tabs[adjacent].get(), !settingsSelected);
+            const auto adjacent = index + 1 < tabs().size() ? index + 1 : index - 1;
+            activate(tabs()[adjacent].get(), !settingsSelected());
         }
-        tabs.erase(tabs.begin() + index);
+        documents.remove(index);
+        scheduleAutosave();
         update();
     }
 
-    void cycleTab(bool backwards) {
-        const auto count = tabs.size() + (settingsOpen ? 1 : 0);
-        if (count < 2) return;
-        const auto index = settingsSelected ? tabs.size() : tabIndex();
-        const auto next = backwards ? (index + count - 1) % count : (index + 1) % count;
-        if (next == tabs.size()) showSettings();
-        else visit(tabs[next]->path);
+    void selectTab(std::size_t index) {
+        cancelLink();
+        const auto previous = location();
+        auto* target = tabs()[index].get();
+        activate(target);
+        documents.remember(previous);
+        SetFocus(editorView());
     }
 
-    void visit(const fs::path& path, std::wstring_view heading = {}) {
+    void cycleTab(bool backwards) {
+        const auto count = tabs().size() + (settingsOpen() ? 1 : 0);
+        if (count < 2) return;
+        const auto index = settingsSelected() ? tabs().size() : tabIndex();
+        const auto next = backwards ? (index + count - 1) % count : (index + 1) % count;
+        if (next == tabs().size()) showSettings();
+        else selectTab(next);
+    }
+
+    void visit(fs::path path, std::wstring_view heading = {}) {
+        path = path.lexically_normal();
         leaveSettings();
         commitTitle(false);
-        links.cancel();
+        cancelLink();
         const bool changedNote = !samePath(path, note());
         const auto from = location();
         if (changedNote && !openNote(path)) {
@@ -1729,62 +1525,60 @@ public:
             update();
             return;
         }
-        if (changedNote) selectNoteInTree();
-        else update();
+        if (!changedNote) update();
         bool jumped = false;
         if (!heading.empty()) {
             std::optional<long> position;
             try {
-                position = current->preview.headingPosition(heading);
+                position = current()->preview.headingPosition(current()->view.snapshot(), heading);
             } catch (const std::runtime_error&) {
                 update(L"Could not read the heading from this note.", true);
-                if (changedNote && !from.file.empty()) history.push_back(from);
+                documents.remember(from);
                 SetFocus(editorView());
                 return;
             }
             if (position) {
-                CHARRANGE caret{*position, *position};
-                SendMessageW(editor(), EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&caret));
-                SendMessageW(editorView(), EM_SCROLLCARET, 0, 0);
+                selectText(*position, *position);
                 update();
                 jumped = true;
             } else {
                 update(L"Heading not found: " + std::wstring(heading), true);
             }
         }
-        if ((changedNote || jumped) && !from.file.empty()) history.push_back(from);
+        documents.remember(from, jumped);
         SetFocus(editorView());
     }
 
-    static int CALLBACK compareTreeItems(LPARAM first, LPARAM second, LPARAM state) {
-        const auto& entries = reinterpret_cast<const App*>(state)->treeEntries;
-        const auto& left = entries[static_cast<std::size_t>(first - 1)];
-        const auto& right = entries[static_cast<std::size_t>(second - 1)];
-        if (left.folder != right.folder) return left.folder ? -1 : 1;
-        return _wcsicmp(left.label.c_str(), right.label.c_str());
+    void cancelLink() {
+        waitingLink.reset();
+        links.cancel();
     }
 
     void goBack() {
-        links.cancel();
-        if (history.empty()) return;
-        const auto previous = history.back();
-        if (!samePath(previous.file, note()) && !openNote(previous.file)) return;
-        history.pop_back();
-        SendMessageW(editor(), EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&previous.selection));
-        SendMessageW(editorView(), EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&previous.scroll));
+        cancelLink();
+        const auto previous = documents.previous();
+        if (!previous) return;
+        leaveSettings();
+        if ((!current() || previous->file != current()->reference()) && !openNote(*previous->file)) return;
+        documents.backCompleted();
+        current()->view.restoreSelection(previous->selection);
+        SendMessageW(editorView(), EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&previous->scroll));
         SetFocus(editorView());
         update();
     }
 
     bool followAt(long position) {
-        if (position < 0 || !current) return false;
+        if (position < 0 || !current()) return false;
         try {
-            auto target = current->preview.wikiLinkAt(position);
+            auto target = current()->preview.wikiLinkAt(current()->view.snapshot(), position);
             if (!target) return false;
             if (target->file.empty()) {
                 visit(note(), target->heading);
             } else {
-                links.request(window, linkMessage, root, note(), std::move(*target));
+                cancelLink();
+                catalog.poll(true);
+                if (catalog.waiting() || !snapshot) waitingLink = std::move(*target);
+                else links.request(window, linkMessage, snapshot, note(), std::move(*target));
                 update(L"Finding linked note…");
             }
             return true;
@@ -1795,8 +1589,7 @@ public:
     }
 
     void followAtCaret() {
-        const auto current = location();
-        followAt(current.selection.cpMin);
+        followAt(location().selection.caret);
     }
 
     void finishLink() {
@@ -1812,120 +1605,65 @@ public:
         }
     }
 
-    void addItem(HTREEITEM parent, const fs::path& path, bool folder) {
-        auto label = folder ? path.filename().wstring() : path.stem().wstring();
-        if (label.empty()) label = path.wstring();
-        TVINSERTSTRUCTW entry{};
-        entry.hParent = parent;
-        entry.hInsertAfter = TVI_FIRST;
-        entry.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
-        entry.item.pszText = label.data();
-        entry.item.lParam = static_cast<LPARAM>(treeEntries.size() + 1);
-        entry.item.cChildren = folder ? 1 : 0;
-        const auto item = TreeView_InsertItem(tree, &entry);
-        if (!item) return;
-        treeEntries.push_back({path, item, std::move(label), folder});
+    void acceptCatalog() {
+        auto next = catalog.take();
+        if (!next) return;
+        if (snapshot != next || next->partial) hierarchy.accept(next, sidebar);
+        if (next->rootOnly) return;
+        if (snapshot != next || searchPanel.visible()) searchIndex.reconcile(next);
+        snapshot = std::move(next);
+        if (searchPanel.visible() && sentSearch == searchPanel.queryText())
+            requestSearch(sentSearch);
+        if (waitingLink && current()) {
+            links.request(window, linkMessage, snapshot, note(), std::move(*waitingLink));
+            waitingLink.reset();
+        }
+        if (snapshot->partial) {
+            redrawTree();
+            update(L"Could not read every folder in the vault.", true);
+        }
     }
 
-    void loadDirectory(std::size_t parent, const fs::path& folder) {
-        ++scans;
-        directories.request(window, directoryMessage, parent, folder);
-    }
-
-    // Defer the native expansion until all children exist. A second press
-    // changes intent immediately and can reuse the same in-flight listing.
     bool deferExpansion(const TVITEMW& item) {
         if (!item.lParam) return false;
-        const auto id = static_cast<std::size_t>(item.lParam);
-        auto& entry = treeEntries.at(id - 1);
-        if (!entry.loading) {
-            if (TreeView_GetChild(tree, item.hItem)) return false;
-            entry.loading = true;
-            loadDirectory(id, entry.path);
-        }
-        entry.requested = !entry.requested;
-        sidebar.pending(entry.item, entry.requested);
+        auto& node = *reinterpret_cast<VaultTree::Node*>(item.lParam);
+        if (!hierarchy.deferExpansion(node, sidebar)) return false;
+        catalog.poll(true);
+        if (!catalog.waiting() && snapshot && !snapshot->listing(node.path)) catalog.refresh();
         redrawTree();
         return true;
     }
 
     void insertDirectory() {
-        if (!inserting) inserting = directories.take();
-        if (!inserting) return;
-        const auto id = inserting->parent;
-        const auto parent = id ? treeEntries.at(id - 1).item : TVI_ROOT;
-        auto& entries = inserting->entries;
-        const auto until = SidebarLayout::Clock::now() + std::chrono::milliseconds(3);
-        // This tree supplies keyboard navigation. Its native layout only needs
-        // to catch up once per batch, after the sibling list is consistent.
-        const bool redraw = (GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE) != 0;
-        if (redraw) SendMessageW(tree, WM_SETREDRAW, FALSE, 0);
-        // Reverse insertion keeps the already sorted order without repeated
-        // native sibling scans. Yield to input between large batches.
-        while (!entries.empty()) {
-            auto& entry = entries.back();
-            for (const auto& [previous, renamed] : pendingRenames)
-                if (samePath(entry.path, previous)) entry.path = renamed;
-            addItem(parent, entry.path, entry.folder);
-            entries.pop_back();
-            if (SidebarLayout::Clock::now() >= until) break;
-        }
-        if (redraw) SendMessageW(tree, WM_SETREDRAW, TRUE, 0);
-        if (!entries.empty()) return;
-        const bool failed = bool(inserting->error);
-        inserting.reset();
-        if (!pendingRenames.empty()) {
-            TVSORTCB order{parent, compareTreeItems, reinterpret_cast<LPARAM>(this)};
-            TreeView_SortChildrenCB(tree, &order, FALSE);
-        }
-        if (!--scans) pendingRenames.clear();
-        if (!id) {
-            rebuildTreeRows();
-            selectNoteInTree();
-        } else {
-            auto& entry = treeEntries.at(id - 1);
-            entry.loading = false;
-            bool open = std::exchange(entry.requested, false);
-            for (auto ancestor = TreeView_GetParent(tree, parent); ancestor; ancestor = TreeView_GetParent(tree, ancestor))
-                if (!TreeView_GetItemState(tree, ancestor, TVIS_EXPANDED)) open = false;
-            if (TreeView_GetChild(tree, parent)) {
-                if (open) TreeView_Expand(tree, parent, TVE_EXPAND);
-            } else if (!failed) {
-                TVITEMW item{};
-                item.mask = TVIF_CHILDREN;
-                item.hItem = parent;
-                TreeView_SetItem(tree, &item);
-                sidebar.emptyFolder(parent);
-            }
-            sidebar.pending(parent, false);
+        const auto change = hierarchy.step(sidebar);
+        if (change == VaultTree::Change::pending) return;
+        if (change == VaultTree::Change::expanded) {
             redrawTree();
+            return;
         }
-        if (failed) update(L"Could not list every file in this folder.", true);
-        if (scans) PostMessageW(window, directoryMessage, 0, 0);
+        rebuildTreeRows();
+        if (change == VaultTree::Change::initial) selectNoteInTree();
+        else if (!TreeView_GetSelection(tree) && current())
+            TreeView_SelectItem(tree, hierarchy.find(note()));
     }
 
     void openRoot(const fs::path& path, const fs::path& restore = {}) {
         searchPanel.hide();
         finding = false;
         findMatches.clear();
-        recent.clear();
-        links.cancel();
-        history.clear();
+        cancelLink();
         stopWheel();
         stopTreeWheel();
         sidebar.jump(0);
-        current = nullptr;
+        documents.reset();
         resetTitle();
-        tabs.clear();
+        scheduleAutosave();
         root = path.lexically_normal();
         if (root != root.root_path() && !root.has_filename()) root = root.parent_path();
         searchIndex.setVault(window, searchMessage, root);
-        TreeView_DeleteAllItems(tree);
-        treeEntries.clear();
-        directories.reset();
-        inserting.reset();
-        scans = 0;
-        pendingRenames.clear();
+        sentSearch.clear();
+        snapshot.reset();
+        hierarchy.reset(tree);
         sidebar.reset({});
         stopFrameClockIfIdle();
         setSetting(L"LastVault", root.native());
@@ -1934,11 +1672,11 @@ public:
             update();
             layout();
         }
-        loadDirectory(0, root);
+        catalog.open(window, directoryMessage, root);
     }
 
     fs::path pickPath(bool folder) {
-        links.cancel();
+        cancelLink();
         IFileOpenDialog* picker = nullptr;
         if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                     IID_PPV_ARGS(&picker)))) {
@@ -2010,11 +1748,10 @@ public:
         TVITEMW item{};
         item.mask = TVIF_PARAM;
         item.hItem = selected ? selected : TreeView_GetSelection(tree);
-        if (!item.hItem || !TreeView_GetItem(tree, &item) || item.lParam <= 0 ||
-            static_cast<std::size_t>(item.lParam) > treeEntries.size())
-            return;
-        const auto& entry = treeEntries[static_cast<std::size_t>(item.lParam - 1)];
+        if (!item.hItem || !TreeView_GetItem(tree, &item) || !item.lParam) return;
+        const auto& entry = *reinterpret_cast<const VaultTree::Node*>(item.lParam);
         if (entry.folder) {
+            catalog.poll(true);
             const auto state = TreeView_GetItemState(tree, item.hItem, TVIS_EXPANDED | TVIS_EXPANDEDONCE);
             const auto action = (state & TVIS_EXPANDED) ? TVE_COLLAPSE : TVE_EXPAND;
             // Win32 only emits the expand notifications for the first programmatic expansion.
@@ -2030,7 +1767,7 @@ public:
         } else if (isMarkdown(path) && fs::is_regular_file(path, error)) {
             if (root.empty()) openRoot(path.parent_path(), path);
             else visit(path);
-            if (current) SetFocus(editorView());
+            if (current() && !settingsSelected()) SetFocus(editorView());
         } else {
             showError(L"Choose an existing Markdown file or vault folder.");
         }
@@ -2054,7 +1791,7 @@ public:
             const bool restoreNote = !pathInVault(lastNote, lastVault).empty() &&
                                      fs::is_regular_file(lastNote, error);
             openRoot(lastVault, restoreNote ? lastNote : fs::path{});
-            if (restoreNote && current) SetFocus(editorView());
+            if (restoreNote && current()) SetFocus(editorView());
         }
     }
 };
@@ -2110,7 +1847,7 @@ bool markdownShortcut(const MSG& message, HWND editor) {
         case VK_DELETE: if (shift) action = WM_CUT; break;
         case 'B':
         case 'I':
-        case 'U': return control;
+        case 'U': return control && !shift;
     }
     if (!action) return false;
     SendMessageW(editor, action, 0, 0);
@@ -2287,13 +2024,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 app->titleError.clear();
                 app->update();
             }
-            else if (LOWORD(wParam) == saveId && app->current) {
-                app->commitTitle(true);
-                app->save(*app->current);
+            else if (LOWORD(wParam) == saveId && !app->settingsSelected() && app->current()) {
+                if (app->commitTitle(true)) app->save(*app->current());
             }
-            else if (LOWORD(wParam) == previewId) app->togglePreview();
+            else if (LOWORD(wParam) == previewId && !app->settingsSelected()) app->togglePreview();
             else if (LOWORD(wParam) == backId) app->goBack();
-            else if (LOWORD(wParam) == followLinkId) app->followAtCaret();
+            else if (LOWORD(wParam) == followLinkId && !app->settingsSelected()) app->followAtCaret();
             else if (LOWORD(wParam) == themeId) app->toggleTheme();
             else if (LOWORD(wParam) == settingsId) app->showSettings();
             else if (LOWORD(wParam) == updateCheckId) app->checkUpdates(true);
@@ -2307,14 +2043,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
             else if (LOWORD(wParam) == closeWindowId) PostMessageW(window, WM_CLOSE, 0, 0);
             else if (LOWORD(wParam) == closeTabId) {
-                if (app->settingsSelected) app->closeSettings();
+                if (app->settingsSelected()) app->closeSettings();
                 else app->closeTab(app->tabIndex());
             }
             else if (LOWORD(wParam) == nextTabId || LOWORD(wParam) == prevTabId)
                 app->cycleTab(LOWORD(wParam) == prevTabId);
-            else if (app->current && reinterpret_cast<HWND>(lParam) == app->editor() &&
-                     HIWORD(wParam) == EN_CHANGE && !app->current->settingText) {
-                app->current->view.textChanged();
+            else if (app->current() && reinterpret_cast<HWND>(lParam) == app->editor() &&
+                     HIWORD(wParam) == EN_CHANGE && !app->current()->settingText) {
+                app->current()->view.textChanged();
+                app->current()->session.edited(GetTickCount64());
                 app->scheduleAutosave();
                 app->refreshFind(false);
                 app->update();
@@ -2322,13 +2059,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         case WM_NOTIFY: {
             const auto* notification = reinterpret_cast<const NMHDR*>(lParam);
-            if (app->current && notification->hwndFrom == app->editor() &&
-                notification->code == EN_SELCHANGE && !app->current->settingText) {
-                app->current->view.selectionChanged();
+            if (app->current() && notification->hwndFrom == app->editor() &&
+                notification->code == EN_SELCHANGE && !app->current()->settingText) {
+                app->current()->view.selectionChanged();
                 return 0;
             }
             if (notification->hwndFrom != app->tree) break;
-            if (notification->code == TVN_ITEMEXPANDINGW) {
+            if (notification->code == TVN_DELETEITEMW) {
+                const auto& old = reinterpret_cast<const NMTREEVIEWW*>(lParam)->itemOld;
+                if (old.lParam) app->hierarchy.deleted(*reinterpret_cast<VaultTree::Node*>(old.lParam));
+            } else if (notification->code == TVN_ITEMEXPANDINGW) {
                 const auto* detail = reinterpret_cast<const NMTREEVIEWW*>(lParam);
                 if (detail->action == TVE_EXPAND && app->deferExpansion(detail->itemNew)) return TRUE;
             } else if (notification->code == TVN_ITEMEXPANDEDW) {
@@ -2348,7 +2088,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 SendMessageW(app->updateProgress, PBM_SETPOS, app->updater.progress.load(), 0);
             return 0;
         case directoryMessage:
-            if (!app->inserting) app->insertDirectory();
+            app->acceptCatalog();
             return 0;
         case linkMessage:
             app->finishLink();
@@ -2386,12 +2126,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case WM_CLOSE:
             app->stopWheel();
             app->stopTreeWheel();
-            app->links.cancel();
+            app->cancelLink();
             app->commitTitle(false);
             if (app->confirmCloseAll()) DestroyWindow(window);
             return 0;
         case WM_DESTROY:
-            app->directories.reset();
             PostQuitMessage(0);
             return 0;
         case WM_NCDESTROY:
@@ -2510,7 +2249,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         // Populate large folders in idle slices. Pending input, paint and
         // the next animation deadline all take priority over more inserts.
         const auto ready = MsgWaitForMultipleObjectsEx(app.frameClock ? 1 : 0, &app.frameClock,
-            app.inserting ? 0 : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            app.hierarchy.busy() ? 0 : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (ready == WAIT_TIMEOUT) {
             app.insertDirectory();
             continue;

@@ -39,8 +39,9 @@ std::optional<fs::path> safeFile(const fs::path& vault, const fs::path& canonica
     return candidate;
 }
 
-ResolvedLink resolve(const fs::path& root, const fs::path& source,
+ResolvedLink resolve(const VaultSnapshot& catalog, const fs::path& source,
                      const WikiTarget& link, std::stop_token stop) {
+    const auto& root = catalog.root;
     const auto found = [&link](fs::path path) {
         return ResolvedLink{LinkStatus::found, std::move(path), link.heading};
     };
@@ -66,7 +67,8 @@ ResolvedLink resolve(const fs::path& root, const fs::path& source,
     const auto canonicalVault = fs::canonical(root, error);
     if (error || stop.stop_requested()) return {};
     const auto tryPath = [&](const fs::path& base) {
-        return safeFile(root, canonicalVault, (base / target).lexically_normal());
+        const auto path = catalog.notes.find((base / target).lexically_normal());
+        return path == catalog.notes.end() ? std::nullopt : safeFile(root, canonicalVault, *path);
     };
 
     // An explicitly relative link is anchored to the current note's folder.
@@ -82,22 +84,13 @@ ResolvedLink resolve(const fs::path& root, const fs::path& source,
     }
 
     std::optional<fs::path> match;
-    fs::recursive_directory_iterator entry(root, fs::directory_options::skip_permission_denied, error);
-    const fs::recursive_directory_iterator end;
-    while (!error && entry != end && !stop.stop_requested()) {
-        const auto& path = entry->path();
-        const DWORD attributes = GetFileAttributesW(path.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES ||
-            (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-            ((attributes & FILE_ATTRIBUTE_DIRECTORY) && path.filename().native().starts_with(L"."))) {
-            entry.disable_recursion_pending();
-        } else if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) && endsWithPath(path, target)) {
-            if (match) return {LinkStatus::ambiguous, {}, {}};
-            match = path;
-        }
-        entry.increment(error);
+    for (const auto& path : catalog.notes) {
+        if (stop.stop_requested()) return {};
+        if (!endsWithPath(path, target)) continue;
+        if (match) return {LinkStatus::ambiguous, {}, {}};
+        match = path;
     }
-    if (!error && match && !stop.stop_requested()) return found(std::move(*match));
+    if (match && !stop.stop_requested() && safeFile(root, canonicalVault, *match)) return found(*match);
     return {};
 }
 } // namespace
@@ -106,12 +99,12 @@ VaultLinks::~VaultLinks() {
     cancel();
 }
 
-void VaultLinks::request(HWND window, UINT message, const fs::path& root,
+void VaultLinks::request(HWND window, UINT message, VaultRevision catalog,
                          const fs::path& source, WikiTarget target) {
     {
         std::lock_guard lock(mutex_);
         inFlight_.request_stop();
-        request_ = Request{window, message, root, source, std::move(target)};
+        request_ = Request{window, message, std::move(catalog), source, std::move(target)};
         result_.reset();
         if (!worker_.joinable())
             worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
@@ -144,7 +137,7 @@ void VaultLinks::run(std::stop_token stop) {
         lock.unlock();
         ResolvedLink result;
         try {
-            result = resolve(request.root, request.source, request.target, lookup);
+            result = resolve(*request.catalog, request.source, request.target, lookup);
         } catch (const fs::filesystem_error&) {
             result.status = LinkStatus::invalid;
         }

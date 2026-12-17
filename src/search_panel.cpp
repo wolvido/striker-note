@@ -41,7 +41,6 @@ bool SearchPanel::attach(HWND owner, HINSTANCE instance,
         !excerpt_.attach(panel_, buffer_, instance, markdown_, [](WPARAM) { return false; },
             [] {}, [](long) { return false; }, [this] { rail_.update(wide_ ? excerpt_.window() : nullptr); }))
         return false;
-    markdown_.attach(buffer_);
     excerpt_.setLivePreview(true);
     SendMessageW(input_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Find a note…"));
     SendMessageW(input_, EM_SETLIMITTEXT, 220, 0);

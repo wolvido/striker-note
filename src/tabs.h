@@ -12,6 +12,7 @@ public:
     struct Item {
         std::wstring title;
         bool modified = false;
+        bool failed = false;
         bool operator==(const Item&) const = default;
     };
 

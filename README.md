@@ -13,8 +13,8 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 - Use **Ctrl+F** to find text in the current note. **Enter** and **Shift+Enter** cycle through matches, and **Esc** closes the search bar.
 - The sidebar button or **Ctrl+Shift+B** toggles the file list. Light is the default. Use the sun or moon button in the footer to switch themes. Striker remembers the selected theme and reopens the last active note on launch.
 - Drag the divider beside the file list to resize the sidebar. Striker remembers its width. The file tree and both editor modes use animated wheel scrolling when Windows animations are enabled.
-- Striker Note saves edits to the original UTF-8 file after a brief pause. **Ctrl+S** saves immediately.
-- Edit the title above the note and press **Enter** to rename its Markdown file. **Esc** cancels the title edit. Striker Note remembers the last vault and note in your Windows user settings.
+- Striker Note saves edits to the original UTF-8 file after a brief pause. **Ctrl+S** saves immediately. Switching tabs keeps pending saves and lock retries active. A red dot flags a tab with a save problem. Select it to see the reason.
+- Edit the title above the note and press **Enter** to rename its Markdown file. **Esc** cancels the title edit. An open tab reserves its filename even if another app moves the file. Striker Note remembers the last vault and note in your Windows user settings.
 - Use **Ctrl+E** to switch between Live Preview and Source. Live Preview formats ATX headings, basic emphasis, and inline code. Move the caret onto a line to reveal its Markdown. Copy and save use the underlying Markdown.
 - In Live Preview, backticks display inline code. Use a fenced block with a language label such as `csharp`, `rust`, `go`, `sql`, `bash`, `yaml`, or `toml` for syntax highlighting. Common language names and file extensions work as labels. Unrecognized languages display as plain monospace code.
 - Tables display as aligned grids. Callouts display with a title and body. Click a block to edit its Markdown, or click the chevron on a foldable callout to expand or collapse it. The `+` and `-` in the source set the default state.
@@ -24,6 +24,8 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 - You can also pass a vault folder or a Markdown file to `StrikerNote.exe` as its first argument.
 
 The open note reloads when a disk edit is detected and the editor is clean. Saving compares the disk contents against the version originally opened. If they differ, the editor keeps your unsaved text and reports the conflict. Edit the same note in one app at a time because this check does not coordinate simultaneous writes across applications.
+
+The sidebar, search and wikilinks use one catalog of Markdown files. Striker watches for name changes and refreshes the catalog when you open search. Folders starting with a dot and Windows reparse points are excluded. A failed directory read keeps its last known listing.
 
 Wikilinks support display aliases, folder paths, and headings, including a heading in the current note. A bare filename checks the current note’s folder first. Use a folder path if multiple notes elsewhere share the name. Lookup runs on demand in the background. Missing links leave the current note open.
 
@@ -39,6 +41,8 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 .\build\Release\StrikerNote.exe
 ```
+
+CTest runs the parser, sidebar, document and vault checks along with Windows interaction tests. The latter use a separate desktop, temporary vaults and isolated app instances. They leave your preferences and open notes alone.
 
 LLVM-MinGW also works with Ninja. Select its `clang++.exe` as `CMAKE_CXX_COMPILER` and `llvm-windres.exe` as `CMAKE_RC_COMPILER`.
 

@@ -115,7 +115,8 @@ void TabStrip::paint() const {
         title.right = close.left - px(4);
         if (tabs_[i].modified) {
             const auto y = (tab.top + tab.bottom) / 2;
-            ui::rounded(dc, {title.left, y - px(3), title.left + px(6), y + px(3)}, theme.accent, px(3));
+            ui::rounded(dc, {title.left, y - px(3), title.left + px(6), y + px(3)},
+                        tabs_[i].failed ? RGB(225, 65, 65) : theme.accent, px(3));
             title.left += px(12);
         }
         SetTextColor(dc, active || hover ? theme.text : theme.secondary);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vault_catalog.h"
 #include <windows.h>
 #include <atomic>
 #include <condition_variable>
@@ -32,7 +33,7 @@ std::vector<std::pair<long, long>> findNoteText(std::wstring_view text, std::wst
 class VaultSearch {
 public:
     void setVault(HWND notifyWindow, UINT message, const std::filesystem::path& root);
-    void refresh();
+    void reconcile(VaultRevision revision);
     void changed(std::filesystem::path path);
     unsigned query(std::wstring text, std::vector<SearchDraft> drafts);
     std::optional<SearchResults> takeResults();
@@ -51,7 +52,7 @@ private:
     std::filesystem::path root_;
     HWND window_{};
     UINT message_{};
-    bool scan_ = false;
+    VaultRevision scan_;
     std::vector<std::filesystem::path> dirty_;
     std::optional<Query> query_;
     std::optional<SearchResults> results_;

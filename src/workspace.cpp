@@ -1,0 +1,100 @@
+#include "workspace.h"
+#include "vault_paths.h"
+
+namespace fs = std::filesystem;
+
+namespace {
+const wchar_t* invalidTitle(std::wstring_view title, std::size_t extensionLength) {
+    if (title.empty() || title.find_first_not_of(L" .") == title.npos)
+        return L"Enter a note title.";
+    if (title.back() == L'.' || title.back() == L' ')
+        return L"A note title cannot end with a space or a period.";
+    if (title.find_first_of(L"<>:\"/\\|?*") != title.npos ||
+        std::ranges::any_of(title, [](wchar_t ch) { return ch < L' '; }))
+        return L"A note title cannot contain < > : \" / \\ | ? * or control characters.";
+    if (title.size() + extensionLength > 255) return L"The note title is too long.";
+    auto device = title.substr(0, title.find(L'.'));
+    while (!device.empty() && device.back() == L' ') device.remove_suffix(1);
+    const auto equals = [](std::wstring_view value, std::wstring_view expected) {
+        return CompareStringOrdinal(value.data(), static_cast<int>(value.size()),
+                                    expected.data(), static_cast<int>(expected.size()), TRUE) == CSTR_EQUAL;
+    };
+    for (const auto reserved : {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"})
+        if (equals(device, reserved)) return L"Windows reserves this file name.";
+    if (device.size() == 4 && (equals(device.substr(0, 3), L"COM") || equals(device.substr(0, 3), L"LPT")) &&
+        std::wstring_view(L"123456789¹²³").find(device.back()) != device.npos)
+        return L"Windows reserves this file name.";
+    return nullptr;
+}
+}
+
+Document* Workspace::find(const fs::path& path) const {
+    const auto key = path.lexically_normal();
+    for (const auto& tab : tabs_)
+        if (samePath(tab->path(), key)) return tab.get();
+    return nullptr;
+}
+
+Document* Workspace::add(std::unique_ptr<Document> doc) {
+    if (auto* open = find(doc->path())) return open;
+    // A reopened note becomes the target of older Back locations.
+    for (auto& location : history_)
+        if (samePath(*location.file, doc->path())) location.file = doc->reference();
+    return tabs_.emplace_back(std::move(doc)).get();
+}
+
+void Workspace::select(Document* target, bool focusNote) {
+    current_ = target;
+    if (focusNote) leaveSettings();
+    if (!target) return;
+    const auto& doc = *target;
+    std::erase_if(recent_, [&](const auto& ref) { return samePath(*ref, doc.path()); });
+    recent_.insert(recent_.begin(), doc.reference());
+    if (recent_.size() > 12) recent_.pop_back();
+}
+
+void Workspace::remember(const Location& from, bool jumped) {
+    if (from.file && current_ && (jumped || from.file != current_->reference()))
+        history_.push_back(from);
+}
+
+std::optional<Location> Workspace::previous() const {
+    if (history_.empty()) return std::nullopt;
+    return history_.back();
+}
+
+void Workspace::remove(std::size_t index) {
+    tabs_.erase(tabs_.begin() + index);
+}
+
+void Workspace::reset() {
+    current_ = nullptr;
+    leaveSettings();
+    recent_.clear();
+    history_.clear();
+    tabs_.clear();
+}
+
+std::wstring Workspace::rename(Document& doc, const std::wstring& title) {
+    const auto extension = doc.path().extension().native();
+    if (const auto* error = invalidTitle(title, extension.size())) return error;
+    auto destination = doc.path().parent_path() / (title + extension);
+    // No event dispatch between the session check and non-overwriting move.
+    // A missing file can still be owned by an open buffer.
+    if (const auto* owner = find(destination); owner && owner != &doc)
+        return L"Another open note already has that name.";
+    if (doc.dirty()) return L"Save your edits before renaming the note.";
+    if (!doc.session.matchesDisk(doc.path()))
+        return L"The note changed or is unavailable on disk. Check the file before renaming it.";
+    if (!MoveFileExW(doc.path().c_str(), destination.c_str(), 0)) {
+        const auto error = GetLastError();
+        return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS
+            ? L"A file with that name already exists in this folder."
+            : L"Windows could not rename the note. Check the name and folder permissions.";
+    }
+    *doc.location_ = std::move(destination);
+    std::erase_if(recent_, [&](const auto& ref) {
+        return ref != doc.reference() && samePath(*ref, doc.path());
+    });
+    return {};
+}

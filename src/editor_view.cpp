@@ -9,9 +9,32 @@
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
+#include <limits>
 #include <stdexcept>
 
 using Microsoft::WRL::ComPtr;
+
+std::wstring richEditText(HWND editor, bool useCrLf) {
+    GETTEXTLENGTHEX measure{GTL_NUMCHARS | GTL_PRECISE | (useCrLf ? GTL_USECRLF : 0u), 1200};
+    const auto length = SendMessageW(editor, EM_GETTEXTLENGTHEX,
+                                     reinterpret_cast<WPARAM>(&measure), 0);
+    if (length < 0 || length >= std::numeric_limits<int>::max() - 1)
+        throw std::runtime_error("Could not read the editor.");
+    std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
+    GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)),
+                  static_cast<DWORD>(useCrLf ? GT_USECRLF : GT_DEFAULT), 1200, nullptr, nullptr};
+    const auto copied = SendMessageW(editor, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get),
+                                     reinterpret_cast<LPARAM>(text.data()));
+    if (copied != length) throw std::runtime_error("Could not read the full editor text.");
+    text.resize(static_cast<std::size_t>(copied));
+    return text;
+}
+
+std::wstring_view EditorView::snapshot() {
+    ensureLayout();
+    if (needsText_) throw std::runtime_error("Could not read the editor.");
+    return text_;
+}
 
 namespace {
 constexpr wchar_t editorClass[] = L"StrikerNote.Editor";
@@ -268,9 +291,23 @@ CHARRANGE EditorView::selection() const {
     return range;
 }
 
-long EditorView::caretPosition() const {
+EditorView::Selection EditorView::saveSelection() const {
     const auto range = selection();
-    return caret_ == range.cpMin ? range.cpMin : range.cpMax;
+    return caret_ == range.cpMin ? Selection{range.cpMax, range.cpMin} : Selection{range.cpMin, range.cpMax};
+}
+
+void EditorView::restoreSelection(Selection saved) {
+    preferredX_ = -1;
+    select(saved.anchor, saved.caret);
+    // Reload may have shortened the buffer. Respect the native clamped range.
+    const auto range = selection();
+    const bool reversed = saved.anchor > saved.caret;
+    anchor_ = reversed ? range.cpMax : range.cpMin;
+    caret_ = reversed ? range.cpMin : range.cpMax;
+}
+
+long EditorView::caretPosition() const {
+    return saveSelection().caret;
 }
 
 void EditorView::select(long anchor, long position) {

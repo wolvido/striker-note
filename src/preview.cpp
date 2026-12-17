@@ -5,25 +5,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <functional>
-#include <limits>
-#include <stdexcept>
 #include <string_view>
-
-std::wstring richEditText(HWND editor, bool useCrLf) {
-    GETTEXTLENGTHEX measure{GTL_NUMCHARS | GTL_PRECISE | (useCrLf ? GTL_USECRLF : 0u), 1200};
-    const auto length = SendMessageW(editor, EM_GETTEXTLENGTHEX,
-                                     reinterpret_cast<WPARAM>(&measure), 0);
-    if (length < 0 || length >= std::numeric_limits<int>::max() - 1)
-        throw std::runtime_error("Could not read the editor.");
-    std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
-    GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)),
-                  static_cast<DWORD>(useCrLf ? GT_USECRLF : GT_DEFAULT), 1200, nullptr, nullptr};
-    const auto copied = SendMessageW(editor, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get),
-                                     reinterpret_cast<LPARAM>(text.data()));
-    if (copied != length) throw std::runtime_error("Could not read the full editor text.");
-    text.resize(static_cast<std::size_t>(copied));
-    return text;
-}
 
 namespace {
 bool isSpace(wchar_t ch) {
@@ -331,8 +313,7 @@ BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
     return formatted;
 }
 
-std::optional<WikiTarget> MarkdownPreview::wikiLinkAt(long position) const {
-    const auto source = richEditText(editor_, false);
+std::optional<WikiTarget> MarkdownPreview::wikiLinkAt(std::wstring_view source, long position) const {
     const bool cached = source == text_ && !lines_.empty();
     const auto parsed = cached ? std::vector<Line>{} : parse(source);
     const auto& lines = cached ? lines_ : parsed;
@@ -353,8 +334,13 @@ std::optional<WikiTarget> MarkdownPreview::wikiLinkAt(long position) const {
     return WikiTarget{std::wstring(file), std::wstring(heading)};
 }
 
-std::optional<long> MarkdownPreview::headingPosition(std::wstring_view heading) const {
-    const auto source = richEditText(editor_, false);
+int MarkdownPreview::headingLevel(const std::vector<Line>& lines, std::size_t index) {
+    const auto& line = lines[index];
+    if (line.heading) return line.heading;
+    return line.paragraph && index + 1 < lines.size() ? lines[index + 1].setextUnderline : 0;
+}
+
+std::optional<long> MarkdownPreview::headingPosition(std::wstring_view source, std::wstring_view heading) const {
     const bool cached = source == text_ && !lines_.empty();
     const auto parsed = cached ? std::vector<Line>{} : parse(source);
     const auto& lines = cached ? lines_ : parsed;
@@ -373,8 +359,7 @@ std::optional<long> MarkdownPreview::headingPosition(std::wstring_view heading) 
     std::vector<Heading> trail;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         const auto& line = lines[i];
-        const int level = line.heading ? line.heading :
-                          line.paragraph && i + 1 < lines.size() ? lines[i + 1].setextUnderline : 0;
+        const int level = headingLevel(lines, i);
         if (!level) continue;
         const auto label = std::wstring_view(source).substr(line.start + line.headingStart,
                                                              line.headingEnd - line.headingStart);

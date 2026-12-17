@@ -1,5 +1,7 @@
 #pragma once
 
+#include "vault_catalog.h"
+#include "preview.h"
 #include <windows.h>
 #include <condition_variable>
 #include <filesystem>
@@ -7,11 +9,6 @@
 #include <optional>
 #include <string>
 #include <thread>
-
-struct WikiTarget {
-    std::wstring file;
-    std::wstring heading;
-};
 
 enum class LinkStatus { found, missing, ambiguous, invalid };
 
@@ -28,7 +25,7 @@ public:
     VaultLinks(const VaultLinks&) = delete;
     VaultLinks& operator=(const VaultLinks&) = delete;
 
-    void request(HWND window, UINT message, const std::filesystem::path& root,
+    void request(HWND window, UINT message, VaultRevision catalog,
                  const std::filesystem::path& source, WikiTarget target);
     void cancel();
     std::optional<ResolvedLink> takeResult();
@@ -37,7 +34,7 @@ private:
     struct Request {
         HWND window;
         UINT message;
-        std::filesystem::path root;
+        VaultRevision catalog;
         std::filesystem::path source;
         WikiTarget target;
     };

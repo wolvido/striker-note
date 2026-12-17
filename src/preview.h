@@ -3,24 +3,26 @@
 #include <windows.h>
 #include <richedit.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "blocks.h"
-#include "vault_links.h"
 
-std::wstring richEditText(HWND editor, bool useCrLf);
+struct WikiTarget {
+    std::wstring file;
+    std::wstring heading;
+};
 
 class MarkdownPreview {
 public:
     explicit MarkdownPreview(bool syntaxHighlighting = true) : syntaxHighlighting_(syntaxHighlighting) {}
-    void attach(HWND editor) { editor_ = editor; }
     void reset();
     void update(std::wstring_view source);
-    std::optional<WikiTarget> wikiLinkAt(long position) const;
-    std::optional<long> headingPosition(std::wstring_view heading) const;
+    std::optional<WikiTarget> wikiLinkAt(std::wstring_view source, long position) const;
+    std::optional<long> headingPosition(std::wstring_view source, std::wstring_view heading) const;
     const std::vector<MarkdownBlock>& blocks() const { return blocks_; }
     bool toggleCallout(std::size_t index);
 
@@ -59,6 +61,7 @@ public:
         long languageStart = 0;
         long languageLength = 0;
     };
+    static int headingLevel(const std::vector<Line>& lines, std::size_t index);
     const std::vector<Line>& lines() const { return lines_; }
     BlockText formatLine(const Line& line, bool editing = false) const;
 
@@ -70,7 +73,6 @@ private:
                                 const std::vector<Span>& spans, bool unescapePipe);
     static std::size_t activeLine(const std::vector<Line>& lines, long start, long end);
 
-    HWND editor_ = nullptr;
     bool syntaxHighlighting_;
     std::wstring text_;
     std::vector<Line> lines_;

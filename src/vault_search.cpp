@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -85,8 +84,7 @@ Note makeNote(const fs::path& path, const fs::path& root, std::wstring text) {
     const auto& lines = markdown.lines();
     for (std::size_t i = 0; i < lines.size(); ++i) {
         const auto& line = lines[i];
-        if (!line.heading && !(line.paragraph && i + 1 < lines.size() && lines[i + 1].setextUnderline))
-            continue;
+        if (!MarkdownPreview::headingLevel(lines, i)) continue;
         auto label = markdown.formatLine(line).text;
         if (label.empty()) continue;
         note.headingText += label + L' ';
@@ -255,10 +253,7 @@ SearchHit passage(const fs::path& path, const Note& note, std::wstring_view quer
     return hit;
 }
 
-bool isWithin(const fs::path& file, const fs::path& root) {
-    const auto rel = file.lexically_relative(root);
-    return !rel.empty() && !rel.is_absolute() && *rel.begin() != L"..";
-}
+
 }
 
 std::vector<std::pair<long, long>> findNoteText(std::wstring_view text, std::wstring_view query) {
@@ -278,7 +273,7 @@ void VaultSearch::setVault(HWND notifyWindow, UINT message, const fs::path& root
     root_ = root;
     window_ = notifyWindow;
     message_ = message;
-    scan_ = true;
+    scan_.reset();
     dirty_.clear();
     query_.reset();
     results_.reset();
@@ -286,10 +281,10 @@ void VaultSearch::setVault(HWND notifyWindow, UINT message, const fs::path& root
     ready_.notify_one();
 }
 
-void VaultSearch::refresh() {
+void VaultSearch::reconcile(VaultRevision revision) {
     std::lock_guard guard(lock_);
     if (root_.empty()) return;
-    scan_ = true;
+    scan_ = std::move(revision);
     ready_.notify_one();
 }
 
@@ -318,17 +313,19 @@ void VaultSearch::run(std::stop_token stop) {
     std::map<fs::path, Note> notes;
     Sqlite sql;
     unsigned indexedGeneration = 0;
+    VaultRevision catalog;
     while (!stop.stop_requested()) {
         std::unique_lock guard(lock_);
         if (!ready_.wait(guard, stop, [&] { return scan_ || query_ || !dirty_.empty(); })) break;
         const auto root = root_;
         const unsigned generation = vaultGeneration_;
-        const bool fullScan = std::exchange(scan_, false);
+        auto fullScan = std::exchange(scan_, {});
         auto changes = std::exchange(dirty_, {});
         guard.unlock();
 
         if (indexedGeneration != generation) {
             indexedGeneration = generation;
+            catalog.reset();
             notes.clear();
             if (sql.db) sql.exec(sql.db, "DELETE FROM notes;", nullptr, nullptr, nullptr);
         }
@@ -337,15 +334,11 @@ void VaultSearch::run(std::stop_token stop) {
             if (notes.erase(path)) sql.remove(path);
         };
         const auto update = [&](const fs::path& path) {
-            if (cancelled() || !isWithin(path, root)) return;
+            if (cancelled()) return;
             std::error_code error;
             const auto attributes = GetFileAttributesW(path.c_str());
             if (attributes == INVALID_FILE_ATTRIBUTES ||
-                (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-                _wcsicmp(path.extension().c_str(), L".md")) {
-                remove(path);
-                return;
-            }
+                (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return;
             const auto stamp = fs::last_write_time(path, error);
             const auto size = error ? std::uintmax_t{0} : fs::file_size(path,error);
             if (error) return;
@@ -358,42 +351,35 @@ void VaultSearch::run(std::stop_token stop) {
                 remove(path);
                 sql.insert(path,note);
                 notes.emplace(path,std::move(note));
+            } catch (const std::system_error&) {
+                // Temporarily unreadable. Only the catalog can confirm removal.
             } catch (const std::runtime_error&) {
                 remove(path);
             }
         };
         if (fullScan && !root.empty()) {
-            std::error_code error;
-            std::set<fs::path> seen;
+            catalog = fullScan;
             if (sql.db) sql.exec(sql.db, "BEGIN;", nullptr, nullptr, nullptr);
-            fs::recursive_directory_iterator entry(root,fs::directory_options::skip_permission_denied,error);
-            for (; !error && entry != fs::recursive_directory_iterator{} && !cancelled();
-                 entry.increment(error)) {
-                const auto path = entry->path();
-                const auto attributes = GetFileAttributesW(path.c_str());
-                if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-                    ((attributes & FILE_ATTRIBUTE_DIRECTORY) && path.filename().native().starts_with(L"."))) {
-                    entry.disable_recursion_pending();
-                    continue;
-                }
-                if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) && _wcsicmp(path.extension().c_str(),L".md")==0) {
-                    seen.insert(path);
-                    update(path);
-                }
+            for (const auto& path : fullScan->notes) {
+                if (cancelled()) break;
+                update(path);
             }
-            if (!error && !cancelled()) {
+            if (!cancelled()) {
                 for (auto i = notes.begin(); i != notes.end();) {
-                    if (seen.contains(i->first)) ++i;
+                    const auto member = catalog->notes.find(i->first);
+                    if (member != catalog->notes.end() && *member == i->first) ++i;
                     else { sql.remove(i->first); i=notes.erase(i); }
                 }
             }
             if (sql.db) sql.exec(sql.db, "COMMIT;", nullptr, nullptr, nullptr);
         }
-        for (const auto& path : changes) update(path);
+        if (!catalog) continue;
+        for (const auto& path : changes)
+            if (const auto member = catalog->notes.find(path); member != catalog->notes.end()) update(*member);
         if (cancelled()) continue;
 
         guard.lock();
-        if (cancelled() || !query_) continue;
+        if (cancelled() || scan_ || !query_) continue;
         auto request = std::exchange(query_, {});
         guard.unlock();
         const auto input = compact(fold(request->text));
@@ -406,8 +392,10 @@ void VaultSearch::run(std::stop_token stop) {
         std::map<fs::path, int> ranked;
         for (std::size_t i = 0; i < indexed.size(); ++i) ranked[indexed[i]] = 65 + static_cast<int>(i);
         std::map<fs::path, Note> drafts;
-        for (auto& draft : request->drafts)
-            if (isWithin(draft.path,root)) drafts.emplace(draft.path,makeNote(draft.path,root,std::move(draft.text)));
+        for (auto& draft : request->drafts) {
+            const auto path = catalog->notes.find(draft.path);
+            if (path != catalog->notes.end()) drafts.emplace(*path, makeNote(*path, root, std::move(draft.text)));
+        }
         const auto score = [&](const auto& path, const Note& note, bool draft) {
             if (draft) ranked.erase(path);
             auto rank = titleRank(note,input,words);

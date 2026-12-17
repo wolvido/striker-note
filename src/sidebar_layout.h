@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-// Native handles are stable identities for the lifetime of one vault.
+// Native handles identify rows until the next membership reconciliation.
 // Geometry is in rows until the final conversion to viewport pixels.
 class SidebarLayout {
 public:

@@ -1,0 +1,417 @@
+"""Exercise the shipped Win32 command paths with disposable vaults."""
+import ctypes as c
+from ctypes import wintypes as w
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+EXE = Path(sys.argv.pop(1)).resolve()
+user = c.WinDLL("user32", use_last_error=True)
+kernel = c.WinDLL("kernel32", use_last_error=True)
+user.SetProcessDpiAwarenessContext(c.c_void_p(-4))
+for api, result, args in [
+    (user.FindWindowExW, w.HWND, [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR]),
+    (user.GetWindowThreadProcessId, w.DWORD, [w.HWND, c.POINTER(w.DWORD)]),
+    (user.GetDlgItem, w.HWND, [w.HWND, c.c_int]),
+    (user.GetWindowLongW, w.LONG, [w.HWND, c.c_int]),
+    (user.SendMessageW, c.c_ssize_t, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+    (user.PostMessageW, w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
+    (kernel.CreateFileW, w.HANDLE, [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]),
+    (kernel.CloseHandle, w.BOOL, [w.HANDLE]),
+]:
+    api.restype, api.argtypes = result, args
+
+# Keep keyboard input and modal prompts off the interactive desktop.
+user.CreateDesktopW.restype = w.HANDLE
+user.CreateDesktopW.argtypes = [w.LPCWSTR, w.LPCWSTR, w.LPVOID, w.DWORD, w.DWORD, w.LPVOID]
+user.SetThreadDesktop.argtypes = [w.HANDLE]
+desktop_name = f"StrikerTests{os.getpid()}"
+desktop = user.CreateDesktopW(desktop_name, None, None, 0, 0x01FF, None)
+if not desktop or not user.SetThreadDesktop(desktop):
+    raise c.WinError()
+
+
+class StartupInfo(c.Structure):
+    _fields_ = [("size", w.DWORD), ("reserved", w.LPWSTR), ("desktop", w.LPWSTR),
+                ("title", w.LPWSTR), ("geometry", w.DWORD * 8), ("show", w.WORD),
+                ("reserved_size", w.WORD), ("data", w.LPVOID), ("streams", w.HANDLE * 3)]
+
+
+class ProcessInfo(c.Structure):
+    _fields_ = [("process", w.HANDLE), ("thread", w.HANDLE), ("pid", w.DWORD), ("tid", w.DWORD)]
+
+
+kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+kernel.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
+kernel.GetExitCodeProcess.argtypes = [w.HANDLE, c.POINTER(w.DWORD)]
+
+
+send = user.SendMessageW
+child = user.FindWindowExW
+
+
+def wait_for(label, probe, timeout=5):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        if result := probe():
+            return result
+        time.sleep(.025)
+    raise AssertionError(label)
+
+
+def text(window):
+    buf = c.create_unicode_buffer(1024)
+    send(window, 13, len(buf), c.addressof(buf))
+    return buf.value
+
+
+def set_text(window, value):
+    buf = c.create_unicode_buffer(value)
+    send(window, 12, 0, c.addressof(buf))
+
+
+def visible(window):
+    return user.GetWindowLongW(window, -16) & 0x10000000
+
+
+class CopyData(c.Structure):
+    _fields_ = [("id", c.c_size_t), ("size", w.DWORD), ("data", w.LPVOID)]
+
+
+class Workspace(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="Striker test ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.a = self.root / "A.md"
+        self.b = self.root / "B.md"
+        self.a.write_bytes(b"alpha")
+        self.b.write_bytes(b"bravo")
+
+    def launch(self, count=2):
+        startup = StartupInfo(c.sizeof(StartupInfo), None, desktop_name)
+        self.app = ProcessInfo()
+        command = c.create_unicode_buffer(subprocess.list2cmdline([EXE, self.a]))
+        os.environ["STRIKER_NOTE_EPHEMERAL"] = "1"
+        if not kernel.CreateProcessW(str(EXE), command, None, None, False, 0, None, None,
+                                     c.byref(startup), c.byref(self.app)):
+            raise c.WinError(c.get_last_error())
+        kernel.CloseHandle(self.app.thread)
+        self.addCleanup(self.stop)
+        self.main = wait_for("isolated app", lambda: self.window("StrikerNote.Main"))
+        self.tree = wait_for("tree", lambda: child(self.main, None, "SysTreeView32", None))
+        wait_for("root loaded", lambda: self.count() == count)
+        self.row = send(self.tree, 0x111C, 0, 0)
+        self.surface = user.GetDlgItem(self.main, 127)
+        self.title = user.GetDlgItem(self.main, 115)
+        self.feedback = user.GetDlgItem(self.main, 116)
+        wait_for("active A", lambda: text(self.title) == "A")
+
+    def stop(self):
+        if hasattr(self, "main"):
+            user.PostMessageW(self.main, 16, 0, 0)
+        if kernel.WaitForSingleObject(self.app.process, 3000) != 0:
+            kernel.TerminateProcess(self.app.process, 1)
+            kernel.WaitForSingleObject(self.app.process, 5000)
+        code = w.DWORD()
+        kernel.GetExitCodeProcess(self.app.process, c.byref(code))
+        kernel.CloseHandle(self.app.process)
+        self.assertEqual(code.value, 0)
+
+    def window(self, name):
+        hwnd = None
+        while hwnd := child(None, hwnd, name, None):
+            pid = w.DWORD()
+            user.GetWindowThreadProcessId(hwnd, c.byref(pid))
+            if pid.value == self.app.pid:
+                return hwnd
+
+    def editor(self):
+        view = None
+        while view := child(self.main, view, "StrikerNote.Editor", None):
+            if visible(view):
+                return view
+        self.fail("Missing active editor")
+
+    def count(self):
+        return send(self.tree, 0x1105, 0, 0)
+
+    def click(self, index):
+        pos = ((index * self.row + self.row // 2) << 16) | 60
+        send(self.surface, 0x201, 1, pos)
+        send(self.surface, 0x202, 0, pos)
+
+    def command(self, action):
+        send(self.main, 0x111, action, 0)
+
+    def two_tabs(self):
+        self.launch()
+        self.click(1)
+        self.assertEqual(text(self.title), "B")
+        self.click(0)
+        self.assertEqual(text(self.title), "A")
+
+    def test_pending_save_survives_navigation(self):
+        self.two_tabs()
+        for delay in (.1, .8):
+            with self.subTest(switch_after=delay):
+                original = self.editor()
+                expected = b"!" + self.a.read_bytes()
+                handle = kernel.CreateFileW(str(self.a), 0x80000000, 1, None, 3, 128, None)
+                self.assertNotEqual(handle, c.c_void_p(-1).value)
+                try:
+                    send(self.editor(), 177, 0, 0)
+                    send(self.editor(), 258, ord("!"), 1)
+                    self.assertTrue(send(original, 0xB8, 0, 0))  # EM_GETMODIFY
+                    time.sleep(delay)
+                    self.command(108)
+                    self.assertEqual(text(self.title), "B")
+                finally:
+                    kernel.CloseHandle(handle)
+                try:
+                    wait_for("pending retry was lost", lambda: not send(original, 0xB8, 0, 0), 3)
+                    self.assertEqual(self.a.read_bytes(), expected)
+                finally:
+                    self.command(109)
+                    self.assertEqual(text(self.editor()).encode(), expected)
+                    self.command(102)
+
+    def test_rename_respects_other_open_document(self):
+        self.two_tabs()
+        self.b.rename(self.root / "Moved.md")
+        set_text(self.title, "B")
+        send(self.title, 256, 13, 0)
+        self.assertTrue(self.a.exists() and not self.b.exists())
+        self.assertTrue(text(self.feedback))
+        send(self.title, 256, 27, 0)
+        set_text(self.title, "Renamed")
+        send(self.title, 256, 13, 0)
+        self.assertEqual((self.root / "Renamed.md").read_bytes(), b"alpha")
+        self.command(108)
+        self.assertEqual(text(self.editor()), "bravo")
+        self.command(104)
+        self.assertEqual(text(self.title), "Renamed")
+
+    def shell_open(self, path):
+        data = c.create_unicode_buffer(str(path))
+        request = CopyData(1, c.sizeof(data), c.addressof(data))
+        self.assertTrue(send(self.main, 0x4A, 0, c.addressof(request)))
+
+    def test_external_change_and_cancelled_close(self):
+        self.two_tabs()
+        send(self.editor(), 177, 0, 0)
+        send(self.editor(), 258, ord("!"), 1)
+        self.a.write_bytes(b"external")
+        self.command(102)
+        self.assertIn("changed on disk", text(self.feedback))
+        self.assertEqual(self.a.read_bytes(), b"external")
+        with tempfile.TemporaryDirectory() as other:
+            self.shell_open(other)
+            dialog = wait_for("vault discard prompt", lambda: self.window("#32770"))
+            send(dialog, 0x111, 7, 0)
+            wait_for("vault switch cancelled", lambda: not self.window("#32770"))
+            self.assertEqual(text(self.editor()), "!alpha")
+            self.assertEqual(self.count(), 2)
+        for message, action in [(0x111, 107), (16, 0)]:
+            user.PostMessageW(self.main, message, action, 0)
+            dialog = wait_for("discard prompt", lambda: self.window("#32770"))
+            send(dialog, 0x111, 7, 0)  # IDNO
+            wait_for("close cancelled", lambda: not self.window("#32770"))
+            self.assertEqual(text(self.editor()), "!alpha")
+            self.assertEqual(self.a.read_bytes(), b"external")
+        self.a.write_bytes(b"alpha")
+        self.command(102)
+        self.assertEqual(self.a.read_bytes(), b"!alpha")
+
+    def test_permanent_lock_and_manual_retry(self):
+        self.launch()
+        handle = kernel.CreateFileW(str(self.a), 0x80000000, 1, None, 3, 128, None)
+        self.assertNotEqual(handle, c.c_void_p(-1).value)
+        try:
+            send(self.editor(), 177, 0, 0)
+            send(self.editor(), 258, ord("!"), 1)
+            wait_for("lock failure not reported", lambda: "Autosave failed" in text(self.feedback))
+            self.assertEqual(self.a.read_bytes(), b"alpha")
+            self.assertEqual(text(self.editor()), "!alpha")
+        finally:
+            kernel.CloseHandle(handle)
+        self.command(102)
+        self.assertEqual(self.a.read_bytes(), b"!alpha")
+        self.assertFalse(text(self.feedback))
+
+    def test_duplicate_launch_case_rename_and_outside_tab(self):
+        self.launch()
+        original = self.editor()
+        set_text(self.title, "a")
+        send(self.title, 256, 13, 0)
+        self.assertIn("a.md", [p.name for p in self.root.iterdir()])
+        with tempfile.TemporaryDirectory() as other:
+            outside = Path(other) / "outside.md"
+            outside.write_bytes(b"outside")
+            self.shell_open(outside)
+            wait_for("outside tab", lambda: text(self.title) == "outside")
+            self.shell_open(self.a)
+            self.shell_open(self.a)
+            wait_for("same tab", lambda: self.editor() == original)
+            self.command(108)
+            self.assertEqual(text(self.title), "outside")
+            self.command(108)
+            self.assertEqual(self.editor(), original)
+            self.command(108)
+            self.command(107)
+
+    def test_link_settings_back_and_undo(self):
+        self.a.write_bytes(b"[[B]]")
+        self.launch()
+        send(self.editor(), 177, 2, 2)
+        self.command(105)
+        wait_for("link", lambda: text(self.title) == "B")
+        self.command(122)
+        self.assertFalse(visible(self.title))
+        self.command(104)
+        self.assertEqual(text(self.title), "A")
+        send(self.editor(), 258, ord("!"), 1)
+        self.assertEqual(text(self.editor()), "[[!B]]")
+        send(self.editor(), 0x304, 0, 0)
+        self.assertEqual(text(self.editor()), "[[B]]")
+
+    def test_editor_shortcut_and_find(self):
+        self.launch()
+        editor = self.editor()
+        thread = user.GetWindowThreadProcessId(editor, None)
+        test_thread = kernel.GetCurrentThreadId()
+        self.assertTrue(user.AttachThreadInput(test_thread, thread, True))
+        keys = (c.c_ubyte * 256)()
+        try:
+            keys[0x10] = keys[0x11] = 0x80  # Shift + Ctrl
+            self.assertTrue(user.SetKeyboardState(keys))
+            user.PostMessageW(editor, 256, ord("B"), 1)
+            wait_for("Ctrl+Shift+B swallowed", lambda: not visible(self.surface))
+            user.PostMessageW(editor, 256, ord("B"), 1)
+            wait_for("sidebar did not reopen", lambda: visible(self.surface))
+        finally:
+            user.SetKeyboardState((c.c_ubyte * 256)())
+            user.AttachThreadInput(test_thread, thread, False)
+        self.command(118)
+        field = user.GetDlgItem(self.main, 118)
+        self.assertTrue(visible(field))
+        set_text(field, "ph")
+        self.command(121)
+        send(editor, 258, ord("!"), 1)
+        self.assertEqual(text(editor), "al!a")
+        send(editor, 0x304, 0, 0)
+        self.assertEqual(text(editor), "alpha")
+
+    def test_reversed_selection_after_back(self):
+        self.two_tabs()
+        editor = self.editor()
+        thread = user.GetWindowThreadProcessId(editor, None)
+        test_thread = kernel.GetCurrentThreadId()
+        self.assertTrue(user.AttachThreadInput(test_thread, thread, True))
+        keys = (c.c_ubyte * 256)()
+        try:
+            keys[0x10] = 0x80
+            self.assertTrue(user.SetKeyboardState(keys))
+            send(editor, 177, 3, 3)
+            send(editor, 256, 0x24, 1)  # Shift + Home, anchor stays at 3
+            self.command(108)
+            self.command(104)
+            send(editor, 256, 0x23, 1)  # Shift + End should select only "ha"
+        finally:
+            user.SetKeyboardState((c.c_ubyte * 256)())
+            user.AttachThreadInput(test_thread, thread, False)
+        send(editor, 258, ord("!"), 1)
+        self.assertEqual(text(editor), "alp!")
+
+    def test_empty_and_moved_branch(self):
+        folder = self.root / "Folder"
+        folder.mkdir()
+        self.launch(3)
+        self.click(0)
+        time.sleep(.2)
+        leaf = folder / "Leaf.md"
+        leaf.write_bytes(b"from empty")
+        wait_for("added to empty folder", lambda: self.count() == 4)
+        self.click(0)
+        time.sleep(.25)
+        self.click(1)
+        self.assertEqual(text(self.editor()), "from empty")
+        leaf.rename(self.root / "Moved.md")
+        wait_for("move to root", lambda: send(self.tree, 0x110A, 4, send(self.tree, 0x110A, 0, 0)) == 0)
+        wait_for("move removed old row", lambda: self.count() == 4)
+        self.click(3)
+        self.assertEqual(text(self.title), "Moved")
+
+    def test_nested_folder_reversal_and_vault_switch(self):
+        nested = self.root / "Folder" / "Nested"
+        nested.mkdir(parents=True)
+        for n in range(300):
+            (nested / f"{n}.md").touch()
+        self.launch(3)
+        self.click(0)
+        wait_for("parent", lambda: self.count() == 4)
+        time.sleep(.25)
+        self.click(1)
+        self.click(1)
+        wait_for("nested cache", lambda: self.count() == 304)
+        parent = send(self.tree, 0x110A, 0, 0)
+        sub = send(self.tree, 0x110A, 4, parent)
+        self.assertTrue(sub)
+        self.assertFalse(send(self.tree, 0x1127, sub, 0x20) & 0x20)
+        for i in range(24):
+            pos = ((self.row + self.row // 2) << 16) | 60
+            send(self.surface, 0x203 if i % 2 else 0x201, 1, pos)
+            send(self.surface, 0x202, 0, pos)
+            self.assertEqual(bool(send(self.tree, 0x1127, sub, 0x20) & 0x20), i % 2 == 0)
+        with tempfile.TemporaryDirectory() as other:
+            (Path(other) / "New.md").write_bytes(b"new vault")
+            self.click(1)
+            send(self.surface, 0x20A, (-120 << 16) & 0xFFFFFFFF, 0)
+            self.shell_open(other)
+            wait_for("vault switch", lambda: self.count() == 1)
+            self.click(0)
+            wait_for("new note", lambda: text(self.title) == "New")
+            self.assertEqual(text(self.editor()), "new vault")
+            self.assertEqual(self.count(), 1)
+
+    def test_search_and_root_converge(self):
+        self.launch()
+        new = self.root / "Quasarneedle.md"
+        new.write_bytes(b"new")
+        self.command(117)
+        panel = child(self.main, None, "StrikerNote.Search", None)
+        field = child(panel, None, "Edit", None)
+        results = child(panel, None, "ListBox", None)
+        set_text(field, "quasarneedle")
+        wait_for("new result", lambda: visible(results) and send(results, 0x18B, 0, 0) == 1)
+        user.PostMessageW(field, 256, 13, 0)
+        wait_for("open search hit", lambda: text(self.title) == "Quasarneedle")
+        wait_for("sidebar missing new note", lambda: self.count() == 3)
+        self.command(104)
+        new.unlink()
+        wait_for("removed note still listed", lambda: self.count() == 2)
+
+    def test_reopen_loaded_folder(self):
+        folder = self.root / "Folder"
+        folder.mkdir()
+        (folder / "First.md").write_bytes(b"one")
+        self.launch(3)
+        self.click(0)
+        wait_for("first expansion", lambda: self.count() == 4)
+        time.sleep(.25)
+        self.click(0)
+        (folder / "A new.md").write_bytes(b"two")
+        time.sleep(.25)
+        self.click(0)
+        wait_for("stale folder", lambda: self.count() == 5)
+        time.sleep(.25)
+        self.click(1)
+        self.assertEqual(text(self.editor()), "two")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

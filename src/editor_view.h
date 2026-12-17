@@ -16,6 +16,8 @@
 
 #include "preview.h"
 
+std::wstring richEditText(HWND editor, bool useCrLf);
+
 class EditorView {
 public:
     static constexpr int sideInset = 32;
@@ -31,6 +33,10 @@ public:
     void setOffset(double value);
     double offset() const { return offset_; }
     void ensureLayout();
+    std::wstring_view snapshot();
+    struct Selection { long anchor{}, caret{}; };
+    Selection saveSelection() const;
+    void restoreSelection(Selection saved);
 
 private:
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);

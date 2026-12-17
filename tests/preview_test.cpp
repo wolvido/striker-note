@@ -49,6 +49,15 @@ int main() try {
     compare(preview, L"---\r**Hidden**\r---\rText");
     compare(preview, L"Text\r```c#\rint value = 12;\r```\r**After**");
     compare(preview, L"Longer text\r```c#\rint value = 12;\r```\r**After**");
+    const std::wstring links = L"[[Other#One|Label]]\r# One\rTwo\r---\r";
+    for (bool cached : {false, true}) {
+        if (cached) preview.update(links);
+        const auto link = preview.wikiLinkAt(links, 3);
+        check(link && link->file == L"Other" && link->heading == L"One", "Wrong link target");
+        check(preview.headingPosition(links, L"One#Two") == static_cast<long>(links.find(L"Two")),
+              "Wrong setext heading offset");
+        check(!preview.wikiLinkAt(L"plain", 3), "Old link leaked into another revision");
+    }
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
