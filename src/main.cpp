@@ -1195,7 +1195,7 @@ public:
 
     void refresh() {
         catalog.poll();
-        if (!current()) return;
+        if (!current() || current()->view.composing()) return;
         const auto disk = fileStamp(note());
         if (disk == current()->session.stamp()) return;
         if (dirty() || !disk) {
@@ -1796,78 +1796,12 @@ public:
     }
 };
 
-void copyMarkdown(HWND editor, bool cut) {
-    CHARRANGE selection{};
-    SendMessageW(editor, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
-    if (selection.cpMin == selection.cpMax) return;
-    try {
-        const auto source = richEditText(editor, false);
-        const auto start = std::min(static_cast<std::size_t>(selection.cpMin), source.size());
-        const auto text = std::wstring_view(source).substr(start, selection.cpMax - selection.cpMin);
-        std::wstring windowsText;
-        windowsText.reserve(text.size());
-        for (auto ch : text) {
-            windowsText.push_back(ch);
-            if (ch == L'\r') windowsText.push_back(L'\n');
-        }
-        const auto size = (windowsText.size() + 1) * sizeof(wchar_t);
-        const HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, size);
-        if (!memory) return;
-        void* target = GlobalLock(memory);
-        if (target) {
-            CopyMemory(target, windowsText.c_str(), size);
-            GlobalUnlock(memory);
-        }
-        bool copied = false;
-        if (target && OpenClipboard(editor)) {
-            copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory);
-            CloseClipboard();
-        }
-        if (!copied) GlobalFree(memory);
-        else if (cut) SendMessageW(editor, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
-    } catch (const std::runtime_error&) {
-        MessageBeep(MB_ICONWARNING);
-    }
-}
-
-bool markdownShortcut(const MSG& message, HWND editor) {
-    if (message.hwnd != editor || message.message != WM_KEYDOWN || GetKeyState(VK_MENU) < 0)
-        return false;
-    const bool control = GetKeyState(VK_CONTROL) < 0;
-    const bool shift = GetKeyState(VK_SHIFT) < 0;
-    UINT action = 0;
-    switch (message.wParam) {
-        case 'C': if (control) action = WM_COPY; break;
-        case 'X': if (control) action = WM_CUT; break;
-        case 'V': if (control) action = WM_PASTE; break;
-        case VK_INSERT:
-            if (control) action = WM_COPY;
-            else if (shift) action = WM_PASTE;
-            break;
-        case VK_DELETE: if (shift) action = WM_CUT; break;
-        case 'B':
-        case 'I':
-        case 'U': return control && !shift;
-    }
-    if (!action) return false;
-    SendMessageW(editor, action, 0, 0);
-    return true;
-}
-
 LRESULT CALLBACK editorProc(HWND editor, UINT message, WPARAM wParam, LPARAM lParam,
                             UINT_PTR, DWORD_PTR data) {
     auto& doc = *reinterpret_cast<Document*>(data);
-    switch (message) {
-        case WM_COPY:
-        case WM_CUT:
-            copyMarkdown(editor, message == WM_CUT);
-            return 0;
-        case WM_PASTE:
-            return DefSubclassProc(editor, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
-        case WM_NCDESTROY:
-            doc.editor = nullptr;
-            RemoveWindowSubclass(editor, editorProc, 1);
-            break;
+    if (message == WM_NCDESTROY) {
+        doc.editor = nullptr;
+        RemoveWindowSubclass(editor, editorProc, 1);
     }
     return DefSubclassProc(editor, message, wParam, lParam);
 }
@@ -2233,7 +2167,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     MSG message{};
     const auto dispatch = [&] {
-        if (!app.searchKeys(message) && !markdownShortcut(message, app.editorView()) &&
+        if (!app.searchKeys(message) && !(app.current() && app.current()->view.shortcut(message)) &&
             !TranslateAcceleratorW(window, accelerator, &message) &&
             !(message.message == WM_KEYDOWN && message.wParam == VK_TAB &&
               message.hwnd != app.editorView() && IsDialogMessageW(window, &message))) {

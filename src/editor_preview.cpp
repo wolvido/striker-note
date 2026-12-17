@@ -468,20 +468,6 @@ bool EditorView::copyCodeAt(float x, float y) {
         if (row > 1) code += L"\r\n";
         code += block->rows[row].cells.front().text;
     }
-    if (code.empty() || !OpenClipboard(window_)) return true;
-    const auto size = (code.size() + 1) * sizeof(wchar_t);
-    const auto memory = GlobalAlloc(GMEM_MOVEABLE, size);
-    if (memory) {
-        if (auto* data = GlobalLock(memory)) {
-            CopyMemory(data, code.c_str(), size);
-            GlobalUnlock(memory);
-            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory)) {
-                CloseClipboard();
-                return true;
-            }
-        }
-        GlobalFree(memory);
-    }
-    CloseClipboard();
+    if (!code.empty() && !copyText(code)) MessageBeep(MB_ICONWARNING);
     return true;
 }

@@ -293,17 +293,12 @@ CHARRANGE EditorView::selection() const {
 
 EditorView::Selection EditorView::saveSelection() const {
     const auto range = selection();
-    return caret_ == range.cpMin ? Selection{range.cpMax, range.cpMin} : Selection{range.cpMin, range.cpMax};
+    return reversed_ ? Selection{range.cpMax, range.cpMin} : Selection{range.cpMin, range.cpMax};
 }
 
 void EditorView::restoreSelection(Selection saved) {
     preferredX_ = -1;
     select(saved.anchor, saved.caret);
-    // Reload may have shortened the buffer. Respect the native clamped range.
-    const auto range = selection();
-    const bool reversed = saved.anchor > saved.caret;
-    anchor_ = reversed ? range.cpMax : range.cpMin;
-    caret_ = reversed ? range.cpMin : range.cpMax;
 }
 
 long EditorView::caretPosition() const {
@@ -311,8 +306,7 @@ long EditorView::caretPosition() const {
 }
 
 void EditorView::select(long anchor, long position) {
-    anchor_ = anchor;
-    caret_ = position;
+    reversed_ = position >= 0 && anchor > position;
     SendMessageW(buffer_, EM_SETSEL, static_cast<WPARAM>(anchor), position);
     selectionChanged();
 }
@@ -462,21 +456,42 @@ void EditorView::paint() {
     EndPaint(window_, &state);
 }
 
-void EditorView::input(UINT message, WPARAM wParam, LPARAM lParam) {
+bool EditorView::shortcut(const MSG& message) {
+    if (message.hwnd != window_ || message.message != WM_KEYDOWN || GetKeyState(VK_MENU) < 0)
+        return false;
+    const bool control = GetKeyState(VK_CONTROL) < 0;
+    const bool shift = GetKeyState(VK_SHIFT) < 0;
+    UINT action = 0;
+    switch (message.wParam) {
+        case 'Z': if (control) action = shift ? EM_REDO : EM_UNDO; break;
+        case 'Y': if (control && !shift) action = EM_REDO; break;
+        case 'C': if (control) action = WM_COPY; break;
+        case 'X': if (control) action = WM_CUT; break;
+        case 'V': if (control) action = WM_PASTE; break;
+        case VK_INSERT:
+            if (control) action = WM_COPY;
+            else if (shift) action = WM_PASTE;
+            break;
+        case VK_DELETE: if (shift) action = WM_CUT; break;
+        case 'B':
+        case 'I':
+        case 'U': return control && !shift;
+    }
+    if (!action) return false;
+    SendMessageW(window_, action, 0, 0);
+    return true;
+}
+
+LRESULT EditorView::input(UINT message, WPARAM wParam, LPARAM lParam) {
     interrupt_();
     const auto before = selection();
-    SendMessageW(buffer_, message, wParam, lParam);
+    const auto result = SendMessageW(buffer_, message, wParam, lParam);
     const auto after = selection();
-    if (after.cpMin == after.cpMax) anchor_ = caret_ = after.cpMin;
-    else if (after.cpMin != before.cpMin && after.cpMax == before.cpMax) {
-        anchor_ = after.cpMax;
-        caret_ = after.cpMin;
-    } else {
-        anchor_ = after.cpMin;
-        caret_ = after.cpMax;
-    }
+    if (before.cpMin != after.cpMin || before.cpMax != after.cpMax)
+        reversed_ = after.cpMin != after.cpMax && after.cpMax == before.cpMax;
     preferredX_ = -1;
     revealCaret();
+    return result;
 }
 
 bool EditorView::typeBacktick() {
@@ -525,10 +540,9 @@ void EditorView::keyboard(WPARAM key, LPARAM flags) {
     const bool shift = GetKeyState(VK_SHIFT) < 0;
     if (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT ||
         (!control && (key == VK_HOME || key == VK_END))) {
-        const auto position = caretPosition();
+        const auto selected = saveSelection();
+        const auto position = selected.caret;
         const auto current = caretAt(position);
-        const auto range = selection();
-        if (range.cpMin == range.cpMax) anchor_ = position;
         long next = position;
         if (control && (key == VK_UP || key == VK_DOWN) && !lines_.empty()) {
             const auto line = lineFor(position);
@@ -550,7 +564,7 @@ void EditorView::keyboard(WPARAM key, LPARAM flags) {
                                 current.y + (key == VK_PRIOR ? -pageStep : pageStep);
             next = hit(preferredX_, target);
         }
-        select(shift ? anchor_ : next, next);
+        select(shift ? selected.anchor : next, next);
         revealCaret();
         return;
     }
@@ -570,7 +584,7 @@ void EditorView::pointer(LPARAM position, bool extend, bool word) {
         while (last < static_cast<long>(text_.size()) && isWord(text_[last])) ++last;
         select(first, last);
     } else {
-        select(extend ? anchor_ : next, next);
+        select(extend ? saveSelection().anchor : next, next);
     }
     preferredX_ = -1;
 }
@@ -578,15 +592,16 @@ void EditorView::pointer(LPARAM position, bool extend, bool word) {
 void EditorView::contextMenu(LPARAM position) {
     const auto range = selection();
     const bool selected = range.cpMin != range.cpMax;
+    const bool editable = !(GetWindowLongPtrW(buffer_, GWL_STYLE) & ES_READONLY);
     const auto menu = CreatePopupMenu();
     if (!menu) return;
-    constexpr UINT undo = 1, cut = 2, copy = 3, paste = 4, all = 5;
-    AppendMenuW(menu, MF_STRING | (SendMessageW(buffer_, EM_CANUNDO, 0, 0) ? 0 : MF_GRAYED), undo, L"Undo");
+    AppendMenuW(menu, MF_STRING | (SendMessageW(buffer_, EM_CANUNDO, 0, 0) ? 0 : MF_GRAYED), EM_UNDO, L"Undo\tCtrl+Z");
+    AppendMenuW(menu, MF_STRING | (SendMessageW(buffer_, EM_CANREDO, 0, 0) ? 0 : MF_GRAYED), EM_REDO, L"Redo\tCtrl+Y");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (selected ? 0 : MF_GRAYED), cut, L"Cut");
-    AppendMenuW(menu, MF_STRING | (selected ? 0 : MF_GRAYED), copy, L"Copy");
-    AppendMenuW(menu, MF_STRING | (IsClipboardFormatAvailable(CF_UNICODETEXT) ? 0 : MF_GRAYED), paste, L"Paste");
-    AppendMenuW(menu, MF_STRING, all, L"Select all");
+    AppendMenuW(menu, MF_STRING | (editable && selected ? 0 : MF_GRAYED), WM_CUT, L"Cut");
+    AppendMenuW(menu, MF_STRING | (selected ? 0 : MF_GRAYED), WM_COPY, L"Copy");
+    AppendMenuW(menu, MF_STRING | (editable && IsClipboardFormatAvailable(CF_UNICODETEXT) ? 0 : MF_GRAYED), WM_PASTE, L"Paste");
+    AppendMenuW(menu, MF_STRING, EM_SETSEL, L"Select all");
     POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
     if (point.x == -1 && point.y == -1) {
         GetCaretPos(&point);
@@ -595,26 +610,59 @@ void EditorView::contextMenu(LPARAM position) {
     const auto action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y,
                                        0, window_, nullptr);
     DestroyMenu(menu);
-    switch (action) {
-        case undo: input(EM_UNDO, 0, 0); break;
-        case cut: input(WM_CUT, 0, 0); break;
-        case copy: input(WM_COPY, 0, 0); break;
-        case paste: input(WM_PASTE, 0, 0); break;
-        case all: ensureLayout(); select(0, static_cast<long>(text_.size())); break;
-    }
+    if (action) SendMessageW(window_, action, 0, action == EM_SETSEL ? -1 : 0);
 }
 
-void EditorView::imeResult(LPARAM flags) {
-    if (!(flags & GCS_RESULTSTR)) return;
+bool EditorView::copyText(const std::wstring& text) const {
+    const auto bytes = (text.size() + 1) * sizeof(wchar_t);
+    const auto memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!memory) return false;
+    bool copied = false;
+    if (auto* data = GlobalLock(memory)) {
+        CopyMemory(data, text.c_str(), bytes);
+        GlobalUnlock(memory);
+        if (OpenClipboard(window_)) {
+            copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory);
+            CloseClipboard();
+        }
+    }
+    if (!copied) GlobalFree(memory);
+    return copied;
+}
+
+bool EditorView::copySelection() {
+    const auto range = selection();
+    if (range.cpMin == range.cpMax) return false;
+    try {
+        const auto source = snapshot();
+        const auto start = std::min(static_cast<std::size_t>(range.cpMin), source.size());
+        std::wstring text;
+        for (auto ch : source.substr(start, range.cpMax - range.cpMin)) {
+            text.push_back(ch);
+            if (ch == L'\r') text.push_back(L'\n');
+        }
+        if (!text.empty() && copyText(text)) return true;
+    } catch (const std::runtime_error&) {
+        // A failed read must leave the selection intact, including on Cut.
+    }
+    MessageBeep(MB_ICONWARNING);
+    return false;
+}
+
+bool EditorView::commitComposition() {
     const auto context = ImmGetContext(window_);
-    if (!context) return;
+    if (!context) return false;
     const auto bytes = ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
-    if (bytes > 0) {
-        std::wstring result(bytes / sizeof(wchar_t), L'\0');
-        if (ImmGetCompositionStringW(context, GCS_RESULTSTR, result.data(), bytes) == bytes)
-            input(EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(result.c_str()));
+    std::wstring result;
+    if (bytes > 0 && bytes % sizeof(wchar_t) == 0) {
+        result.resize(bytes / sizeof(wchar_t));
+        if (ImmGetCompositionStringW(context, GCS_RESULTSTR, result.data(), bytes) != bytes)
+            result.clear();
     }
     ImmReleaseContext(window_, context);
+    if (result.empty()) return false;
+    input(EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(result.c_str()));
+    return true;
 }
 
 LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
@@ -654,20 +702,16 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
         case EM_SETMODIFY:
         case EM_GETMODIFY:
         case EM_EXGETSEL:
+        case EM_CANREDO:
         case EM_CANUNDO:
             return SendMessageW(buffer_, event, wParam, lParam);
         case EM_EXSETSEL:
             if (const auto* range = reinterpret_cast<const CHARRANGE*>(lParam))
-                select(range->cpMin, range->cpMax);
+                restoreSelection({range->cpMin, range->cpMax});
             return 0;
-        case EM_SETSEL: {
-            const auto result = SendMessageW(buffer_, event, wParam, lParam);
-            const auto range = selection();
-            anchor_ = range.cpMin;
-            caret_ = range.cpMax;
-            selectionChanged();
-            return result;
-        }
+        case EM_SETSEL:
+            restoreSelection({static_cast<long>(wParam), static_cast<long>(lParam)});
+            return 0;
         case EM_GETRECT:
             if (auto* area = reinterpret_cast<RECT*>(lParam))
                 *area = {static_cast<long>(inset_ * scale()), static_cast<long>(topInset * scale()),
@@ -707,6 +751,7 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_KILLFOCUS:
+            composing_ = false;
             interrupt_();
             KillTimer(window_, caretTimer);
             DestroyCaret();
@@ -734,13 +779,18 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             if ((wParam >= L' ' && wParam != 127) || wParam == L'\b' || wParam == L'\r' ||
                 wParam == L'\t') input(event, wParam, lParam);
             return 0;
-        case WM_COPY: return SendMessageW(buffer_, event, wParam, lParam);
+        case WM_COPY:
         case WM_CUT:
-        case WM_PASTE:
-        case WM_CLEAR:
-        case WM_UNDO:
-            input(event, wParam, lParam);
+            if (event == WM_CUT && (GetWindowLongPtrW(buffer_, GWL_STYLE) & ES_READONLY)) return 0;
+            if (copySelection() && event == WM_CUT)
+                input(EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
             return 0;
+        case WM_PASTE: return input(EM_PASTESPECIAL, CF_UNICODETEXT, 0);
+        case WM_UNDO: return input(EM_UNDO, 0, 0);
+        case EM_UNDO:
+        case EM_REDO:
+        case WM_CLEAR:
+            return input(event, wParam, lParam);
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: {
             SetFocus(window_);
@@ -799,18 +849,25 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
         }
         case WM_IME_STARTCOMPOSITION: {
             interrupt_();
+            composing_ = true;
+            revealCaret();
             const auto context = ImmGetContext(window_);
             if (context) {
                 COMPOSITIONFORM form{};
                 form.dwStyle = CFS_POINT;
-                GetCaretPos(&form.ptCurrentPos);
+                const auto caret = caretAt(caretPosition());
+                form.ptCurrentPos = {static_cast<LONG>(std::lround((caret.x + inset_) * scale())),
+                                     static_cast<LONG>(std::lround((caret.y + topInset) * scale() - offset_))};
                 ImmSetCompositionWindow(context, &form);
                 ImmReleaseContext(window_, context);
             }
             break;
         }
         case WM_IME_COMPOSITION:
-            if (lParam & GCS_RESULTSTR) { imeResult(lParam); return 0; }
+            if ((lParam & GCS_RESULTSTR) && commitComposition()) return 0;
+            break;
+        case WM_IME_ENDCOMPOSITION:
+            composing_ = false;
             break;
     }
     return DefWindowProcW(window_, event, wParam, lParam);

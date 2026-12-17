@@ -37,6 +37,8 @@ public:
     struct Selection { long anchor{}, caret{}; };
     Selection saveSelection() const;
     void restoreSelection(Selection saved);
+    bool composing() const { return composing_; }
+    bool shortcut(const MSG& message);
 
 private:
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -99,11 +101,13 @@ private:
     void select(long anchor, long position);
     void revealCaret();
     void keyboard(WPARAM key, LPARAM flags);
-    void input(UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT input(UINT message, WPARAM wParam, LPARAM lParam);
     void updateRail();
     void pointer(LPARAM position, bool extend, bool word);
     void contextMenu(LPARAM position);
-    void imeResult(LPARAM flags);
+    bool commitComposition();
+    bool copyText(const std::wstring& text) const;
+    bool copySelection();
     float scale() const { return dpi_ / 96.0f; }
     float viewportWidth() const { return viewportPixels_ ? *viewportPixels_ / scale() : width_; }
     float page() const { return std::max(0.0f, height_ - topInset - bottomInset); }
@@ -141,8 +145,9 @@ private:
     float layoutWidth_ = 1;
     unsigned dpi_ = 96;
     double offset_ = 0;
-    long anchor_ = 0;
-    long caret_ = 0;
+    // Rich Edit owns the range. Its sorted endpoints omit direction.
+    bool reversed_ = false;
+    bool composing_ = false;
     float preferredX_ = -1;
     bool needsText_ = true;
     bool needsLayout_ = true;

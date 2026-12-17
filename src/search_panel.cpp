@@ -156,11 +156,9 @@ void SearchPanel::previewSelection() {
     SetWindowTextW(buffer_,hit.excerpt.empty() ? L"" : hit.excerpt.c_str());
     const auto start = hit.position < 0 ? static_cast<long>(hit.excerpt.size()) :
         hit.position - hit.excerptStart;
-    CHARRANGE caret{start, start + static_cast<long>(hit.matched.size())};
-    SendMessageW(buffer_,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&caret));
+    excerpt_.restoreSelection({start, start + static_cast<long>(hit.matched.size())});
     markdown_.reset();
     excerpt_.textChanged();
-    excerpt_.selectionChanged();
     excerpt_.ensureLayout();
     excerpt_.setOffset(0);
     if (hit.position >= 0) SendMessageW(excerpt_.window(), EM_SCROLLCARET, 0, 0);

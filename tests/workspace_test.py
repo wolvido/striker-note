@@ -1,4 +1,5 @@
 """Exercise the shipped Win32 command paths with disposable vaults."""
+from contextlib import contextmanager
 import ctypes as c
 from ctypes import wintypes as w
 import os
@@ -29,6 +30,19 @@ for api, result, args in [
 user.CreateDesktopW.restype = w.HANDLE
 user.CreateDesktopW.argtypes = [w.LPCWSTR, w.LPCWSTR, w.LPVOID, w.DWORD, w.DWORD, w.LPVOID]
 user.SetThreadDesktop.argtypes = [w.HANDLE]
+# Desktops on the same window station share the clipboard. Use a private
+# station so a cut/paste test cannot read or replace the user's clipboard.
+user.CreateWindowStationW.restype = w.HANDLE
+user.SetProcessWindowStation.argtypes = [w.HANDLE]
+station = user.CreateWindowStationW(None, 0, 0x02000000, None)
+if not station or not user.SetProcessWindowStation(station):
+    raise c.WinError(c.get_last_error())
+name = c.create_unicode_buffer(256)
+if not user.GetUserObjectInformationW(w.HANDLE(station), 2, name, c.sizeof(name), None):
+    raise c.WinError(c.get_last_error())
+station_name = name.value
+if station_name.lower() == "winsta0":
+    raise RuntimeError("Cannot isolate the clipboard")
 desktop_name = f"StrikerTests{os.getpid()}"
 desktop = user.CreateDesktopW(desktop_name, None, None, 0, 0x01FF, None)
 if not desktop or not user.SetThreadDesktop(desktop):
@@ -93,7 +107,7 @@ class Workspace(unittest.TestCase):
         self.b.write_bytes(b"bravo")
 
     def launch(self, count=2):
-        startup = StartupInfo(c.sizeof(StartupInfo), None, desktop_name)
+        startup = StartupInfo(c.sizeof(StartupInfo), None, station_name + "\\" + desktop_name)
         self.app = ProcessInfo()
         command = c.create_unicode_buffer(subprocess.list2cmdline([EXE, self.a]))
         os.environ["STRIKER_NOTE_EPHEMERAL"] = "1"
@@ -279,23 +293,28 @@ class Workspace(unittest.TestCase):
         send(self.editor(), 0x304, 0, 0)
         self.assertEqual(text(self.editor()), "[[B]]")
 
-    def test_editor_shortcut_and_find(self):
-        self.launch()
-        editor = self.editor()
+    @contextmanager
+    def keyboard(self, editor):
         thread = user.GetWindowThreadProcessId(editor, None)
         test_thread = kernel.GetCurrentThreadId()
         self.assertTrue(user.AttachThreadInput(test_thread, thread, True))
         keys = (c.c_ubyte * 256)()
         try:
+            yield keys
+        finally:
+            user.SetKeyboardState((c.c_ubyte * 256)())
+            user.AttachThreadInput(test_thread, thread, False)
+
+    def test_editor_shortcut_and_find(self):
+        self.launch()
+        editor = self.editor()
+        with self.keyboard(editor) as keys:
             keys[0x10] = keys[0x11] = 0x80  # Shift + Ctrl
             self.assertTrue(user.SetKeyboardState(keys))
             user.PostMessageW(editor, 256, ord("B"), 1)
             wait_for("Ctrl+Shift+B swallowed", lambda: not visible(self.surface))
             user.PostMessageW(editor, 256, ord("B"), 1)
             wait_for("sidebar did not reopen", lambda: visible(self.surface))
-        finally:
-            user.SetKeyboardState((c.c_ubyte * 256)())
-            user.AttachThreadInput(test_thread, thread, False)
         self.command(118)
         field = user.GetDlgItem(self.main, 118)
         self.assertTrue(visible(field))
@@ -309,11 +328,7 @@ class Workspace(unittest.TestCase):
     def test_reversed_selection_after_back(self):
         self.two_tabs()
         editor = self.editor()
-        thread = user.GetWindowThreadProcessId(editor, None)
-        test_thread = kernel.GetCurrentThreadId()
-        self.assertTrue(user.AttachThreadInput(test_thread, thread, True))
-        keys = (c.c_ubyte * 256)()
-        try:
+        with self.keyboard(editor) as keys:
             keys[0x10] = 0x80
             self.assertTrue(user.SetKeyboardState(keys))
             send(editor, 177, 3, 3)
@@ -321,9 +336,85 @@ class Workspace(unittest.TestCase):
             self.command(108)
             self.command(104)
             send(editor, 256, 0x23, 1)  # Shift + End should select only "ha"
+        send(editor, 258, ord("!"), 1)
+        self.assertEqual(text(editor), "alp!")
+
+    def test_edit_commands_across_modes(self):
+        self.a.write_bytes("**a**\n\u53f0\U0001f600".encode())
+        self.launch()
+        editor = self.editor()
+        source = text(editor)
+        for mode in ("Live Preview", "Source"):
+            with self.subTest(mode=mode):
+                send(editor, 177, 0, -1)
+                send(editor, 0x300, 0, 0)  # cut
+                self.assertEqual(text(editor), "")
+                send(editor, 0x302, 0, 0)  # paste
+                self.assertEqual(text(editor), source)
+                self.command(103)
+                send(editor, 0x304, 0, 0)  # undo paste after switching
+                self.assertEqual(text(editor), "")
+                send(editor, 0x454, 0, 0)  # EM_REDO
+                self.assertEqual(text(editor), source)
+
+    def test_unavailable_clipboard_prevents_cut(self):
+        self.launch()
+        editor = self.editor()
+        send(editor, 177, 0, -1)
+        self.assertTrue(user.OpenClipboard(None))
+        try:
+            send(editor, 0x300, 0, 0)
+            self.assertEqual(text(editor), "alpha")
         finally:
-            user.SetKeyboardState((c.c_ubyte * 256)())
-            user.AttachThreadInput(test_thread, thread, False)
+            user.CloseClipboard()
+        send(editor, 0x300, 0, 0)
+        self.assertEqual(text(editor), "")
+        send(editor, 0x304, 0, 0)
+        self.assertEqual(text(editor), "alpha")
+
+    def test_composition_defers_external_reload(self):
+        self.launch()
+        editor = self.editor()
+        for mode in ("Live Preview", "Source"):
+            with self.subTest(mode=mode):
+                before = text(editor)
+                send(editor, 0x10D, 0, 0)  # WM_IME_STARTCOMPOSITION
+                self.a.write_bytes(mode.encode())
+                send(self.main, 0x113, 1, 0)  # refresh timer
+                self.assertEqual(text(editor), before)
+                send(editor, 0x10E, 0, 0)  # WM_IME_ENDCOMPOSITION
+                send(self.main, 0x113, 1, 0)
+                self.assertEqual(text(editor), mode)
+                self.command(103)
+
+    def test_undo_redo_shortcuts(self):
+        self.launch()
+        editor = self.editor()
+        send(editor, 177, 0, 0)
+        send(editor, 258, ord("!"), 1)
+        with self.keyboard(editor) as keys:
+            keys[0x11] = 0x80
+            for redo in ("Z", "Y"):
+                keys[0x10] = 0
+                self.assertTrue(user.SetKeyboardState(keys))
+                user.PostMessageW(editor, 256, ord("Z"), 1)
+                wait_for("undo", lambda: text(editor) == "alpha")
+                self.command(103)
+                keys[0x10] = 0x80 if redo == "Z" else 0
+                self.assertTrue(user.SetKeyboardState(keys))
+                user.PostMessageW(editor, 256, ord(redo), 1)
+                wait_for("redo", lambda: text(editor) == "!alpha")
+
+    def test_selection_survives_modifier(self):
+        self.launch()
+        editor = self.editor()
+        with self.keyboard(editor) as keys:
+            keys[0x10] = 0x80
+            self.assertTrue(user.SetKeyboardState(keys))
+            send(editor, 177, 3, 3)
+            send(editor, 256, 0x24, 1)  # Shift+Home
+            send(editor, 256, 0x10, 1)  # press Shift again
+            send(editor, 256, 0x23, 1)  # Shift+End
         send(editor, 258, ord("!"), 1)
         self.assertEqual(text(editor), "alp!")
 
