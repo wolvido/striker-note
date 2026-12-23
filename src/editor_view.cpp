@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cwctype>
 #include <limits>
+#include <utility>
 #include <stdexcept>
 
 using Microsoft::WRL::ComPtr;
@@ -120,109 +122,198 @@ bool EditorView::fitsOneLine(std::wstring_view content) const {
 }
 
 void EditorView::ensureLayout() {
-    const auto contentWidth = std::max(1.0f, viewportWidth() - 2 * inset_);
-    const bool widthChanged = contentWidth != layoutWidth_;
-    const bool completeWidths = partialWidthLayout_ && !viewportPixels_;
-    const bool needsVisibleWidths = visibleWidthLayoutIsStale();
-    if (!needsText_ && !needsLayout_ && !needsSelection_ && !widthChanged &&
-        !completeWidths && !needsVisibleWidths) return;
-    const bool textChanged = needsText_;
-    std::size_t sharedPrefix = 0;
-    std::size_t sharedSuffix = 0;
-    const std::size_t previousLength = text_.size();
-    if (needsText_) {
-        std::wstring updated;
+    const float width = std::max(1.0f, viewportWidth() - 2 * inset_);
+    const bool widthChanged = layoutWidth_ != width;
+    if (!needsText_ && !needsLayout_ && !needsSelection_ && !widthChanged) {
+        measureViewport();
+        return;
+    }
+
+    std::wstring previousText;
+    const bool changed = needsText_;
+    if (changed) {
         try {
-            updated = richEditText(buffer_, false);
+            auto updated = richEditText(buffer_, false);
+            previousText = std::exchange(text_, std::move(updated));
         } catch (const std::runtime_error&) {
             return;
         }
-        if (!live_ && !needsLayout_ && !widthChanged) {
-            const auto common = std::min(text_.size(), updated.size());
-            while (sharedPrefix < common && text_[sharedPrefix] == updated[sharedPrefix])
-                ++sharedPrefix;
-            while (sharedSuffix < common - sharedPrefix &&
-                   text_[text_.size() - sharedSuffix - 1] == updated[updated.size() - sharedSuffix - 1])
-                ++sharedSuffix;
-        }
-        text_ = std::move(updated);
-        needsText_ = false;
     }
-    if (live_) {
-        if (textChanged || needsLayout_) preview_->update(text_);
-        const auto revealed = preview_->reveal(selection());
-        const bool changed = needsLayout_ || textChanged || revealed != revealed_;
-        revealed_ = revealed;
-        needsSelection_ = false;
-        needsLayout_ = false;
-        layoutWidth_ = contentWidth;
-        if (changed) {
-            rebuildPreview();
-            partialWidthLayout_ = false;
-            updateRail();
-        } else if (widthChanged || completeWidths || needsVisibleWidths) {
-            reflowWidth(viewportPixels_.has_value());
-        }
+    const auto oldReveal = revealed_;
+    if (live_ && (changed || needsLayout_)) preview_->update(text_);
+    revealed_ = live_ ? preview_->reveal(selection()) : MarkdownPreview::Reveal{};
+    const bool rebuild = changed || needsLayout_ || oldReveal != revealed_;
+    needsText_ = needsLayout_ = needsSelection_ = false;
+    if (!rebuild && !widthChanged) {
+        measureViewport();
         return;
     }
-    if (!textChanged && !needsLayout_) {
-        layoutWidth_ = contentWidth;
-        reflowWidth(viewportPixels_.has_value());
-        return;
-    }
-    const bool preserveAnchor = needsLayout_ && !textChanged && !lines_.empty();
-    const auto viewTop = static_cast<float>(offset_ / scale());
-    const auto anchor = preserveAnchor ? lines_[lineAt(viewTop)].start : 0;
-    const auto anchorInset = preserveAnchor ? viewTop - lines_[lineAt(viewTop)].top : 0;
-    needsLayout_ = false;
-    layoutWidth_ = contentWidth;
-    partialWidthLayout_ = false;
-    const auto previous = std::move(lines_);
-    lines_ = {};
-    lines_.reserve(previous.size());
-    std::size_t retained = 0;
-    float top = 0;
-    for (std::size_t start = 0;;) {
-        const auto separator = text_.find(L'\r', start);
-        const auto end = separator == std::wstring::npos ? text_.size() : separator;
-        Line line{static_cast<long>(start), static_cast<long>(end), top, top + lineHeight,
-                  std::wstring::npos, 0, 0, {}};
-        // Measure paragraphs that might wrap. Short lines use the same fixed line height.
-        const auto suffixStart = text_.size() - sharedSuffix;
-        const auto index = lines_.size();
-        if (end < sharedPrefix && index < previous.size() &&
-            previous[index].start == line.start && previous[index].end == line.end) {
-            line.bottom = top + previous[index].bottom - previous[index].top;
-            retained = index + 1;
-        } else {
-            const auto content = std::wstring_view(text_).substr(start, end - start);
-            if (!fitsOneLine(content)) {
-                const auto oldStart = start >= suffixStart && sharedSuffix ?
-                    static_cast<long>(previousLength - (text_.size() - start)) : -1;
-                const auto old = std::ranges::lower_bound(previous, oldStart, {}, &Line::start);
-                if (old != previous.end() && old->start == oldStart && old->end - old->start ==
-                    static_cast<long>(end - start)) {
-                    line.bottom = top + old->bottom - old->top;
-                } else if (const auto layout = makeLayout(line)) {
-                    DWRITE_TEXT_METRICS metrics{};
-                    if (SUCCEEDED(layout->GetMetrics(&metrics)))
-                        line.bottom = top + lineHeight * metrics.lineCount;
-                }
+
+    const auto y = static_cast<float>(offset_ / scale());
+    const auto first = lines_.empty() ? 0 : lineAt(y);
+    const auto anchor = lines_.empty() ? 0 : lines_[first].start;
+    const auto inset = lines_.empty() ? 0.f : y - lines_[first].top;
+    const bool bottom = !changed && atBottom();
+    layoutWidth_ = width;
+    layouts_.clear(); // Cell pointers and source maps belong to this revision only.
+    std::vector<Line> previous;
+    if (rebuild) {
+        previous.swap(lines_);
+        lines_.reserve(previous.size());
+        if (live_) rebuildPreview();
+        else {
+            for (std::size_t start = 0;;) {
+                const auto sep = text_.find(L'\r', start);
+                const auto end = sep == text_.npos ? text_.size() : sep;
+                lines_.push_back({static_cast<long>(start), static_cast<long>(end), 0, 0,
+                                  std::wstring::npos, 0, 0, {}});
+                if (sep == text_.npos) break;
+                start = end + 1;
             }
         }
-        lines_.push_back(line);
-        top = line.bottom;
-        if (separator == std::wstring::npos) break;
-        start = separator + 1;
     }
-    std::erase_if(layouts_, [retained](const auto& entry) { return entry.first >= retained; });
-    if (preserveAnchor) {
-        const auto& line = lines_[lineFor(anchor)];
-        setOffset((line.top + std::min(anchorInset, line.bottom - line.top)) * scale());
-    } else {
-        setOffset(offset_);
+    prepareRows(std::move(previous), changed ? previousText : text_, oldReveal.line, widthChanged);
+    restoreViewport(lineFor(anchor), inset, bottom);
+    measureViewport();
+}
+
+bool EditorView::canReuse(const Line& line, const Line& old, std::wstring_view oldText,
+                          long oldReveal) const {
+    if (old.pending) return false;
+    if (const auto* block = blockOf(line)) {
+        const auto& key = old.metrics;
+        if (!key || key->kind != block->kind || key->title != (line.row == 0) ||
+            key->foldable != block->foldable) return false;
+        const auto& cell = block->rows[line.row].cells.front();
+        return key->text == cell.text && key->runs == cell.runs;
     }
+    // Inline parsing is local to the line. Context can turn it into a block,
+    // a heading, literal source or an editing row, all checked separately.
+    return old.block == std::wstring::npos && line.heading == old.heading &&
+        line.paragraph.has_value() == old.paragraph.has_value() &&
+        (!line.paragraph || (line.start == revealed_.line) == (old.start == oldReveal)) &&
+        std::wstring_view(text_).substr(line.start, line.end - line.start) ==
+            oldText.substr(old.start, old.end - old.start);
+}
+
+void EditorView::prepareRows(std::vector<Line> previous, std::wstring_view oldText,
+                             long oldReveal, bool widthChanged) {
+    nextPending_ = lines_.size();
+    for (std::size_t i = 0; i < lines_.size(); ++i) {
+        auto& line = lines_[i];
+        line.metrics.reset();
+        line.pending = rowNeedsMeasurement(line);
+        if (!line.pending) {
+            const float compact = compactFenceHeight(line);
+            line.height = compact ? compact : lineHeight;
+            continue;
+        }
+        // Match both ends so inserting a line doesn't invalidate the suffix.
+        const auto remaining = lines_.size() - i;
+        const auto suffix = remaining <= previous.size() ? previous.size() - remaining : previous.size();
+        for (auto j : {i, suffix}) {
+            if (j >= previous.size()) continue;
+            auto& old = previous[j];
+            if (j == i) line.height = old.height; // estimate until measured
+            if (!widthChanged && canReuse(line, old, oldText, oldReveal)) {
+                line.height = old.height;
+                line.metrics = std::move(old.metrics);
+                line.pending = false;
+                break;
+            }
+            if (i == suffix || widthChanged) break;
+        }
+        if (line.pending) nextPending_ = std::min(nextPending_, i);
+    }
+    positionRows(0);
+}
+
+void EditorView::positionRows(std::size_t first) {
+    float top = first ? lines_[first - 1].bottom : 0;
+    for (auto i = first; i < lines_.size(); ++i) {
+        auto& line = lines_[i];
+        line.top = top;
+        top += line.height;
+        line.bottom = top;
+    }
+}
+
+void EditorView::measure(std::size_t index) {
+    auto& line = lines_[index];
+    if (!line.pending) return;
+    line.height = measureRow(layoutCells(line));
+    if (const auto* block = blockOf(line)) {
+        const auto& cell = block->rows[line.row].cells.front();
+        line.metrics = std::make_unique<BlockMetrics>(BlockMetrics{
+            block->kind, line.row == 0, block->foldable, cell.text, cell.runs});
+    }
+    line.pending = false;
+    while (nextPending_ < lines_.size() && !lines_[nextPending_].pending)
+        ++nextPending_;
+}
+
+bool EditorView::atBottom() const {
+    return offset_ > 0 && !lines_.empty() &&
+        offset_ + std::floor(page() * scale()) >= std::ceil(lines_.back().bottom * scale());
+}
+
+void EditorView::restoreViewport(std::size_t anchor, float inset, bool bottom) {
+    const auto& row = lines_[anchor];
+    // The bottom edge belongs to the next row. If wrapping removed the
+    // anchored visual line, stay on the last visual line of this paragraph.
+    if (inset >= row.height) inset = std::max(0.f, row.height - lineHeight);
+    setOffset((bottom ? lines_.back().bottom : row.top + inset) * scale());
     updateRail();
+}
+
+void EditorView::measureViewport() {
+    if (nextPending_ >= lines_.size()) return;
+    const float y = static_cast<float>(offset_ / scale());
+    const auto anchor = lineAt(y);
+    const auto inset = y - lines_[anchor].top;
+    const bool bottom = atBottom();
+    const auto start = bottom ? lines_.size() - 1 : anchor;
+    if (measureBand(start, bottom, page() + inset + 2 * lineHeight))
+        restoreViewport(anchor, inset, bottom);
+}
+
+bool EditorView::measureBand(std::size_t start, bool backwards, float extent) {
+    auto first = lines_.size();
+    for (auto i = start; i < lines_.size(); backwards ? --i : ++i) {
+        if (lines_[i].pending) {
+            measure(i);
+            first = std::min(first, i);
+        }
+        extent -= lines_[i].height;
+        if (extent <= 0) break;
+    }
+    if (first == lines_.size()) return false;
+    positionRows(first);
+    return true;
+}
+
+void EditorView::layoutSlice() {
+    ensureLayout();
+    if (!hasLayoutWork()) return;
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(2);
+    const auto first = nextPending_;
+    const float y = static_cast<float>(offset_ / scale());
+    const auto anchor = lineAt(y);
+    const auto inset = y - lines_[anchor].top;
+    const bool bottom = atBottom();
+    bool changed = false;
+    do {
+        const auto index = nextPending_;
+        const auto height = lines_[index].height;
+        measure(index);
+        changed |= height != lines_[index].height;
+    } while (nextPending_ < lines_.size() && Clock::now() < deadline);
+    if (changed) {
+        positionRows(first);
+        restoreViewport(anchor, inset, bottom);
+        InvalidateRect(window_, nullptr, FALSE);
+    }
 }
 
 const std::vector<EditorView::Cell>& EditorView::lineLayout(std::size_t index) {
@@ -336,11 +427,21 @@ void EditorView::updateRail() {
 
 void EditorView::revealCaret() {
     ensureLayout();
-    const auto caret = caretAt(caretPosition());
+    if (lines_.empty()) return;
+    const auto position = caretPosition();
+    const auto index = lineFor(position);
+    // Navigation can jump past the measured viewport. Resolve the destination
+    // and the rows that will share its page before computing a scroll offset.
+    const bool below = lines_[index].top >= offset_ / scale() + page();
+    if (nextPending_ < lines_.size() && (below || lines_[index].pending) &&
+        measureBand(index, below, page() + 2 * lineHeight))
+        updateRail();
+    const auto caret = caretAt(position);
     const auto y = offset_ / scale();
     if (caret.y < y) setOffset(caret.y * scale());
     else if (caret.y + caret.height > y + page())
         setOffset((caret.y + caret.height - page()) * scale());
+    measureViewport();
     selectionChanged();
 }
 

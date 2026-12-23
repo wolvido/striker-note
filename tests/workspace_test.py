@@ -17,6 +17,10 @@ user.SetProcessDpiAwarenessContext(c.c_void_p(-4))
 for api, result, args in [
     (user.FindWindowExW, w.HWND, [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR]),
     (user.GetWindowThreadProcessId, w.DWORD, [w.HWND, c.POINTER(w.DWORD)]),
+    (user.GetWindowRect, w.BOOL, [w.HWND, c.POINTER(w.RECT)]),
+    (user.GetDpiForWindow, w.UINT, [w.HWND]),
+    (user.ShowWindow, w.BOOL, [w.HWND, c.c_int]),
+    (user.SetWindowPos, w.BOOL, [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]),
     (user.GetDlgItem, w.HWND, [w.HWND, c.c_int]),
     (user.GetWindowLongW, w.LONG, [w.HWND, c.c_int]),
     (user.SendMessageW, c.c_ssize_t, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
@@ -417,6 +421,31 @@ class Workspace(unittest.TestCase):
             send(editor, 256, 0x23, 1)  # Shift+End
         send(editor, 258, ord("!"), 1)
         self.assertEqual(text(editor), "alp!")
+
+    def test_overflow_tab_clip(self):
+        for i in range(7):
+            (self.root / f"N{i}.md").touch()
+        self.launch(9)
+        for i in range(9):
+            self.click(i)
+        self.click(0)
+        dpi = user.GetDpiForWindow(self.main)
+        def px(dip):
+            return (dip * dpi + 48) // 96
+        user.ShowWindow(self.main, 9)
+        tabs = child(self.main, None, "StrikerNote.Tabs", None)
+        self.assertTrue(tabs)
+        for width in range(720, 921, 10):
+            self.assertTrue(user.SetWindowPos(self.main, None, 0, 0, px(width), px(520), 0x14))
+            r = w.RECT()
+            self.assertTrue(user.GetWindowRect(tabs, c.byref(r)))
+            def hit(x, y):
+                return send(tabs, 0x84, 0, ((y & 65535) << 16) | (x & 65535))
+            # The blank margin below + must never target a clipped tab.
+            self.assertEqual(hit(r.right - px(18), r.bottom - px(2)), -1)
+            self.assertEqual(hit(r.right - px(18), r.top + px(20)), 1)
+            self.assertEqual(hit(r.left + px(30), r.top + px(20)), 1)
+        self.assertEqual(text(self.title), "A")
 
     def test_empty_and_moved_branch(self):
         folder = self.root / "Folder"

@@ -10,7 +10,11 @@ enum class BlockStyle { bold, italic, boldItalic, code, link };
 enum class ColumnAlignment { left, center, right };
 
 struct BlockText {
-    struct Run { std::uint32_t start, length; BlockStyle style; };
+    struct Run {
+        std::uint32_t start, length;
+        BlockStyle style;
+        bool operator==(const Run&) const = default;
+    };
     std::wstring text;
     std::vector<Run> runs;
     std::vector<long> sourcePositions;

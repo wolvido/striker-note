@@ -155,74 +155,15 @@ float EditorView::measureRow(const std::vector<Cell>& cells) const {
     return height;
 }
 
-bool EditorView::visibleWidthLayoutIsStale() const {
-    if (!partialWidthLayout_ || !viewportPixels_ || lines_.empty()) return false;
-    const auto top = static_cast<float>(offset_ / scale());
-    return top < lines_[measuredFirst_].top ||
-        (measuredEnd_ < lines_.size() && top + page() > lines_[measuredEnd_ - 1].bottom);
-}
-
-void EditorView::reflowWidth(bool visibleOnly) {
-    if (lines_.empty()) return;
-    const auto oldTop = static_cast<float>(offset_ / scale());
-    const auto anchor = lineAt(oldTop);
-    const auto inset = oldTop - lines_[anchor].top;
-    const auto first = visibleOnly && anchor > 0 ? anchor - 1 : 0;
-    float limit = 0;
-    float top = lines_[first].top;
-    layouts_.clear();
-    measuredFirst_ = first;
-    measuredEnd_ = first;
-    // During a drag, keep the previous heights outside the viewport to
-    // estimate the scrollbar range. Commit exact heights on release.
-    for (auto i = first; i < lines_.size(); ++i) {
-        auto& line = lines_[i];
-        auto height = line.bottom - line.top;
-        if (i == anchor) limit = top + inset + page() + 2 * lineHeight;
-        if (!visibleOnly || i <= anchor || top < limit) {
-            measuredEnd_ = i + 1;
-            height = compactFenceHeight(line);
-            if (!height) height = lineHeight;
-            if (rowNeedsMeasurement(line)) {
-                auto cells = layoutCells(line);
-                height = measureRow(cells);
-                if (visibleOnly && layouts_.size() < 512)
-                    layouts_.emplace(i, std::move(cells));
-            }
-        }
-        line.top = top;
-        top += height;
-        line.bottom = top;
-    }
-    partialWidthLayout_ = visibleOnly;
-    const auto& row = lines_[anchor];
-    setOffset((row.top + std::min(inset, row.bottom - row.top)) * scale());
-    updateRail();
-}
-
 void EditorView::rebuildPreview() {
-    const auto previousOffset = static_cast<float>(offset_ / scale());
-    const auto anchor = lines_.empty() ? Line{} : lines_[lineAt(previousOffset)];
-    const auto inset = previousOffset - anchor.top;
-    lines_.clear();
-    layouts_.clear();
     const auto& blocks = preview_->blocks();
     const auto& paragraphs = preview_->lines();
     std::size_t nextBlock = 0;
     std::size_t paragraph = 0;
     long revealedThrough = 0;
-    float top = 0;
     const auto sourceEnd = [this](long start) {
         const auto end = text_.find(L'\r', start);
         return static_cast<long>(end == text_.npos ? text_.size() : end);
-    };
-    const auto append = [&](Line line, bool measure) {
-        auto height = measure ? measureRow(layoutCells(line)) : lineHeight;
-        if (const auto compact = compactFenceHeight(line)) height = compact;
-        line.top = top;
-        top += height;
-        line.bottom = top;
-        lines_.push_back(std::move(line));
     };
     const auto length = static_cast<long>(text_.size());
     for (long start = 0; start <= length;) {
@@ -233,11 +174,7 @@ void EditorView::rebuildPreview() {
             const auto rows = block.collapsed ? std::size_t{1} : block.rows.size();
             for (std::size_t row = 0; row < rows; ++row) {
                 const auto position = block.rows[row].start;
-                const bool wraps = block.kind == Kind::callout || block.kind == Kind::quote ||
-                                   block.kind == Kind::bullets;
-                Line line{position, sourceEnd(position), 0, 0, nextBlock, row, 0, {}};
-                const bool measure = wraps || (block.kind == Kind::code && rowNeedsMeasurement(line));
-                append(std::move(line), measure);
+                lines_.push_back({position, sourceEnd(position), 0, 0, nextBlock, row, 0, {}});
             }
             if (block.lastText == length) break;
             start = block.end;
@@ -260,14 +197,8 @@ void EditorView::rebuildPreview() {
                 line.paragraph = paragraph;
             }
         }
-        const auto content = std::wstring_view(text_).substr(start, end - start);
-        const bool measure = line.heading != 0 || !fitsOneLine(content);
-        append(std::move(line), measure);
+        lines_.push_back(std::move(line));
         start = end + 1;
-    }
-    if (!lines_.empty()) {
-        const auto& visible = lines_[lineFor(anchor.start)];
-        setOffset((visible.top + std::min(inset, visible.bottom - visible.top)) * scale());
     }
 }
 

@@ -77,7 +77,8 @@ TabStrip::Hit TabStrip::hitTest(int x, int y) const {
     const POINT point{x, y};
     const auto add = addRect();
     if (PtInRect(&add, point)) return {noTab, false, true};
-    if (!tabWidth_ || x < 0 || x >= width_) return {};
+    // The add-button column clips every tab, including its blank margins.
+    if (!tabWidth_ || x < 0 || x >= add.left) return {};
     const auto offset = x + offset_ - px(6);
     if (offset < 0) return {};
     const auto index = static_cast<std::size_t>(offset / tabWidth_);

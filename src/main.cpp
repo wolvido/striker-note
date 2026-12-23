@@ -383,7 +383,7 @@ public:
         for (auto font : {oldUi, oldHeading, oldEditor, oldTitle}) if (font) DeleteObject(font);
     }
 
-    struct Workspace {
+    struct WorkspaceBounds {
         RECT area{};
         UINT dpi{};
         int sidebar{};
@@ -394,7 +394,7 @@ public:
         int px(int dip) const { return MulDiv(dip, dpi, 96); }
     };
 
-    Workspace workspace() const {
+    WorkspaceBounds workspace() const {
         RECT area{};
         GetClientRect(window, &area);
         const auto dpi = GetDpiForWindow(window);
@@ -406,7 +406,7 @@ public:
                 std::max(1, MulDiv(1, dpi, 96))};
     }
 
-    RECT findBounds(const Workspace& view) const {
+    RECT findBounds(const WorkspaceBounds& view) const {
         const int right = view.area.right - view.px(EditorView::sideInset);
         const int left = std::max(view.sidebar + view.line + view.px(12), right - view.px(370));
         const int top = view.toolbar + view.line;
@@ -544,9 +544,6 @@ public:
         if (!previousSidebar) searchPanel.fit();
         if (damage) {
             RedrawWindow(window, nullptr, damage, RDW_INVALIDATE | RDW_ALLCHILDREN);
-            // Complete the lightweight tab-strip paint before the editor lays
-            // out the note for the new width.
-            UpdateWindow(tabStrip.window());
             DeleteObject(damage);
         } else {
             RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -661,7 +658,15 @@ public:
         }
     }
 
+    EditorView* pendingLayout() {
+        if (auto* excerpt = searchPanel.pendingLayout()) return excerpt;
+        if (!current() || settingsSelected() || draggingSidebar || wheel.active() || IsIconic(window))
+            return nullptr;
+        return current()->view.hasLayoutWork() ? &current()->view : nullptr;
+    }
+
     void stepFrame() {
+        bool resized = false;
         if (pendingSidebarWidth) {
             const auto width = *pendingSidebarWidth;
             pendingSidebarWidth.reset();
@@ -669,6 +674,7 @@ public:
                 const auto previousSidebar = workspace().sidebar;
                 sidebarWidth = width;
                 layout(previousSidebar);
+                resized = true;
             }
         }
         const auto now = SidebarLayout::Clock::now();
@@ -680,10 +686,15 @@ public:
             wheel.advanceView(offset, now);
             current()->view.setOffset(offset);
         }
-        // All motion is sampled before any surface presents this frame.
+        // Finish the geometry for this sample before flushing dirty surfaces.
+        if ((resized || drawEditor) && current() && !settingsSelected()) {
+            current()->view.ensureLayout();
+            syncScrollbars();
+        }
         if (drawTree) InvalidateRect(treeSurface, nullptr, FALSE);
-        if (drawTree) UpdateWindow(treeSurface);
-        if (drawEditor) UpdateWindow(editorView());
+        if (resized || drawEditor)
+            RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+        else if (drawTree) UpdateWindow(treeSurface);
         stopFrameClockIfIdle();
     }
 
@@ -2183,9 +2194,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         // Populate large folders in idle slices. Pending input, paint and
         // the next animation deadline all take priority over more inserts.
         const auto ready = MsgWaitForMultipleObjectsEx(app.frameClock ? 1 : 0, &app.frameClock,
-            app.hierarchy.busy() ? 0 : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            app.hierarchy.busy() || app.pendingLayout() ? 0 : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (ready == WAIT_TIMEOUT) {
-            app.insertDirectory();
+            if (app.hierarchy.busy()) app.insertDirectory();
+            else if (auto* editor = app.pendingLayout()) editor->layoutSlice();
             continue;
         }
         if (ready == WAIT_FAILED) {

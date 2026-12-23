@@ -10,6 +10,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -33,6 +34,8 @@ public:
     void setOffset(double value);
     double offset() const { return offset_; }
     void ensureLayout();
+    bool hasLayoutWork() const { return nextPending_ < lines_.size() && !viewportPixels_; }
+    void layoutSlice();
     std::wstring_view snapshot();
     struct Selection { long anchor{}, caret{}; };
     Selection saveSelection() const;
@@ -41,9 +44,18 @@ public:
     bool shortcut(const MSG& message);
 
 private:
+    friend struct EditorLayoutTest;
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT message(UINT message, WPARAM wParam, LPARAM lParam);
     using TextLayout = Microsoft::WRL::ComPtr<IDWriteTextLayout>;
+    // Only wrapped blocks need a separate copy of display inputs. Regular
+    // paragraphs can compare their source slices directly across revisions.
+    struct BlockMetrics {
+        MarkdownBlock::Kind kind;
+        bool title, foldable;
+        std::wstring text;
+        std::vector<BlockText::Run> runs;
+    };
     struct Line {
         long start;
         long end;
@@ -54,6 +66,9 @@ private:
         int heading = 0;
         std::optional<std::size_t> paragraph;
         std::optional<BlockText> formatted{};
+        float height = lineHeight;
+        bool pending = false;
+        std::unique_ptr<BlockMetrics> metrics{};
     };
     struct Cell {
         TextLayout layout;
@@ -74,8 +89,15 @@ private:
     bool rowNeedsMeasurement(const Line& line) const;
     float compactFenceHeight(const Line& line) const;
     float measureRow(const std::vector<Cell>& cells) const;
-    void reflowWidth(bool visibleOnly);
-    bool visibleWidthLayoutIsStale() const;
+    void prepareRows(std::vector<Line> previous, std::wstring_view oldText,
+                     long oldReveal, bool widthChanged);
+    bool canReuse(const Line& line, const Line& old, std::wstring_view oldText, long oldReveal) const;
+    void measure(std::size_t index);
+    void positionRows(std::size_t first);
+    void measureViewport();
+    bool measureBand(std::size_t start, bool backwards, float extent);
+    void restoreViewport(std::size_t anchor, float inset, bool bottom);
+    bool atBottom() const;
     const std::vector<Cell>& lineLayout(std::size_t index);
     std::vector<Cell> layoutCells(Line& line) const;
     Cell layoutCell(const BlockText& text, float left, float width, int heading,
@@ -152,9 +174,7 @@ private:
     bool needsText_ = true;
     bool needsLayout_ = true;
     bool needsSelection_ = false;
-    bool partialWidthLayout_ = false;
-    std::size_t measuredFirst_ = 0;
-    std::size_t measuredEnd_ = 0;
+    std::size_t nextPending_ = 0;
     bool live_ = false;
     bool dragging_ = false;
     bool caretOn_ = true;

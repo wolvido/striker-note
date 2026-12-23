@@ -13,6 +13,9 @@ public:
     void show();
     void hide();
     bool visible() const;
+    EditorView* pendingLayout() {
+        return wide_ && visible() && !hits_.empty() && excerpt_.hasLayoutWork() ? &excerpt_ : nullptr;
+    }
     void fit();
     void setHits(std::vector<SearchHit> hits, const wchar_t* empty);
     bool keyboard(const MSG& message);

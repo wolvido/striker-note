@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StrikerNote VERSION 0.14.1 LANGUAGES CXX RC)
+project(StrikerNote VERSION 0.15.0 LANGUAGES CXX RC)
 
 include(FetchContent)
 if(POLICY CMP0135)
@@ -70,6 +70,9 @@ if(BUILD_TESTING)
   striker_test(SidebarLayout tests/sidebar_layout_test.cpp)
   striker_test(Preview tests/preview_test.cpp)
   striker_test(Document tests/document_test.cpp)
+  striker_test(EditorLayout tests/editor_layout_test.cpp)
+  target_sources(EditorLayoutTests PRIVATE src/editor_view.cpp src/editor_preview.cpp src/ui.cpp)
+  target_link_libraries(EditorLayoutTests PRIVATE gdi32 imm32 d2d1 dwrite)
   add_test(NAME Workspace COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/workspace_test.py" "$<TARGET_FILE:StrikerNote>")
   set_tests_properties(Workspace PROPERTIES TIMEOUT 90)
