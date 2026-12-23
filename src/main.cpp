@@ -82,6 +82,7 @@ constexpr UINT scrollLayoutMessage = WM_APP + 5;
 constexpr UINT searchMessage = WM_APP + 6;
 constexpr UINT updateMessage = WM_APP + 7;
 constexpr UINT directoryMessage = WM_APP + 8;
+constexpr UINT savedMessage = WM_APP + 9;
 constexpr ULONG_PTR openPathRequest = 1;
 constexpr DWORD launchPathLimit = 32768;
 
@@ -152,8 +153,6 @@ void setSetting(const wchar_t* name, const std::wstring& value) {
                     static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
 }
 
-LRESULT CALLBACK editorProc(HWND editor, UINT message, WPARAM wParam, LPARAM lParam,
-                            UINT_PTR, DWORD_PTR data);
 LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lParam,
                           UINT_PTR, DWORD_PTR data);
 LRESULT CALLBACK titleProc(HWND title, UINT message, WPARAM wParam, LPARAM lParam,
@@ -192,6 +191,7 @@ public:
     VaultTree hierarchy;
     std::optional<WikiTarget> waitingLink;
     Workspace documents;
+    bool confirmingDiscard = false;
     Document* current() const { return documents.current(); }
     bool settingsOpen() const { return documents.settingsOpen(); }
     bool settingsSelected() const { return documents.settingsSelected(); }
@@ -236,7 +236,6 @@ public:
         }
     }
 
-    HWND editor() const { return current() ? current()->editor : nullptr; }
     HWND editorView() const { return current() ? current()->view.window() : nullptr; }
 
     const fs::path& note() const {
@@ -336,22 +335,17 @@ public:
     }
 
     bool createEditor(Document& doc) {
-        doc.editor = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | ES_MULTILINE |
-                                    ES_AUTOVSCROLL | ES_WANTRETURN,
-                                    0, 0, 800, 600, window, nullptr, instance, nullptr);
-        if (!doc.editor ||
-            !SetWindowSubclass(doc.editor, editorProc, 1, reinterpret_cast<DWORD_PTR>(&doc)))
-            return false;
-        RevokeDragDrop(doc.editor);
-        SendMessageW(doc.editor, EM_EXLIMITTEXT, 0, std::numeric_limits<int>::max() - 1);
-        SendMessageW(doc.editor, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_SELCHANGE);
-        if (!doc.view.attach(window, doc.editor, instance, doc.preview,
-                [this, &doc](WPARAM input) { return current() == &doc && scrollWheel(input); },
-                [this, &doc] { if (current() == &doc) stopWheel(); },
-                [this, &doc](long position) { return current() == &doc && followAt(position); },
-                [this, &doc] { if (current() == &doc) queueScrollbars(); }))
-            return false;
-        return true;
+        return doc.view.attach(window, instance, doc.preview,
+            [this, &doc](WPARAM input) { return current() == &doc && scrollWheel(input); },
+            [this, &doc] { if (current() == &doc) stopWheel(); },
+            [this, &doc](long position) { return current() == &doc && followAt(position); },
+            [this, &doc] { if (current() == &doc) queueScrollbars(); },
+            [this, &doc] {
+                doc.session.edited(GetTickCount64());
+                scheduleAutosave();
+                if (current() == &doc) refreshFind(false);
+                update();
+            }, [&doc] { return doc.dirty(); });
     }
 
     void setFonts() {
@@ -1117,17 +1111,7 @@ public:
                 SendMessageW(doc.view.window(),
                              EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
             }
-            doc.settingText = true;
-            const BOOL loaded = SetWindowTextW(doc.editor, text.c_str());
-            doc.settingText = false;
-            if (!loaded) {
-                showError(L"The editor could not display this note.");
-                return false;
-            }
-            SendMessageW(doc.editor, EM_SETMODIFY, FALSE, 0);
-            SendMessageW(doc.editor, EM_EMPTYUNDOBUFFER, 0, 0);
-            doc.view.textChanged();
-            doc.preview.reset();
+            doc.view.load(text);
             if (preserveSelection) {
                 doc.view.restoreSelection(selection);
                 SendMessageW(doc.view.window(),
@@ -1144,6 +1128,7 @@ public:
 
     void scheduleAutosave() {
         KillTimer(window, autosaveTimer);
+        if (confirmingDiscard) return;
         std::optional<DocumentSession::Tick> next;
         for (const auto& doc : tabs()) {
             const auto due = doc->session.due();
@@ -1155,16 +1140,25 @@ public:
         }
     }
 
-    void flush(Document& doc) {
-        const auto result = doc.session.flush(doc.path(), GetTickCount64(),
-                                              [&] { return richEditText(doc.editor, true); });
-        if (result == DocumentSession::Outcome::written) searchIndex.changed(doc.path());
-        if (!doc.dirty()) SendMessageW(doc.editor, EM_SETMODIFY, FALSE, 0);
+    void requestSave(Document& doc) {
+        doc.session.startSave(doc.path(), doc.view.content(), window, savedMessage);
     }
 
-    bool save(Document& doc) {
+    bool finishSave(Document& doc, bool wait) {
+        const auto result = doc.session.finishSave(GetTickCount64(), wait);
+        if (result == DocumentSession::Outcome::written) searchIndex.changed(doc.path());
+        return result.has_value();
+    }
+
+    // Renames and closing a tab require a definitive result before changing
+    // file identity or releasing the editor. Workers never wait on the UI.
+    bool saveBeforeTransition(Document& doc) {
         if (!doc.dirty()) return true;
-        flush(doc);
+        finishSave(doc, true);
+        if (doc.dirty()) {
+            requestSave(doc);
+            finishSave(doc, true);
+        }
         scheduleAutosave();
         update();
         return !doc.dirty();
@@ -1172,27 +1166,28 @@ public:
 
     void autosave() {
         const auto now = GetTickCount64();
-        bool attempted = false;
-        const bool gesture = wheel.active() || sidebar.active() || draggingSidebar;
+        bool changed = false;
         for (const auto& doc : tabs()) {
-            if (gesture) doc->session.deferForGesture(now);
+            if (finishSave(*doc, false)) changed = true;
             const auto due = doc->session.due();
-            if (due && *due <= now) {
-                flush(*doc);
-                attempted = true;
+            if (!confirmingDiscard && due && *due <= now) {
+                requestSave(*doc);
+                changed = true;
             }
         }
         scheduleAutosave();
-        if (attempted) update();
+        if (changed) update();
     }
 
     bool confirmClose(Document& doc) {
-        if (save(doc)) return true;
+        if (saveBeforeTransition(doc)) return true;
         const auto question = doc.path().filename().wstring() + L"\n\n" + doc.session.error() +
                               L"\n\nDiscard the unsaved edits?";
         KillTimer(window, autosaveTimer);
+        confirmingDiscard = true;
         const int answer = MessageBoxW(window, question.c_str(), L"Striker Note",
                                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+        confirmingDiscard = false;
         scheduleAutosave();
         return answer == IDYES;
     }
@@ -1206,7 +1201,7 @@ public:
 
     void refresh() {
         catalog.poll();
-        if (!current() || current()->view.composing()) return;
+        if (!current() || current()->view.composing() || current()->session.saving()) return;
         const auto disk = fileStamp(note());
         if (disk == current()->session.stamp()) return;
         if (dirty() || !disk) {
@@ -1264,7 +1259,7 @@ public:
         std::vector<SearchDraft> drafts;
         try {
             for (const auto& doc : tabs())
-                if (doc->dirty()) drafts.push_back({doc->path(), richEditText(doc->editor, false)});
+                if (doc->dirty()) drafts.push_back({doc->path(), doc->view.content()});
         } catch (const std::runtime_error&) {
             searchPanel.setHits({}, L"Could not read the open note for search.");
             return;
@@ -1430,7 +1425,7 @@ public:
             update();
             return false;
         };
-        if (current()->dirty() && !save(*current())) {
+        if (current()->dirty() && !saveBeforeTransition(*current())) {
             if (!retainDraft) resetTitle();
             return false;
         }
@@ -1807,16 +1802,6 @@ public:
     }
 };
 
-LRESULT CALLBACK editorProc(HWND editor, UINT message, WPARAM wParam, LPARAM lParam,
-                            UINT_PTR, DWORD_PTR data) {
-    auto& doc = *reinterpret_cast<Document*>(data);
-    if (message == WM_NCDESTROY) {
-        doc.editor = nullptr;
-        RemoveWindowSubclass(editor, editorProc, 1);
-    }
-    return DefSubclassProc(editor, message, wParam, lParam);
-}
-
 LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lParam,
                           UINT_PTR, DWORD_PTR data) {
     auto& app = *reinterpret_cast<App*>(data);
@@ -1970,7 +1955,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 app->update();
             }
             else if (LOWORD(wParam) == saveId && !app->settingsSelected() && app->current()) {
-                if (app->commitTitle(true)) app->save(*app->current());
+                if (app->commitTitle(true) && app->dirty()) {
+                    app->requestSave(*app->current());
+                    app->scheduleAutosave();
+                    app->update();
+                }
             }
             else if (LOWORD(wParam) == previewId && !app->settingsSelected()) app->togglePreview();
             else if (LOWORD(wParam) == backId) app->goBack();
@@ -1993,22 +1982,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
             else if (LOWORD(wParam) == nextTabId || LOWORD(wParam) == prevTabId)
                 app->cycleTab(LOWORD(wParam) == prevTabId);
-            else if (app->current() && reinterpret_cast<HWND>(lParam) == app->editor() &&
-                     HIWORD(wParam) == EN_CHANGE && !app->current()->settingText) {
-                app->current()->view.textChanged();
-                app->current()->session.edited(GetTickCount64());
-                app->scheduleAutosave();
-                app->refreshFind(false);
-                app->update();
-            }
             return 0;
         case WM_NOTIFY: {
             const auto* notification = reinterpret_cast<const NMHDR*>(lParam);
-            if (app->current() && notification->hwndFrom == app->editor() &&
-                notification->code == EN_SELCHANGE && !app->current()->settingText) {
-                app->current()->view.selectionChanged();
-                return 0;
-            }
             if (notification->hwndFrom != app->tree) break;
             if (notification->code == TVN_DELETEITEMW) {
                 const auto& old = reinterpret_cast<const NMTREEVIEWW*>(lParam)->itemOld;
@@ -2031,6 +2007,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             else if (wParam == updateTimer) app->checkUpdates(false);
             else if (wParam == updateProgressTimer)
                 SendMessageW(app->updateProgress, PBM_SETPOS, app->updater.progress.load(), 0);
+            return 0;
+        case savedMessage:
+            app->autosave();
             return 0;
         case directoryMessage:
             app->acceptCatalog();
@@ -2122,12 +2101,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(com)) return 1;
-    const HMODULE richEdit = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS};
-    if (!richEdit || !InitCommonControlsEx(&controls)) {
+    if (!InitCommonControlsEx(&controls)) {
         MessageBoxW(nullptr, L"Could not start the Windows editing controls.",
                     L"Striker Note", MB_OK | MB_ICONERROR);
-        if (richEdit) FreeLibrary(richEdit);
         CoUninitialize();
         return 1;
     }
@@ -2150,7 +2127,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                                        nullptr, nullptr, instance, &app);
     if (!window || !SetPropW(window, name.c_str(), reinterpret_cast<HANDLE>(1))) {
         if (window) DestroyWindow(window);
-        FreeLibrary(richEdit);
         CoUninitialize();
         return 1;
     }
@@ -2224,7 +2200,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
     }
     DestroyAcceleratorTable(accelerator);
-    FreeLibrary(richEdit);
     CoUninitialize();
     return static_cast<int>(message.wParam);
 }

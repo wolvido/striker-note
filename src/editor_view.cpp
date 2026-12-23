@@ -16,26 +16,8 @@
 
 using Microsoft::WRL::ComPtr;
 
-std::wstring richEditText(HWND editor, bool useCrLf) {
-    GETTEXTLENGTHEX measure{GTL_NUMCHARS | GTL_PRECISE | (useCrLf ? GTL_USECRLF : 0u), 1200};
-    const auto length = SendMessageW(editor, EM_GETTEXTLENGTHEX,
-                                     reinterpret_cast<WPARAM>(&measure), 0);
-    if (length < 0 || length >= std::numeric_limits<int>::max() - 1)
-        throw std::runtime_error("Could not read the editor.");
-    std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
-    GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)),
-                  static_cast<DWORD>(useCrLf ? GT_USECRLF : GT_DEFAULT), 1200, nullptr, nullptr};
-    const auto copied = SendMessageW(editor, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get),
-                                     reinterpret_cast<LPARAM>(text.data()));
-    if (copied != length) throw std::runtime_error("Could not read the full editor text.");
-    text.resize(static_cast<std::size_t>(copied));
-    return text;
-}
-
 std::wstring_view EditorView::snapshot() {
-    ensureLayout();
-    if (needsText_) throw std::runtime_error("Could not read the editor.");
-    return text_;
+    return *content();
 }
 
 namespace {
@@ -49,10 +31,12 @@ D2D1_COLOR_F color(COLORREF value) {
 }
 }
 
-bool EditorView::attach(HWND parent, HWND buffer, HINSTANCE instance, MarkdownPreview& preview,
+bool EditorView::attach(HWND parent, HINSTANCE instance, MarkdownPreview& preview,
                         std::function<bool(WPARAM)> wheel, std::function<void()> interrupt,
-                        std::function<bool(long)> follow, std::function<void()> rail) {
-    buffer_ = buffer;
+                        std::function<bool(long)> follow, std::function<void()> rail,
+                        std::function<void()> edited, std::function<bool()> dirty) {
+    dirty_ = std::move(dirty);
+    edited_ = std::move(edited);
     preview_ = &preview;
     wheel_ = std::move(wheel);
     interrupt_ = std::move(interrupt);
@@ -88,7 +72,11 @@ EditorView::~EditorView() {
     if (window_) DestroyWindow(window_);
 }
 
-void EditorView::textChanged() {
+void EditorView::load(std::wstring_view source) {
+    buffer_.load(source);
+    preview_->reset();
+    highSurrogate_ = 0;
+    preferredX_ = -1;
     needsText_ = true;
     if (window_) InvalidateRect(window_, nullptr, FALSE);
 }
@@ -129,18 +117,15 @@ void EditorView::ensureLayout() {
         return;
     }
 
-    std::wstring previousText;
+    const auto previousSnapshot = rendered_;
+    const auto previousText = text_;
     const bool changed = needsText_;
     if (changed) {
-        try {
-            auto updated = richEditText(buffer_, false);
-            previousText = std::exchange(text_, std::move(updated));
-        } catch (const std::runtime_error&) {
-            return;
-        }
+        rendered_ = content();
+        text_ = *rendered_;
     }
     const auto oldReveal = revealed_;
-    if (live_ && (changed || needsLayout_)) preview_->update(text_);
+    if (live_ && (changed || needsLayout_)) preview_->updateSnapshot(rendered_);
     revealed_ = live_ ? preview_->reveal(selection()) : MarkdownPreview::Reveal{};
     const bool rebuild = changed || needsLayout_ || oldReveal != revealed_;
     needsText_ = needsLayout_ = needsSelection_ = false;
@@ -172,7 +157,7 @@ void EditorView::ensureLayout() {
             }
         }
     }
-    prepareRows(std::move(previous), changed ? previousText : text_, oldReveal.line, widthChanged);
+    prepareRows(std::move(previous), previousText, oldReveal.line, widthChanged);
     restoreViewport(lineFor(anchor), inset, bottom);
     measureViewport();
 }
@@ -362,7 +347,7 @@ EditorView::Caret EditorView::caretAt(long position) {
     if (!cells.empty()) {
         auto cell = std::ranges::find_if(cells, [position](const auto& value) {
             return !value.content || (!value.content->sourcePositions.empty() &&
-                   position <= value.content->sourcePositions.back() + 1);
+                   position <= value.content->sourceStart + value.content->sourcePositions.back() + 1);
         });
         if (cell == cells.end()) --cell;
         const auto length = cell->content ? cell->content->text.size() :
@@ -377,14 +362,12 @@ EditorView::Caret EditorView::caretAt(long position) {
 }
 
 CHARRANGE EditorView::selection() const {
-    CHARRANGE range{};
-    SendMessageW(buffer_, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&range));
-    return range;
+    const auto selected = buffer_.selection();
+    return {selected.start(), selected.end()};
 }
 
 EditorView::Selection EditorView::saveSelection() const {
-    const auto range = selection();
-    return reversed_ ? Selection{range.cpMax, range.cpMin} : Selection{range.cpMin, range.cpMax};
+    return buffer_.selection();
 }
 
 void EditorView::restoreSelection(Selection saved) {
@@ -397,8 +380,9 @@ long EditorView::caretPosition() const {
 }
 
 void EditorView::select(long anchor, long position) {
-    reversed_ = position >= 0 && anchor > position;
-    SendMessageW(buffer_, EM_SETSEL, static_cast<WPARAM>(anchor), position);
+    if (anchor < 0) position = anchor = buffer_.selection().end();
+    if (position < 0) position = buffer_.size();
+    buffer_.select({anchor, position});
     selectionChanged();
 }
 
@@ -583,16 +567,103 @@ bool EditorView::shortcut(const MSG& message) {
     return true;
 }
 
-LRESULT EditorView::input(UINT message, WPARAM wParam, LPARAM lParam) {
-    interrupt_();
-    const auto before = selection();
-    const auto result = SendMessageW(buffer_, message, wParam, lParam);
-    const auto after = selection();
-    if (before.cpMin != after.cpMin || before.cpMax != after.cpMax)
-        reversed_ = after.cpMin != after.cpMax && after.cpMax == before.cpMax;
+bool EditorView::updateLine(Selection replaced) {
+    if (needsLayout_ || needsText_ || lines_.empty()) return false;
+    const auto index = lineFor(replaced.start());
+    auto& row = lines_[index];
+    if (row.block != std::wstring::npos || row.start > replaced.start() ||
+        replaced.end() > row.end) return false;
+
+    const auto next = content();
+    const auto delta = buffer_.size() - static_cast<long>(text_.size());
+    const auto end = row.end + delta;
+    if (selection().cpMin < row.start || selection().cpMax > end) return false;
+    const auto inserted = replaced.end() - replaced.start() + delta;
+    if (std::wstring_view(*next).substr(replaced.start(), inserted).find(L'\r') != text_.npos)
+        return false;
+    std::optional<std::size_t> paragraph;
+    if (live_) {
+        // Moving out of an editing row or block also changes its presentation.
+        if (revealed_.firstBlock != std::wstring::npos ||
+            (revealed_.line >= 0 && revealed_.line != row.start)) return false;
+        paragraph = preview_->updateLine(next, row.start, end);
+        if (!paragraph) return false;
+        revealed_ = preview_->reveal(selection());
+    }
+
+    rendered_ = next;
+    text_ = *rendered_;
+    // No row moved in the vector. Keep DirectWrite layouts and wrap heights
+    // for all other rows. Their character maps are relative to the row/cell.
+    layouts_.erase(index);
+    row.end = end;
+    row.formatted.reset();
+    row.heading = 0;
+    row.paragraph.reset();
+    if (paragraph) describeParagraph(row, *paragraph);
+    if (delta) {
+        for (auto i = index + 1; i < lines_.size(); ++i) {
+            auto& later = lines_[i];
+            later.start += delta;
+            later.end += delta;
+            if (later.formatted) later.formatted->sourceStart += delta;
+        }
+    }
+    const auto height = row.height;
+    row.pending = rowNeedsMeasurement(row);
+    if (row.pending) measure(index);
+    else {
+        row.height = lineHeight;
+        while (nextPending_ < lines_.size() && !lines_[nextPending_].pending) ++nextPending_;
+    }
+    if (height != row.height) {
+        positionRows(index);
+        updateRail();
+        setOffset(offset_);
+    }
+    return true;
+}
+
+void EditorView::edited(Selection replaced) {
     preferredX_ = -1;
+    needsText_ = !updateLine(replaced);
+    selectionChanged();
+    edited_();
     revealCaret();
-    return result;
+}
+
+void EditorView::replace(std::wstring_view text, TextBuffer::Action action, long caretAfter) {
+    if (!edited_) return;
+    interrupt_();
+    const auto range = saveSelection();
+    if (buffer_.replace(range, text, action, caretAfter)) edited(range);
+}
+
+void EditorView::erase(bool forward, bool word) {
+    if (!edited_) return;
+    interrupt_();
+    auto range = saveSelection();
+    auto action = TextBuffer::Action::single;
+    if (range.anchor == range.caret) {
+        range.caret = buffer_.adjacent(range.anchor, forward, word);
+        if (!word) action = forward ? TextBuffer::Action::forwardDelete : TextBuffer::Action::backspace;
+    }
+    if (buffer_.replace(range, {}, action)) edited(range);
+}
+
+void EditorView::paste() {
+    if (!edited_ || !OpenClipboard(window_)) return;
+    std::wstring text;
+    if (const auto handle = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto* data = static_cast<const wchar_t*>(GlobalLock(handle))) {
+            const auto capacity = GlobalSize(handle) / sizeof(wchar_t);
+            const auto end = std::find(data, data + capacity, L'\0');
+            if (end != data + capacity) text.assign(data, end);
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    if (!text.empty()) replace(text);
 }
 
 bool EditorView::typeBacktick() {
@@ -627,14 +698,11 @@ bool EditorView::typeBacktick() {
              (std::iswalnum(doc[position]) || doc[position] == L'_'))) return false;
         replacement = L"``";
     }
-    interrupt_();
-    SendMessageW(buffer_, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(replacement.c_str()));
-    select(caret, caret);
-    revealCaret();
+    replace(replacement, TextBuffer::Action::single, caret);
     return true;
 }
 
-void EditorView::keyboard(WPARAM key, LPARAM flags) {
+void EditorView::keyboard(WPARAM key, LPARAM) {
     interrupt_();
     ensureLayout();
     const bool control = GetKeyState(VK_CONTROL) < 0;
@@ -669,7 +737,27 @@ void EditorView::keyboard(WPARAM key, LPARAM flags) {
         revealCaret();
         return;
     }
-    input(WM_KEYDOWN, key, flags);
+    if (control && key == 'A') {
+        select(0, buffer_.size());
+        return;
+    }
+    if (key == VK_DELETE || (key == VK_BACK && control)) {
+        erase(key == VK_DELETE, control);
+        return;
+    }
+    const auto range = saveSelection();
+    long next;
+    if (key == VK_LEFT || key == VK_RIGHT) {
+        const bool forward = key == VK_RIGHT;
+        if (!shift && !control && range.start() != range.end())
+            next = forward ? range.end() : range.start();
+        else next = buffer_.adjacent(range.caret, forward, control);
+    } else if (control && (key == VK_HOME || key == VK_END)) {
+        next = key == VK_HOME ? 0 : buffer_.size();
+    } else return;
+    preferredX_ = -1;
+    select(shift ? range.anchor : next, next);
+    revealCaret();
 }
 
 void EditorView::pointer(LPARAM position, bool extend, bool word) {
@@ -678,12 +766,8 @@ void EditorView::pointer(LPARAM position, bool extend, bool word) {
     const auto y = GET_Y_LPARAM(position) / scale() - topInset + static_cast<float>(offset_ / scale());
     const auto next = hit(x, y);
     if (word) {
-        auto first = next;
-        auto last = next;
-        const auto isWord = [](wchar_t ch) { return std::iswalnum(ch) || ch == L'_'; };
-        while (first > 0 && isWord(text_[first - 1])) --first;
-        while (last < static_cast<long>(text_.size()) && isWord(text_[last])) ++last;
-        select(first, last);
+        const auto range = buffer_.wordAt(next);
+        select(range.anchor, range.caret);
     } else {
         select(extend ? saveSelection().anchor : next, next);
     }
@@ -693,11 +777,11 @@ void EditorView::pointer(LPARAM position, bool extend, bool word) {
 void EditorView::contextMenu(LPARAM position) {
     const auto range = selection();
     const bool selected = range.cpMin != range.cpMax;
-    const bool editable = !(GetWindowLongPtrW(buffer_, GWL_STYLE) & ES_READONLY);
+    const bool editable = static_cast<bool>(edited_);
     const auto menu = CreatePopupMenu();
     if (!menu) return;
-    AppendMenuW(menu, MF_STRING | (SendMessageW(buffer_, EM_CANUNDO, 0, 0) ? 0 : MF_GRAYED), EM_UNDO, L"Undo\tCtrl+Z");
-    AppendMenuW(menu, MF_STRING | (SendMessageW(buffer_, EM_CANREDO, 0, 0) ? 0 : MF_GRAYED), EM_REDO, L"Redo\tCtrl+Y");
+    AppendMenuW(menu, MF_STRING | (buffer_.canUndo() ? 0 : MF_GRAYED), EM_UNDO, L"Undo\tCtrl+Z");
+    AppendMenuW(menu, MF_STRING | (buffer_.canRedo() ? 0 : MF_GRAYED), EM_REDO, L"Redo\tCtrl+Y");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (editable && selected ? 0 : MF_GRAYED), WM_CUT, L"Cut");
     AppendMenuW(menu, MF_STRING | (selected ? 0 : MF_GRAYED), WM_COPY, L"Copy");
@@ -762,7 +846,7 @@ bool EditorView::commitComposition() {
     }
     ImmReleaseContext(window_, context);
     if (result.empty()) return false;
-    input(EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(result.c_str()));
+    replace(result);
     return true;
 }
 
@@ -796,16 +880,25 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
         case WM_ERASEBKGND: return 1;
         case WM_NCPAINT: return 0; // ScrollRail draws the scroll area.
         case WM_GETDLGCODE: return DLGC_WANTCHARS | DLGC_WANTARROWS | DLGC_WANTTAB;
-        case WM_GETFONT: return SendMessageW(buffer_, WM_GETFONT, 0, 0);
-        case WM_GETTEXTLENGTH:
-        case WM_GETTEXT:
+        case WM_GETTEXTLENGTH: return buffer_.size();
+        case WM_GETTEXT: {
+            if (!wParam || !lParam) return 0;
+            const auto text = content();
+            const auto copied = text->copy(reinterpret_cast<wchar_t*>(lParam), wParam - 1);
+            reinterpret_cast<wchar_t*>(lParam)[copied] = 0;
+            return static_cast<LRESULT>(copied);
+        }
         case WM_SETTEXT:
-        case EM_SETMODIFY:
-        case EM_GETMODIFY:
+            if (!edited_) return FALSE;
+            select(0, buffer_.size());
+            replace(lParam ? reinterpret_cast<const wchar_t*>(lParam) : L"");
+            return TRUE;
+        case EM_GETMODIFY: return dirty_ && dirty_();
+        case EM_CANREDO: return buffer_.canRedo();
+        case EM_CANUNDO: return buffer_.canUndo();
         case EM_EXGETSEL:
-        case EM_CANREDO:
-        case EM_CANUNDO:
-            return SendMessageW(buffer_, event, wParam, lParam);
+            if (auto* range = reinterpret_cast<CHARRANGE*>(lParam)) *range = selection();
+            return 0;
         case EM_EXSETSEL:
             if (const auto* range = reinterpret_cast<const CHARRANGE*>(lParam))
                 restoreSelection({range->cpMin, range->cpMax});
@@ -853,6 +946,8 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
         }
         case WM_KILLFOCUS:
             composing_ = false;
+            highSurrogate_ = 0;
+            buffer_.breakGroup();
             interrupt_();
             KillTimer(window_, caretTimer);
             DestroyCaret();
@@ -875,23 +970,42 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         case WM_KEYDOWN: keyboard(wParam, lParam); return 0;
-        case WM_CHAR:
-            if (wParam == L'`' && typeBacktick()) return 0;
-            if ((wParam >= L' ' && wParam != 127) || wParam == L'\b' || wParam == L'\r' ||
-                wParam == L'\t') input(event, wParam, lParam);
+        case WM_CHAR: {
+            if (!edited_) return 0;
+            const auto ch = static_cast<wchar_t>(wParam);
+            const auto high = std::exchange(highSurrogate_, wchar_t{});
+            if (IS_HIGH_SURROGATE(ch)) {
+                highSurrogate_ = ch;
+            } else if (IS_LOW_SURROGATE(ch)) {
+                if (high) {
+                    const wchar_t pair[] = {high, ch};
+                    replace({pair, 2}, TextBuffer::Action::typing);
+                }
+            } else if (ch == L'\b') {
+                if (GetKeyState(VK_CONTROL) >= 0) erase(false, false);
+            } else if (ch == L'\r' || ch == L'\t') {
+                replace({&ch, 1});
+            } else if (ch >= L' ' && ch != 127 && !(ch == L'`' && typeBacktick())) {
+                replace({&ch, 1}, TextBuffer::Action::typing);
+            }
             return 0;
-        case WM_COPY:
+        }
+        case WM_COPY: copySelection(); return 0;
         case WM_CUT:
-            if (event == WM_CUT && (GetWindowLongPtrW(buffer_, GWL_STYLE) & ES_READONLY)) return 0;
-            if (copySelection() && event == WM_CUT)
-                input(EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
+            if (edited_ && copySelection()) replace({});
             return 0;
-        case WM_PASTE: return input(EM_PASTESPECIAL, CF_UNICODETEXT, 0);
-        case WM_UNDO: return input(EM_UNDO, 0, 0);
+        case WM_CLEAR: replace({}); return 0;
+        case WM_PASTE: paste(); return 0;
+        case WM_UNDO:
         case EM_UNDO:
         case EM_REDO:
-        case WM_CLEAR:
-            return input(event, wParam, lParam);
+            if (!edited_) return FALSE;
+            interrupt_();
+            if (auto range = event == EM_REDO ? buffer_.redo() : buffer_.undo()) {
+                edited(*range);
+                return TRUE;
+            }
+            return FALSE;
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK: {
             SetFocus(window_);

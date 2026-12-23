@@ -19,15 +19,12 @@ class Document {
 public:
     explicit Document(const std::filesystem::path& path)
         : location_(std::make_shared<std::filesystem::path>(path.lexically_normal())) {}
-    ~Document() { if (editor) DestroyWindow(editor); }
     Document(const Document&) = delete;
     Document& operator=(const Document&) = delete;
 
-    HWND editor{};
     DocumentSession session;
     MarkdownPreview preview;
     EditorView view;
-    bool settingText = false;
 
     bool dirty() const { return session.dirty(); }
     const std::filesystem::path& path() const { return *location_; }

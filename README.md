@@ -1,6 +1,6 @@
 # Striker Note
 
-Striker Note is a native Windows Markdown editor for local vaults. Its Win32 editor uses DirectWrite for text layout and Direct2D for drawing. A hidden Rich Edit control provides the text buffer and undo history.
+Striker Note is a native Windows Markdown editor for local vaults. Its Win32 editor uses DirectWrite for text layout and Direct2D for drawing. Each tab owns a native UTF-16 piece tree. Undo and redo retain up to 512 groups of edits through shared tree nodes. Live Preview and the editor share a read-only text snapshot. Ordinary single-line edits reparse the affected line, while structural changes such as new code fences trigger a full Markdown pass.
 
 [Download the latest Windows x64 installer](https://github.com/wolvido/striker-note/releases/latest/download/StrikerNoteSetup.exe)
 
@@ -13,7 +13,7 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 - Use **Ctrl+F** to find text in the current note. **Enter** and **Shift+Enter** cycle through matches, and **Esc** closes the search bar.
 - The sidebar button or **Ctrl+Shift+B** toggles the file list. Light is the default. Use the sun or moon button in the footer to switch themes. Striker remembers the selected theme and reopens the last active note on launch.
 - Drag the divider beside the file list to resize the sidebar. Striker remembers its width. The file tree and both editor modes use animated wheel scrolling when Windows animations are enabled.
-- Striker Note saves edits to the original UTF-8 file after a brief pause. **Ctrl+S** saves immediately. Switching tabs keeps pending saves and lock retries active. A red dot flags a tab with a save problem. Select it to see the reason.
+- Striker Note saves edits to the original UTF-8 file after a brief pause. **Ctrl+S** requests a background save immediately. Each note has one write in progress at most. You can keep typing during saves. Closing or renaming a note waits for the latest revision. Switching tabs keeps pending saves and lock retries active. A red dot flags a tab with a save problem. Select it to see the reason.
 - Edit the title above the note and press **Enter** to rename its Markdown file. **Esc** cancels the title edit. An open tab reserves its filename even if another app moves the file. Striker Note remembers the last vault and note in your Windows user settings.
 - Use **Ctrl+E** to switch between Live Preview and Source. Live Preview formats ATX headings, basic emphasis, and inline code. Move the caret onto a line to reveal its Markdown. Copy and save use the underlying Markdown.
 - In Live Preview, backticks display inline code. Use a fenced block with a language label such as `csharp`, `rust`, `go`, `sql`, `bash`, `yaml`, or `toml` for syntax highlighting. Common language names and file extensions work as labels. Unrecognized languages display as plain monospace code.
@@ -25,7 +25,9 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 
 The open note reloads when a disk edit is detected and the editor is clean. Saving compares the disk contents against the version originally opened. If they differ, the editor keeps your unsaved text and reports the conflict. Edit the same note in one app at a time because this check does not coordinate simultaneous writes across applications.
 
-The sidebar, search and wikilinks use one catalog of Markdown files. Striker watches for name changes and refreshes the catalog when you open search. Folders starting with a dot and Windows reparse points are excluded. A failed directory read keeps its last known listing.
+The sidebar, search and wikilinks use one catalog of Markdown files. Striker watches for name and content changes and refreshes the catalog when you open search. Folders starting with a dot and Windows reparse points are excluded. A failed directory read keeps its last known listing.
+
+Search builds a local SQLite index in `%LOCALAPPDATA%\Striker Note\Search` on first use of a vault. The cache contains **unencrypted copies of saved note text**, headings and paths. Unsaved drafts are searched in memory. On later launches Striker checks names, modification times and sizes and reindexes changes in the background. Edits that preserve both size and modification time can go undetected. To clear all search data or force a rebuild, close Striker and remove that Search folder. The original Markdown files stay in the vault. If local storage is unavailable, search runs without a persistent index.
 
 Wikilinks support display aliases, folder paths, and headings, including a heading in the current note. A bare filename checks the current note’s folder first. Use a folder path if multiple notes elsewhere share the name. Lookup runs on demand in the background. Missing links leave the current note open.
 

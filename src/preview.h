@@ -4,6 +4,7 @@
 #include <richedit.h>
 
 #include <optional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -21,6 +22,10 @@ public:
     explicit MarkdownPreview(bool syntaxHighlighting = true) : syntaxHighlighting_(syntaxHighlighting) {}
     void reset();
     void update(std::wstring_view source);
+    void updateSnapshot(std::shared_ptr<const std::wstring> text);
+    // Caller guarantees only this logical line changed. Return its index or
+    // decline if the edit may change the structure of adjacent Markdown.
+    std::optional<std::size_t> updateLine(std::shared_ptr<const std::wstring> text, long start, long end);
     std::optional<WikiTarget> wikiLinkAt(std::wstring_view source, long position) const;
     std::optional<long> headingPosition(std::wstring_view source, std::wstring_view heading) const;
     const std::vector<MarkdownBlock>& blocks() const { return blocks_; }
@@ -74,7 +79,7 @@ private:
     static std::size_t activeLine(const std::vector<Line>& lines, long start, long end);
 
     bool syntaxHighlighting_;
-    std::wstring text_;
+    std::shared_ptr<const std::wstring> text_ = std::make_shared<const std::wstring>();
     std::vector<Line> lines_;
     std::vector<MarkdownBlock> blocks_;
     std::unordered_map<std::wstring, bool> foldOverrides_;

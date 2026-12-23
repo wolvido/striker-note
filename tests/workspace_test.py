@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 EXE = Path(sys.argv.pop(1)).resolve()
 user = c.WinDLL("user32", use_last_error=True)
@@ -198,6 +199,32 @@ class Workspace(unittest.TestCase):
                     self.assertEqual(text(self.editor()).encode(), expected)
                     self.command(102)
 
+    def test_save_during_edit_rename_and_close(self):
+        original = b"large text for background saving\n" * 30000
+        self.a.write_bytes(original)
+        self.launch()
+        editor = self.editor()
+        send(editor, 177, 0, 0)
+        send(editor, 258, ord("a"), 1)
+        self.command(102)
+        send(editor, 258, ord("b"), 1)
+        self.command(102)
+        wait_for("newest revision", lambda: not send(editor, 0xB8, 0, 0))
+        self.assertEqual(self.a.read_bytes(), b"ab" + original)
+        send(editor, 258, ord("c"), 1)
+        self.command(102)
+        send(editor, 258, ord("d"), 1)
+        set_text(self.title, "Renamed")
+        send(self.title, 256, 13, 0)
+        renamed = self.root / "Renamed.md"
+        self.assertEqual(renamed.read_bytes(), b"abcd" + original)
+        send(editor, 258, ord("e"), 1)
+        self.command(102)
+        send(editor, 258, ord("f"), 1)
+        self.command(107)
+        self.assertFalse(self.a.exists())
+        self.assertEqual(renamed.read_bytes(), b"abcdef" + original)
+
     def test_rename_respects_other_open_document(self):
         self.two_tabs()
         self.b.rename(self.root / "Moved.md")
@@ -225,7 +252,7 @@ class Workspace(unittest.TestCase):
         send(self.editor(), 258, ord("!"), 1)
         self.a.write_bytes(b"external")
         self.command(102)
-        self.assertIn("changed on disk", text(self.feedback))
+        wait_for("external conflict", lambda: "changed on disk" in text(self.feedback))
         self.assertEqual(self.a.read_bytes(), b"external")
         with tempfile.TemporaryDirectory() as other:
             self.shell_open(other)
@@ -243,6 +270,7 @@ class Workspace(unittest.TestCase):
             self.assertEqual(self.a.read_bytes(), b"external")
         self.a.write_bytes(b"alpha")
         self.command(102)
+        wait_for("manual save completed", lambda: not send(self.editor(), 0xB8, 0, 0))
         self.assertEqual(self.a.read_bytes(), b"!alpha")
 
     def test_permanent_lock_and_manual_retry(self):
@@ -258,6 +286,7 @@ class Workspace(unittest.TestCase):
         finally:
             kernel.CloseHandle(handle)
         self.command(102)
+        wait_for("manual save completed", lambda: not send(self.editor(), 0xB8, 0, 0))
         self.assertEqual(self.a.read_bytes(), b"!alpha")
         self.assertFalse(text(self.feedback))
 
@@ -375,6 +404,36 @@ class Workspace(unittest.TestCase):
         self.assertEqual(text(editor), "")
         send(editor, 0x304, 0, 0)
         self.assertEqual(text(editor), "alpha")
+
+    def test_piece_tree_navigation_save_and_reopen(self):
+        original = b"\xef\xbb\xbffirst second\r\nlast\nend"
+        self.a.write_bytes(original)
+        self.launch()
+        editor = self.editor()
+        with self.keyboard(editor) as keys:
+            keys[0x11] = 0x80
+            self.assertTrue(user.SetKeyboardState(keys))
+            send(editor, 256, 0x27, 1)  # Ctrl+Right
+            keys[0x10] = 0x80
+            self.assertTrue(user.SetKeyboardState(keys))
+            send(editor, 256, 0x27, 1)  # Ctrl+Shift+Right
+        for unit in [0xD83D, 0xDE42, ord("e"), 0x301]:
+            send(editor, 258, unit, 1)
+        self.assertEqual(text(editor), "first \U0001f642e\u0301\rlast\rend")
+        send(editor, 258, 8, 1)
+        self.assertEqual(text(editor), "first \U0001f642\rlast\rend")
+        send(editor, 256, 0x25, 1)  # Left over surrogate pair
+        send(editor, 256, 0x2E, 1)  # Delete
+        self.assertEqual(text(editor), "first \rlast\rend")
+        send(editor, 0x304, 0, 0)
+        expected = original.replace(b"second", "\U0001f642".encode())
+        wait_for("autosave Unicode", lambda: not send(editor, 0xB8, 0, 0))
+        self.assertEqual(self.a.read_bytes(), expected)
+        self.command(107)
+        self.assertFalse(visible(editor))
+        self.shell_open(self.a)
+        wait_for("reopened note", lambda: text(self.title) == "A")
+        self.assertEqual(text(self.editor()), "first \U0001f642\rlast\rend")
 
     def test_composition_defers_external_reload(self):
         self.launch()
@@ -497,6 +556,95 @@ class Workspace(unittest.TestCase):
             wait_for("new note", lambda: text(self.title) == "New")
             self.assertEqual(text(self.editor()), "new vault")
             self.assertEqual(self.count(), 1)
+
+    @contextmanager
+    def search_session(self, count):
+        # Each session owns a fresh process. Keep the vault and cache between runs.
+        app = Workspace()
+        app.root, app.a = self.root, self.a
+        try:
+            app.launch(count)
+            app.command(117)
+            panel = child(app.main, None, "StrikerNote.Search", None)
+            field = child(panel, None, "Edit", None)
+            results = child(panel, None, "ListBox", None)
+
+            def expect(query, hits=1):
+                if query:
+                    set_text(field, query)
+                wait_for("search " + query, lambda: visible(results) and
+                         send(results, 0x18B, 0, 0) == hits)
+            yield app, expect
+        finally:
+            self.assertTrue(app.doCleanups())
+
+    def test_persistent_search(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, STRIKER_NOTE_TEST_CACHE=temp):
+            cache = Path(temp)
+            stable = self.root / "Stable.md"
+            stable.write_bytes(b"# Heading\r\nstablemarker")
+            dropped = self.root / "Dropped.md"
+            dropped.write_bytes(b"commonmarker")
+            self.b.write_bytes(b"commonmarker")
+            with self.search_session(4) as (_, expect):
+                expect("commonmarker", 2)
+                expect("stablemarker")
+            db, = cache.glob("*.sqlite3")
+            self.assertGreater(db.stat().st_size, 0)
+
+            # Change vault membership and edit a note of the same length offline.
+            dropped.unlink()
+            moved = stable.rename(self.root / "Moved.md")
+            self.b.write_bytes(b"editedmarker")
+            changed = self.b.stat().st_mtime_ns + 2_000_000_000
+            os.utime(self.b, ns=(changed, changed))
+            (self.root / "Added.md").write_bytes(b"commonmarker")
+            with self.search_session(4) as (_, expect):
+                expect("commonmarker")
+                expect("editedmarker")
+                expect("moved")
+                expect("stablemarker")
+
+            # Deny reads of an unchanged file. A rebuild from Markdown cannot
+            # satisfy this query. Reusing its indexed text and heading can.
+            handle = kernel.CreateFileW(str(moved), 0x80000000, 0, None, 3, 128, None)
+            self.assertNotEqual(handle, c.c_void_p(-1).value)
+            try:
+                with self.search_session(4) as (_, expect):
+                    expect("stablemarker")
+                    self.b.write_bytes(b"stablemarker livechange")
+                    expect("", 2)  # Existing query refreshes without typing again.
+                    expect("livechange")
+            finally:
+                kernel.CloseHandle(handle)
+
+            db.write_bytes(b"broken search cache")
+            with self.search_session(4) as (_, expect):
+                expect("stablemarker", 2)
+            self.assertTrue(db.read_bytes().startswith(b"SQLite format 3"))
+
+    def test_search_draft_overlay(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, STRIKER_NOTE_TEST_CACHE=temp):
+            self.b.write_bytes(b"alpha")
+            with self.search_session(2) as (app, expect):
+                expect("alpha", 2)
+                send(app.editor(), 177, 0, -1)
+                for ch in "draftneedle":
+                    send(app.editor(), 258, ord(ch), 1)
+                expect("draftneedle")
+                expect("alpha", 1)
+                self.assertEqual(self.a.read_bytes(), b"alpha")
+            self.assertEqual(self.a.read_bytes(), b"draftneedle")
+            with self.search_session(2) as (_, expect):
+                expect("draftneedle")
+                expect("alpha", 1)
+
+    def test_search_cache_unavailable(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, STRIKER_NOTE_TEST_CACHE=str(Path(temp) / "blocked")):
+            (Path(temp) / "blocked").touch()
+            with self.search_session(2) as (_, expect):
+                expect("bravo")
+        self.assertEqual(self.a.read_bytes(), b"alpha")
 
     def test_search_and_root_converge(self):
         self.launch()

@@ -1,9 +1,9 @@
 #include "vault_search.h"
 #include "note_io.h"
 #include "preview.h"
+#include "search_store.h"
 
 #include <algorithm>
-#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <utility>
@@ -64,129 +64,34 @@ std::wstring compact(std::wstring_view text) {
     return result;
 }
 
-struct Note {
-    std::wstring title, lowerTitle, folder, text, lowerText, headingText;
-    std::vector<std::pair<long, std::wstring>> headings;
-    fs::file_time_type stamp{};
-    std::uintmax_t size{};
-};
-
-Note makeNote(const fs::path& path, const fs::path& root, std::wstring text) {
-    Note note;
-    note.title = path.stem().wstring();
-    note.lowerTitle = fold(note.title);
-    const auto folder = path.parent_path().lexically_relative(root);
-    note.folder = folder == L"." ? std::wstring{} : folder.wstring();
-    note.text = editorLines(text);
-    note.lowerText = fold(note.text);
+SearchStore::Headings headingsFor(std::wstring_view text) {
+    SearchStore::Headings headings;
     MarkdownPreview markdown(false);
-    markdown.update(note.text);
+    markdown.update(text);
     const auto& lines = markdown.lines();
     for (std::size_t i = 0; i < lines.size(); ++i) {
         const auto& line = lines[i];
         if (!MarkdownPreview::headingLevel(lines, i)) continue;
         auto label = markdown.formatLine(line).text;
         if (label.empty()) continue;
-        note.headingText += label + L' ';
-        note.headings.emplace_back(line.start, std::move(label));
+        headings.emplace_back(line.start, std::move(label));
     }
-    return note;
+    return headings;
 }
 
-// Use the system SQLite DLL so the portable Windows build has no extra files.
-struct sqlite3;
-struct sqlite3_stmt;
-struct Sqlite {
-    HMODULE module = LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    sqlite3* db{};
-    int (*open)(const char*, sqlite3**){};
-    int (*close)(sqlite3*){};
-    int (*exec)(sqlite3*, const char*, int(*)(void*, int, char**, char**), void*, char**){};
-    int (*prepare)(sqlite3*, const char*, int, sqlite3_stmt**, const char**){};
-    int (*bind)(sqlite3_stmt*, int, const void*, int, void(*)(void*)){};
-    int (*step)(sqlite3_stmt*){};
-    int (*finalize)(sqlite3_stmt*){};
-    const void* (*column)(sqlite3_stmt*, int){};
-
-    Sqlite() {
-        if (!module) return;
-        const auto symbol = [this](auto& value, const char* name) {
-            const auto ptr = GetProcAddress(module, name);
-            static_assert(sizeof(value) == sizeof(ptr));
-            std::memcpy(&value, &ptr, sizeof(ptr));
-            return value != nullptr;
-        };
-        if (!symbol(open, "sqlite3_open") || !symbol(close, "sqlite3_close") ||
-            !symbol(exec, "sqlite3_exec") || !symbol(prepare, "sqlite3_prepare_v2") ||
-            !symbol(bind, "sqlite3_bind_text16") || !symbol(step, "sqlite3_step") ||
-            !symbol(finalize, "sqlite3_finalize") || !symbol(column, "sqlite3_column_text16")) return;
-        if (open(":memory:", &db) != 0 || exec(db,
-            "CREATE VIRTUAL TABLE notes USING fts5(path UNINDEXED, title, headings, body, prefix='2 3');",
-            nullptr, nullptr, nullptr) != 0) {
-            if (db) close(db);
-            db = nullptr;
-        }
-    }
-    ~Sqlite() {
-        if (db) close(db);
-        if (module) FreeLibrary(module);
-    }
-    Sqlite(const Sqlite&) = delete;
-    Sqlite& operator=(const Sqlite&) = delete;
-
-    void remove(const fs::path& path) {
-        sqlite3_stmt* stmt{};
-        if (db && prepare(db, "DELETE FROM notes WHERE path=?;", -1, &stmt, nullptr) == 0) {
-            bind(stmt, 1, path.c_str(), -1, nullptr);
-            step(stmt);
-            finalize(stmt);
-        }
-    }
-    void insert(const fs::path& path, const Note& note) {
-        sqlite3_stmt* stmt{};
-        if (db && prepare(db, "INSERT INTO notes(path,title,headings,body) VALUES (?,?,?,?);",
-                          -1, &stmt, nullptr) == 0) {
-            bind(stmt, 1, path.c_str(), -1, nullptr);
-            bind(stmt, 2, note.title.c_str(), -1, nullptr);
-            bind(stmt, 3, note.headingText.c_str(), -1, nullptr);
-            bind(stmt, 4, note.text.c_str(), -1, nullptr);
-            step(stmt);
-            finalize(stmt);
-        }
-    }
-    std::vector<fs::path> matches(const std::vector<std::wstring>& words) {
-        std::vector<fs::path> result;
-        sqlite3_stmt* stmt{};
-        if (!db || words.empty() || prepare(db,
-            "SELECT path FROM notes WHERE notes MATCH ? ORDER BY bm25(notes,0,10,4,1) LIMIT 160;",
-            -1, &stmt, nullptr) != 0) return result;
-        std::wstring query;
-        for (const auto& word : words) {
-            if (!query.empty()) query += L" AND ";
-            query += L"\"" + word + L"\"*";
-        }
-        bind(stmt, 1, query.c_str(), -1, nullptr);
-        while (step(stmt) == 100) {
-            if (const auto path = static_cast<const wchar_t*>(column(stmt, 0))) result.emplace_back(path);
-        }
-        finalize(stmt);
-        return result;
-    }
-};
-
-int titleRank(const Note& note, std::wstring_view query, const std::vector<std::wstring>& words) {
-    if (note.lowerTitle == query) return 0;
-    if (note.lowerTitle.starts_with(query)) return 10;
-    if (note.lowerTitle.find(query) != query.npos) return 18;
+int titleRank(const std::wstring& lowerTitle, std::wstring_view query, const std::vector<std::wstring>& words) {
+    if (lowerTitle == query) return 0;
+    if (lowerTitle.starts_with(query)) return 10;
+    if (lowerTitle.find(query) != query.npos) return 18;
     if (!words.empty() && std::ranges::all_of(words, [&](const auto& word) {
-            return note.lowerTitle.find(word) != query.npos;
+            return lowerTitle.find(word) != query.npos;
         })) return 25;
-    if (query.size() < 2 || query.size() > 100 || note.lowerTitle.size() > 260) return 1000;
+    if (query.size() < 2 || query.size() > 100 || lowerTitle.size() > 260) return 1000;
     std::size_t at = 0;
     int skipped = 0;
     for (const auto ch : query) {
         if (ch == L' ') continue;
-        const auto next = note.lowerTitle.find(ch, at);
+        const auto next = lowerTitle.find(ch, at);
         if (next == query.npos) { at = query.npos; break; }
         skipped += static_cast<int>(next - at);
         at = next + 1;
@@ -194,7 +99,7 @@ int titleRank(const Note& note, std::wstring_view query, const std::vector<std::
     if (at != query.npos && skipped <= 8) return 31 + skipped;
     // A single missing, inserted, substituted, or swapped letter is common
     // when recalling a filename. Limit this to reasonably similar lengths.
-    const auto& name = note.lowerTitle;
+    const auto& name = lowerTitle;
     if (query.size() < 3 || name.size() + 1 < query.size() || query.size() + 1 < name.size()) return 1000;
     std::size_t first = 0;
     while (first < std::min(name.size(),query.size()) && name[first] == query[first]) ++first;
@@ -210,19 +115,22 @@ int titleRank(const Note& note, std::wstring_view query, const std::vector<std::
     return 1000;
 }
 
-SearchHit passage(const fs::path& path, const Note& note, std::wstring_view query,
-                  const std::vector<std::wstring>& words) {
-    SearchHit hit{path, note.title, note.folder, {}, {}, {}, {}, -1};
-    std::size_t best = note.lowerText.find(query);
-    std::size_t length = best == note.text.npos ? 0 : query.size();
+SearchHit passage(const fs::path& path, const fs::path& root, std::wstring_view text,
+                  std::wstring_view query, const std::vector<std::wstring>& words) {
+    const auto folder = path.parent_path().lexically_relative(root);
+    SearchHit hit{path, path.stem().wstring(), folder == L"." ? std::wstring{} : folder.wstring(),
+                  {}, {}, {}, {}, -1};
+    const auto lowerText = fold(text);
+    std::size_t best = lowerText.find(query);
+    std::size_t length = best == text.npos ? 0 : query.size();
     int bestScore = 0;
     if (!length) {
         for (const auto& word : words) {
             std::size_t at = 0;
             for (int attempt = 0; attempt < 30; ++attempt) {
-                at = note.lowerText.find(word, at);
-                if (at == note.text.npos) break;
-                const auto nearby = std::wstring_view(note.lowerText).substr(at > 52 ? at-52 : 0, 155);
+                at = lowerText.find(word, at);
+                if (at == text.npos) break;
+                const auto nearby = std::wstring_view(lowerText).substr(at > 52 ? at-52 : 0, 155);
                 const int score = static_cast<int>(std::ranges::count_if(words, [&](const auto& term) {
                     return nearby.find(term) != nearby.npos;
                 }));
@@ -235,25 +143,181 @@ SearchHit passage(const fs::path& path, const Note& note, std::wstring_view quer
             }
         }
     }
-    const auto center = best == note.text.npos ? std::size_t{0} : best;
+    const auto center = best == text.npos ? std::size_t{0} : best;
     const auto from = center > 68 ? center - 68 : 0;
-    hit.snippet = compact(std::wstring_view(note.text).substr(from, 150));
+    hit.snippet = compact(std::wstring_view(text).substr(from, 150));
     if (from) hit.snippet.insert(0, L"…");
-    const auto boundary = center ? note.text.rfind(L'\r', from) : note.text.npos;
-    const auto excerptStart = boundary != note.text.npos && center-boundary < 420 ? boundary+1 : from;
-    hit.excerpt = note.text.substr(excerptStart, 1100);
+    const auto boundary = center ? text.rfind(L'\r', from) : text.npos;
+    const auto excerptStart = boundary != text.npos && center-boundary < 420 ? boundary+1 : from;
+    hit.excerpt = text.substr(excerptStart, 1100);
     hit.excerptStart = static_cast<long>(excerptStart);
-    if (best != note.text.npos) {
+    if (best != text.npos) {
         hit.position = static_cast<long>(best);
-        hit.matched = note.text.substr(best, length);
-        const auto heading = std::ranges::upper_bound(note.headings, hit.position, {},
-                                                      &std::pair<long,std::wstring>::first);
-        if (heading != note.headings.begin()) hit.heading = (heading-1)->second;
+        hit.matched = text.substr(best, length);
     }
     return hit;
 }
 
+// The catalog owns live membership. The persistent cache is only a projection
+// of that catalog, never an authority for which files can be opened.
+class Index {
+    SearchStore store;
+    SearchStore::Files files;
+    VaultRevision catalog;
 
+    void erase(SearchStore::Files::iterator it) {
+        store.remove(it->second);
+        files.erase(it);
+    }
+
+    void update(const fs::path& path, const FileStamp* observed) {
+        auto old = files.find(path);
+        if (observed && old != files.end() && *observed == old->second.stamp) return;
+
+        // A save notification may overtake a directory scan. Only stamp a
+        // stable read, and retry unavailable notes on the next reconciliation.
+        const auto stamp = fileStamp(path, true);
+        if (old != files.end()) erase(old);
+        if (!stamp) return;
+        std::wstring text;
+        try {
+            text = editorLines(decode(readBytes(path)));
+        } catch (const std::runtime_error&) {
+            return;
+        }
+        if (fileStamp(path, true) != stamp) return;
+        files.emplace(path, store.insert(path, *stamp, text, headingsFor(text)));
+    }
+
+    std::wstring body(const fs::path& path) {
+        if (store) return store.body(files.at(path));
+        if (!fileStamp(path, true)) throw std::runtime_error("File unavailable");
+        return editorLines(decode(readBytes(path)));
+    }
+
+    void discard() {
+        store.close();
+        files.clear();
+    }
+
+public:
+    bool ready() const { return catalog != nullptr; }
+
+    void reset() {
+        discard();
+        catalog.reset();
+    }
+
+    void reconcile(VaultRevision revision, const std::vector<fs::path>& changes,
+                   const auto& cancelled) {
+        const bool first = !catalog;
+        if (revision) catalog = revision;
+        if (!catalog) return;
+        if (first) files = store.open(catalog->root);
+        if (!store) return;
+        try {
+            store.begin();
+            if (revision) {
+                for (auto it = files.begin(); it != files.end();) {
+                    if (cancelled()) break;
+                    const auto member = catalog->notes.find(it->first);
+                    if (member == catalog->notes.end() || member->first != it->first) erase(it++);
+                    else ++it;
+                }
+                for (const auto& [path, stamp] : catalog->notes) {
+                    if (cancelled()) break;
+                    update(path, &stamp);
+                }
+            }
+            for (const auto& path : changes) {
+                if (cancelled()) break;
+                const auto member = catalog->notes.find(path);
+                if (member != catalog->notes.end()) update(member->first, nullptr);
+            }
+            // A vault switch can interrupt a first build. Each completed file
+            // is consistent on its own and can be reused next time.
+            store.commit();
+        } catch (SearchStore::Error) {
+            discard();
+        }
+    }
+
+    std::vector<SearchHit> search(const std::wstring& input, const std::vector<SearchDraft>& drafts,
+                                  const auto& cancelled) {
+        if (!catalog || input.empty()) return {};
+        try {
+            return rank(input, drafts, cancelled);
+        } catch (SearchStore::Error) {
+            discard();
+            return rank(input, drafts, cancelled);
+        }
+    }
+
+private:
+    std::vector<SearchHit> rank(const std::wstring& input, const std::vector<SearchDraft>& drafts,
+                               const auto& cancelled) {
+        const auto words = terms(input);
+        const bool scanContent = !store || words.empty() || std::ranges::any_of(input, [](wchar_t ch) {
+            return ch >= 0x3000;
+        });
+        std::map<fs::path, int> ranked;
+        if (store) {
+            const auto indexed = store.matches(words);
+            for (std::size_t i = 0; i < indexed.size(); ++i)
+                if (files.contains(indexed[i])) ranked[indexed[i]] = 65 + static_cast<int>(i);
+        }
+        std::map<fs::path, std::wstring_view> pending;
+        for (const auto& draft : drafts) {
+            const auto member = catalog->notes.find(draft.path);
+            if (member != catalog->notes.end()) pending[member->first] = *draft.text;
+        }
+        for (const auto& [path, stamp] : catalog->notes) {
+            if (cancelled()) return {};
+            const auto draft = pending.find(path);
+            if (draft != pending.end()) ranked.erase(path);
+            else if (store && !files.contains(path)) continue;
+            auto rank = titleRank(fold(path.stem().native()), input, words);
+            if (draft != pending.end() || scanContent) {
+                std::wstring lower;
+                try {
+                    lower = draft != pending.end() ? fold(draft->second) : fold(body(path));
+                } catch (const std::runtime_error&) { continue; }
+                const bool phrase = lower.find(input) != input.npos;
+                if (phrase || (!words.empty() && std::ranges::all_of(words, [&](const auto& word) {
+                    return lower.find(word) != input.npos;
+                }))) rank = std::min(rank, phrase ? 55 : 72);
+            }
+            if (rank == 1000) continue;
+            auto [it, inserted] = ranked.try_emplace(path, rank);
+            if (!inserted) it->second = std::min(it->second, rank);
+        }
+        std::vector<std::pair<int,fs::path>> order;
+        for (const auto& [path,rank] : ranked) order.emplace_back(rank,path);
+        std::ranges::sort(order);
+        std::vector<SearchHit> hits;
+        for (const auto& [rank,path] : order) {
+            if (hits.size() == 40 || cancelled()) break;
+            const auto draft = pending.find(path);
+            std::wstring saved;
+            try {
+                if (draft == pending.end()) saved = body(path);
+            } catch (const std::runtime_error&) { continue; }
+            const std::wstring_view text = draft != pending.end() ? draft->second : std::wstring_view(saved);
+            auto hit = passage(path, catalog->root, text, input, words);
+            if (hit.position >= 0) {
+                if (store && draft == pending.end()) hit.heading = store.heading(files.at(path), hit.position);
+                else {
+                    for (const auto& [position, label] : headingsFor(text)) {
+                        if (position > hit.position) break;
+                        hit.heading = label;
+                    }
+                }
+            }
+            hits.push_back(std::move(hit));
+        }
+        return hits;
+    }
+};
 }
 
 std::vector<std::pair<long, long>> findNoteText(std::wstring_view text, std::wstring_view query) {
@@ -283,7 +347,7 @@ void VaultSearch::setVault(HWND notifyWindow, UINT message, const fs::path& root
 
 void VaultSearch::reconcile(VaultRevision revision) {
     std::lock_guard guard(lock_);
-    if (root_.empty()) return;
+    if (root_.empty() || !revision || revision->rootOnly || revision->root != root_) return;
     scan_ = std::move(revision);
     ready_.notify_one();
 }
@@ -310,121 +374,32 @@ std::optional<SearchResults> VaultSearch::takeResults() {
 }
 
 void VaultSearch::run(std::stop_token stop) {
-    std::map<fs::path, Note> notes;
-    Sqlite sql;
+    Index index;
     unsigned indexedGeneration = 0;
-    VaultRevision catalog;
     while (!stop.stop_requested()) {
         std::unique_lock guard(lock_);
-        if (!ready_.wait(guard, stop, [&] { return scan_ || query_ || !dirty_.empty(); })) break;
-        const auto root = root_;
+        if (!ready_.wait(guard, stop, [&] {
+            return indexedGeneration != vaultGeneration_ || scan_ || (index.ready() && (query_ || !dirty_.empty()));
+        })) break;
         const unsigned generation = vaultGeneration_;
         auto fullScan = std::exchange(scan_, {});
-        auto changes = std::exchange(dirty_, {});
+        std::vector<fs::path> changes;
+        if (fullScan || (generation == indexedGeneration && index.ready())) changes.swap(dirty_);
         guard.unlock();
 
         if (indexedGeneration != generation) {
             indexedGeneration = generation;
-            catalog.reset();
-            notes.clear();
-            if (sql.db) sql.exec(sql.db, "DELETE FROM notes;", nullptr, nullptr, nullptr);
+            index.reset();
         }
         const auto cancelled = [&] { return stop.stop_requested() || generation != vaultGeneration_; };
-        const auto remove = [&](const auto& path) {
-            if (notes.erase(path)) sql.remove(path);
-        };
-        const auto update = [&](const fs::path& path) {
-            if (cancelled()) return;
-            std::error_code error;
-            const auto attributes = GetFileAttributesW(path.c_str());
-            if (attributes == INVALID_FILE_ATTRIBUTES ||
-                (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return;
-            const auto stamp = fs::last_write_time(path, error);
-            const auto size = error ? std::uintmax_t{0} : fs::file_size(path,error);
-            if (error) return;
-            if (auto it = notes.find(path); it != notes.end() &&
-                it->second.stamp == stamp && it->second.size == size) return;
-            try {
-                auto note = makeNote(path, root, decode(readBytes(path)));
-                note.stamp = stamp;
-                note.size = size;
-                remove(path);
-                sql.insert(path,note);
-                notes.emplace(path,std::move(note));
-            } catch (const std::system_error&) {
-                // Temporarily unreadable. Only the catalog can confirm removal.
-            } catch (const std::runtime_error&) {
-                remove(path);
-            }
-        };
-        if (fullScan && !root.empty()) {
-            catalog = fullScan;
-            if (sql.db) sql.exec(sql.db, "BEGIN;", nullptr, nullptr, nullptr);
-            for (const auto& path : fullScan->notes) {
-                if (cancelled()) break;
-                update(path);
-            }
-            if (!cancelled()) {
-                for (auto i = notes.begin(); i != notes.end();) {
-                    const auto member = catalog->notes.find(i->first);
-                    if (member != catalog->notes.end() && *member == i->first) ++i;
-                    else { sql.remove(i->first); i=notes.erase(i); }
-                }
-            }
-            if (sql.db) sql.exec(sql.db, "COMMIT;", nullptr, nullptr, nullptr);
-        }
-        if (!catalog) continue;
-        for (const auto& path : changes)
-            if (const auto member = catalog->notes.find(path); member != catalog->notes.end()) update(*member);
-        if (cancelled()) continue;
+        if (fullScan || !changes.empty()) index.reconcile(fullScan, changes, cancelled);
 
         guard.lock();
-        if (cancelled() || scan_ || !query_) continue;
+        if (!index.ready() || cancelled() || scan_ || !dirty_.empty() || !query_) continue;
         auto request = std::exchange(query_, {});
         guard.unlock();
         const auto input = compact(fold(request->text));
-        if (input.empty()) continue;
-        const auto words = terms(input);
-        const auto indexed = sql.matches(words);
-        const bool scanContent = !sql.db || words.empty() || std::ranges::any_of(input, [](wchar_t ch) {
-            return ch >= 0x3000;
-        });
-        std::map<fs::path, int> ranked;
-        for (std::size_t i = 0; i < indexed.size(); ++i) ranked[indexed[i]] = 65 + static_cast<int>(i);
-        std::map<fs::path, Note> drafts;
-        for (auto& draft : request->drafts) {
-            const auto path = catalog->notes.find(draft.path);
-            if (path != catalog->notes.end()) drafts.emplace(*path, makeNote(*path, root, std::move(draft.text)));
-        }
-        const auto score = [&](const auto& path, const Note& note, bool draft) {
-            if (draft) ranked.erase(path);
-            auto rank = titleRank(note,input,words);
-            if (draft || scanContent) {
-                const bool phrase = !input.empty() && note.lowerText.find(input) != input.npos;
-                if (phrase || (!words.empty() && std::ranges::all_of(words, [&](const auto& word) {
-                    return note.lowerText.find(word) != input.npos;
-                }))) rank = std::min(rank, phrase ? 55 : 72);
-            }
-            if (rank == 1000) return;
-            auto [it, inserted] = ranked.try_emplace(path,rank);
-            if (!inserted) it->second = std::min(it->second,rank);
-        };
-        for (const auto& [path,note] : notes) {
-            if (cancelled()) break;
-            if (!drafts.contains(path)) score(path,note,false);
-        }
-        for (const auto& [path,note] : drafts) score(path,note,true);
-        std::vector<std::pair<int,fs::path>> order;
-        for (const auto& [path,rank] : ranked) order.emplace_back(rank,path);
-        std::ranges::sort(order);
-        SearchResults results{request->generation,{}};
-        for (const auto& [rank,path] : order) {
-            const auto draft = drafts.find(path);
-            const auto original = notes.find(path);
-            if (draft != drafts.end()) results.hits.push_back(passage(path, draft->second, input, words));
-            else if (original != notes.end()) results.hits.push_back(passage(path, original->second, input, words));
-            if (results.hits.size() == 40 || cancelled()) break;
-        }
+        SearchResults results{request->generation, index.search(input, request->drafts, cancelled)};
         guard.lock();
         if (generation == vaultGeneration_ && request->generation == queryGeneration_) {
             results_ = std::move(results);

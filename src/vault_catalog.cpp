@@ -36,6 +36,7 @@ VaultRevision VaultCatalog::scan(const fs::path& root, const VaultRevision& prev
                     const bool directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                     if (directory ? info.cFileName[0] == L'.' : !isMarkdown(info.cFileName)) continue;
                     next->push_back({folder / info.cFileName, directory});
+                    if (!directory) result->notes.emplace(next->back().path, FileStamp::from(info));
                 } while (FindNextFileW(handle, &info));
                 failed = GetLastError() != ERROR_NO_MORE_FILES;
                 FindClose(handle);
@@ -47,8 +48,12 @@ VaultRevision VaultCatalog::scan(const fs::path& root, const VaultRevision& prev
             // A failed listing is not evidence of deletion. Retain the last
             // known subtree without traversing a now inaccessible directory.
             result->partial = true;
+            for (const auto& entry : *next)
+                if (!entry.folder) result->notes.erase(entry.path);
             if (!old) continue;
             listing = old;
+            for (const auto& entry : *old)
+                if (!entry.folder) result->notes.emplace(entry.path, previous->notes.at(entry.path));
         } else {
             std::ranges::sort(*next, VaultSnapshot::less);
             listing = old && *old == *next ? old : std::move(next);
@@ -56,7 +61,6 @@ VaultRevision VaultCatalog::scan(const fs::path& root, const VaultRevision& prev
         result->folders.emplace(folder, listing);
         for (const auto& entry : *listing) {
             if (entry.folder) pending.emplace_back(entry.path, failed);
-            else result->notes.insert(entry.path);
         }
         if (folder == root && !previous && firstRoot && !pending.empty()) {
             auto initial = std::make_shared<VaultSnapshot>();
@@ -66,7 +70,8 @@ VaultRevision VaultCatalog::scan(const fs::path& root, const VaultRevision& prev
             firstRoot(initial);
         }
     }
-    if (previous && result->partial == previous->partial && result->folders == previous->folders)
+    if (previous && result->partial == previous->partial && result->folders == previous->folders &&
+        result->notes == previous->notes)
         return previous;
     return result;
 }
@@ -78,7 +83,7 @@ VaultCatalog::~VaultCatalog() {
 void VaultCatalog::open(HWND window, UINT message, const fs::path& root) {
     if (changes_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(changes_);
     changes_ = FindFirstChangeNotificationW(root.c_str(), TRUE,
-        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME);
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
     {
         std::lock_guard lock(mutex_);
         window_ = window;

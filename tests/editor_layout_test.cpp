@@ -1,6 +1,7 @@
 #include "editor_view.h"
 
 #include <cmath>
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 
@@ -14,25 +15,21 @@ void check(bool value, const char* what) {
 struct EditorLayoutTest {
     HWND parent = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 800, 600, nullptr,
                                 nullptr, GetModuleHandleW(nullptr), nullptr);
-    HWND buffer = CreateWindowW(MSFTEDIT_CLASS, L"", WS_CHILD | ES_MULTILINE, 0, 0, 800, 600,
-                                parent, nullptr, GetModuleHandleW(nullptr), nullptr);
     MarkdownPreview preview;
     EditorView view;
 
     EditorLayoutTest() {
-        check(parent && buffer, "Rich Edit creation failed");
-        SendMessageW(buffer, EM_EXLIMITTEXT, 0, 1000000);
-        check(view.attach(parent, buffer, GetModuleHandleW(nullptr), preview,
-            [](WPARAM) { return false; }, [] {}, [](long) { return false; }, [] {}),
+        check(parent, "Parent creation failed");
+        check(view.attach(parent, GetModuleHandleW(nullptr), preview,
+            [](WPARAM) { return false; }, [] {}, [](long) { return false; }, [] {}, [] {}),
             "Editor creation failed");
         view.width_ = 330;
         view.height_ = 300;
     }
     ~EditorLayoutTest() { DestroyWindow(parent); }
 
-    void load(const std::wstring& source) {
-        check(SetWindowTextW(buffer, source.c_str()), "Could not load fixture");
-        view.textChanged();
+    void load(std::wstring_view source) {
+        view.load(source);
         view.ensureLayout();
     }
 
@@ -73,6 +70,10 @@ struct EditorLayoutTest {
         for (std::size_t i = 0; i < view.lines_.size(); ++i) {
             const auto& a = view.lines_[i];
             const auto& b = fresh.lines_[i];
+            if (a.top != b.top || a.bottom != b.bottom || a.start != b.start || a.end != b.end)
+                std::cerr << "live=" << view.live_ << " row=" << i << " actual=" << a.start << ","
+                          << a.end << "," << a.top << "," << a.bottom << " expected=" << b.start
+                          << "," << b.end << "," << b.top << "," << b.bottom << '\n';
             check(!a.pending && a.start == b.start && a.end == b.end &&
                   a.top == b.top && a.bottom == b.bottom, "Stale row geometry");
             const auto y = (a.top + a.bottom) / 2;
@@ -80,6 +81,70 @@ struct EditorLayoutTest {
             const auto caret = view.caretAt(a.start);
             const auto other = fresh.caretAt(a.start);
             check(caret.x == other.x && caret.y == other.y, "Stale source mapping");
+        }
+    }
+
+    void editSequence(bool live) {
+        view.setLivePreview(live);
+        load(L"start\r**paragraph**\r> [!note] title\r> line\r\rA | B\r--- | ---\r1 | 2\r"
+             L"\r~~~css\rbody { color: red; }\r~~~\rEnd");
+        compare();
+        for (auto text : {L"Some longer text with **format** and enough words to wrap",
+                          L"Short", L"## Heading", L"", L"line", L"---", L"plain",
+                          L"~~~js", L"plain", L"one\rtwo", L"#tags", L"normal"}) {
+            const auto end = static_cast<long>(view.snapshot().find(L'\r'));
+            view.restoreSelection({0, end});
+            view.replace(text);
+            compare();
+        }
+        view.restoreSelection({2,2});
+        view.replace(L"abc");
+        compare();
+        SendMessageW(view.window(), WM_UNDO, 0, 0);
+        compare();
+        SendMessageW(view.window(), EM_REDO, 0, 0);
+        compare();
+    }
+
+    // Isolate DirectWrite and row positioning from painting, search and file IO.
+    void profileSlices(int width) {
+        using Clock = std::chrono::steady_clock;
+        view.setLivePreview(true);
+        std::wstring body = L"intro\r";
+        const auto line = std::wstring(width, L'a') + L'\r';
+        for (int n = 0; n < 3900000 / width; ++n) body += line;
+        load(body);
+        std::vector<double> times;
+        while (view.hasLayoutWork()) {
+            const auto start = Clock::now();
+            view.layoutSlice();
+            times.push_back(std::chrono::duration<double, std::milli>(Clock::now()-start).count());
+        }
+        check(!times.empty(), "Missing offscreen rows");
+        std::ranges::sort(times);
+        std::cout << width << " chars, " << times.size() << " slices, median "
+                  << times[times.size()/2] << " ms, max " << times.back() << " ms\n";
+    }
+
+    void blockEdits() {
+        view.setLivePreview(true);
+        load(L"intro\rA | B\r--- | ---\r1 | 2\r\r~~~css\rbody { color: red; }\r~~~\rend");
+        const auto replace = [&](std::wstring_view from, std::wstring_view to) {
+            const auto start = view.snapshot().find(from);
+            check(start != std::wstring_view::npos, "Missing edit target");
+            view.restoreSelection({static_cast<long>(start), static_cast<long>(start + from.size())});
+            view.replace(to);
+            compare();
+        };
+        for (int i = 0; i < 20; ++i) {
+            replace(L"1 | 2", L"**long formatted cell** | 2");
+            replace(L"--- | ---", L"not a delimiter");
+            replace(L"~~~css", L"~~css");
+            replace(L"~~css", L"~~~css");
+            replace(L"red;", L"blue;\r  margin: 2px;");
+            replace(L"blue;\r  margin: 2px;", L"red;");
+            replace(L"not a delimiter", L"--- | ---");
+            replace(L"**long formatted cell** | 2", L"1 | 2");
         }
     }
 
@@ -143,8 +208,14 @@ struct EditorLayoutTest {
     }
 };
 
-int main() try {
-    check(LoadLibraryW(L"Msftedit.dll") != nullptr, "Missing Rich Edit");
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--profile") {
+        for (int width : {120, 65000, 130000}) EditorLayoutTest{}.profileSlices(width);
+        return 0;
+    }
+    EditorLayoutTest{}.editSequence(true);
+    EditorLayoutTest{}.editSequence(false);
+    EditorLayoutTest{}.blockEdits();
     EditorLayoutTest{}.run(true);
     EditorLayoutTest{}.run(false);
     return 0;

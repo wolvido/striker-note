@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <mutex>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -20,7 +21,7 @@ struct SearchHit {
 
 struct SearchDraft {
     std::filesystem::path path;
-    std::wstring text;
+    std::shared_ptr<const std::wstring> text;
 };
 
 struct SearchResults {

@@ -32,7 +32,7 @@ private:
     void previewSelection();
     void openSelection();
     void fonts();
-    HWND panel_{}, input_{}, list_{}, heading_{}, empty_{}, buffer_{};
+    HWND panel_{}, input_{}, list_{}, heading_{}, empty_{};
     HFONT normal_{}, bold_{};
     unsigned dpi_{};
     bool changeSuppressed_ = false;

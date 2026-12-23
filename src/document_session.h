@@ -1,45 +1,43 @@
 #pragma once
 
 #include "note_io.h"
+#include "file_stamp.h"
 
 #include <cstdint>
-#include <functional>
+#include <future>
 #include <optional>
+#include <memory>
 #include <windows.h>
 
-struct FileStamp {
-    FILETIME time{};
-    DWORD sizeHigh{};
-    DWORD sizeLow{};
-
-    bool operator==(const FileStamp& rhs) const {
-        return CompareFileTime(&time, &rhs.time) == 0 &&
-               sizeHigh == rhs.sizeHigh && sizeLow == rhs.sizeLow;
-    }
-};
-
-std::optional<FileStamp> fileStamp(const std::filesystem::path& path);
-
 // Owns the persisted baseline and save state of exactly one editable buffer.
-// All transitions run on the UI thread. Only the buffer adapter needs an HWND.
+// UI-owned state. A worker receives only immutable snapshots and a copied path.
 class DocumentSession {
 public:
     using Tick = std::uint64_t;
     enum class Outcome { unchanged, written, retry, failed };
     void loaded(std::string bytes, std::wstring text, FileStamp stamp);
     void edited(Tick now);
-    Outcome flush(const std::filesystem::path& path, Tick now,
-                  const std::function<std::wstring()>& readBuffer);
+    void startSave(const std::filesystem::path& path, std::shared_ptr<const std::wstring> text,
+                   HWND notify = nullptr, UINT message = 0);
+    bool saving() const { return pending_.valid(); }
+    std::optional<Outcome> finishSave(Tick now, bool wait = false);
     bool matchesDisk(const std::filesystem::path& path) const;
     bool dirty() const { return revision_ != savedRevision_; }
     const std::wstring& error() const { return error_; }
     const std::optional<FileStamp>& stamp() const { return stamp_; }
-    std::optional<Tick> due() const { return due_; }
-    void deferForGesture(Tick now);
+    std::optional<Tick> due() const { return saving() ? std::nullopt : due_; }
 
 private:
-    std::string bytes_;
-    std::wstring text_;
+    struct Baseline { std::string bytes; std::wstring text; };
+    struct Result {
+        std::shared_ptr<const Baseline> baseline;
+        std::optional<FileStamp> stamp;
+        SaveResult write;
+    };
+    struct Work;
+    std::shared_ptr<const Baseline> baseline_;
+    std::future<Result> pending_;
+    std::uint64_t writingRevision_{};
     std::wstring error_;
     std::optional<FileStamp> stamp_;
     std::uint64_t revision_{}, savedRevision_{};

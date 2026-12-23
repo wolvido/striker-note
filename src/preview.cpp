@@ -141,7 +141,7 @@ std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text
                 if (lines.size() < lines_.size()) {
                     const auto& old = lines_[lines.size()];
                     if (old.blockAvailable &&
-                        std::wstring_view(text_).substr(old.start, old.end - old.start) == source) {
+                        std::wstring_view(*text_).substr(old.start, old.end - old.start) == source) {
                         lines.push_back(old);
                         lines.back().start = line.start;
                         lines.back().end = line.end;
@@ -292,7 +292,7 @@ BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
                             text[i + 1] == L'|' && !escaped(text, i);
         if (!hidden[i] && !escape) {
             formatted.text.push_back(text[i]);
-            formatted.sourcePositions.push_back(sourceStart + static_cast<long>(i));
+            formatted.sourcePositions.push_back(static_cast<long>(i));
         }
     }
     displayPosition.back() = static_cast<std::uint32_t>(formatted.text.size());
@@ -314,7 +314,7 @@ BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
 }
 
 std::optional<WikiTarget> MarkdownPreview::wikiLinkAt(std::wstring_view source, long position) const {
-    const bool cached = source == text_ && !lines_.empty();
+    const bool cached = source == *text_ && !lines_.empty();
     const auto parsed = cached ? std::vector<Line>{} : parse(source);
     const auto& lines = cached ? lines_ : parsed;
     const auto index = activeLine(lines, position, position);
@@ -341,7 +341,7 @@ int MarkdownPreview::headingLevel(const std::vector<Line>& lines, std::size_t in
 }
 
 std::optional<long> MarkdownPreview::headingPosition(std::wstring_view source, std::wstring_view heading) const {
-    const bool cached = source == text_ && !lines_.empty();
+    const bool cached = source == *text_ && !lines_.empty();
     const auto parsed = cached ? std::vector<Line>{} : parse(source);
     const auto& lines = cached ? lines_ : parsed;
     std::vector<std::wstring> expected;
@@ -383,14 +383,19 @@ std::optional<long> MarkdownPreview::headingPosition(std::wstring_view source, s
 }
 
 void MarkdownPreview::reset() {
-    text_.clear();
+    text_ = std::make_shared<const std::wstring>();
     lines_.clear();
     blocks_.clear();
     foldOverrides_.clear();
 }
 
 void MarkdownPreview::update(std::wstring_view source) {
-    if (!lines_.empty() && source == text_) return;
+    updateSnapshot(std::make_shared<const std::wstring>(source));
+}
+
+void MarkdownPreview::updateSnapshot(std::shared_ptr<const std::wstring> text) {
+    if (!lines_.empty() && text == text_) return;
+    const std::wstring_view source(*text);
     auto parsed = parse(source);
     std::vector<BlockSourceLine> blockLines;
     blockLines.reserve(parsed.size());
@@ -402,7 +407,7 @@ void MarkdownPreview::update(std::wstring_view source) {
     if (syntaxHighlighting_) {
         for (const auto& block : blocks_) {
             if (block.kind == MarkdownBlock::Kind::code)
-                previousCode.emplace(std::wstring_view(text_).substr(block.start, block.end - block.start), &block);
+                previousCode.emplace(std::wstring_view(*text_).substr(block.start, block.end - block.start), &block);
         }
     }
     using Fence = Line::Fence;
@@ -468,9 +473,55 @@ void MarkdownPreview::update(std::wstring_view source) {
         if (const auto saved = foldOverrides_.find(block.key); saved != foldOverrides_.end())
             block.collapsed = saved->second;
     }
-    text_ = source;
+    text_ = std::move(text);
     lines_ = std::move(parsed);
     blocks_ = std::move(blocks);
+}
+
+std::optional<std::size_t> MarkdownPreview::updateLine(
+        std::shared_ptr<const std::wstring> text, long start, long end) {
+    const auto index = activeLine(lines_, start, start);
+    if (index == std::wstring::npos || lines_[index].start != start) return {};
+    auto& old = lines_[index];
+    const long delta = end - old.end;
+    const std::wstring_view before(*text_), after(*text);
+    const auto raw = after.substr(start, end - start);
+    if (old.fence != Line::Fence::none || raw.find(L'|') != raw.npos ||
+        start < static_cast<long>(frontmatterEnd(before)) || start < static_cast<long>(frontmatterEnd(after))) return {};
+
+    const auto block = std::ranges::lower_bound(blocks_, start, {}, &MarkdownBlock::lastText);
+    if (block != blocks_.end() && block->start <= start) return {};
+    // Parse without the old document's positional cache. Never reuse a row
+    // when it could open a fence, form a table, or change a Setext underline.
+    auto parsed = MarkdownPreview(false).parse(raw);
+    auto& line = parsed.front();
+    if (parsed.size() != 1 || line.fence != Line::Fence::none ||
+        line.setextUnderline || old.setextUnderline || line.rule ||
+        (index + 1 < lines_.size() && lines_[index+1].setextUnderline)) return {};
+    if (line.blockAvailable && !line.heading) {
+        const BlockSourceLine input{0, line.end, true, line.paragraph, 0, false};
+        if (!parseBlocks(raw, {input}, formatBlockText).empty()) return {};
+    }
+    line.start = start;
+    line.end = end;
+    old = std::move(line);
+    if (delta) {
+        for (auto i = index + 1; i < lines_.size(); ++i) {
+            lines_[i].start += delta;
+            lines_[i].end += delta;
+        }
+        for (auto it = block; it != blocks_.end(); ++it) {
+            it->start += delta;
+            it->end += delta;
+            it->lastText += delta;
+            for (auto& row : it->rows) {
+                row.start += delta;
+                for (auto& cell : row.cells) cell.sourceStart += delta;
+            }
+        }
+    }
+    text_ = std::move(text);
+    return index;
 }
 
 MarkdownPreview::Reveal MarkdownPreview::reveal(CHARRANGE selection) const {
@@ -488,7 +539,7 @@ MarkdownPreview::Reveal MarkdownPreview::reveal(CHARRANGE selection) const {
 }
 
 BlockText MarkdownPreview::formatLine(const Line& line, bool editing) const {
-    const auto source = std::wstring_view(text_).substr(line.start, line.end - line.start);
+    const auto source = std::wstring_view(*text_).substr(line.start, line.end - line.start);
     if (!editing) return formatText(source, line.start, line.spans, false);
     std::vector<Span> code;
     for (const auto& span : line.spans) if (span.style == Style::code) code.push_back(span);

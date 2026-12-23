@@ -1,6 +1,8 @@
 #include "document_session.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cassert>
 #include <cwctype>
 #include <stdexcept>
 #include <vector>
@@ -78,16 +80,9 @@ std::wstring explain(const SaveResult& result) {
 }
 } // namespace
 
-std::optional<FileStamp> fileStamp(const fs::path& path) {
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
-        return std::nullopt;
-    return FileStamp{data.ftLastWriteTime, data.nFileSizeHigh, data.nFileSizeLow};
-}
-
 void DocumentSession::loaded(std::string bytes, std::wstring text, FileStamp stamp) {
-    bytes_ = std::move(bytes);
-    text_ = std::move(text);
+    assert(!saving());
+    baseline_ = std::make_shared<Baseline>(Baseline{std::move(bytes), std::move(text)});
     stamp_ = stamp;
     savedRevision_ = ++revision_;
     error_.clear();
@@ -97,7 +92,7 @@ void DocumentSession::loaded(std::string bytes, std::wstring text, FileStamp sta
 
 bool DocumentSession::matchesDisk(const fs::path& path) const {
     try {
-        return readBytes(path) == bytes_;
+        return readBytes(path) == baseline_->bytes;
     } catch (const std::runtime_error&) {
         return false;
     }
@@ -110,41 +105,82 @@ void DocumentSession::edited(Tick now) {
     retries_ = 0;
 }
 
-void DocumentSession::deferForGesture(Tick now) {
-    if (due_ && *due_ <= now && !retries_ && now < deadline_)
-        due_ = std::min(now + 150, deadline_);
+// One job per document at a time. No HWND is dereferenced by the worker,
+// and the completion message carries no pointers into a possibly closed tab.
+struct DocumentSession::Work {
+    fs::path path;
+    std::shared_ptr<const Baseline> original;
+    std::shared_ptr<const std::wstring> snapshot;
+    std::optional<FileStamp> stamp;
+    HWND notify;
+    UINT message;
+    std::promise<Result> completion;
+
+    Result write() const {
+        auto next = std::make_shared<Baseline>();
+        next->text = preserveEndings(original->text, *snapshot);
+        next->bytes = encode(next->text, original->bytes.starts_with(utf8Bom));
+        if (next->bytes == original->bytes) return {original, stamp, {SaveStatus::saved}};
+        const auto result = writeNote(path, next->bytes, original->bytes);
+        if (result.status != SaveStatus::saved) return {nullptr, {}, result};
+        return {std::move(next), fileStamp(path), result};
+    }
+
+    static void CALLBACK run(PTP_CALLBACK_INSTANCE, void* context) noexcept {
+        std::unique_ptr<Work> work(static_cast<Work*>(context));
+        try {
+            work->completion.set_value(work->write());
+        } catch (...) {
+            work->completion.set_exception(std::current_exception());
+        }
+        if (work->notify) PostMessageW(work->notify, work->message, 0, 0);
+    }
+};
+
+void DocumentSession::startSave(const fs::path& path, std::shared_ptr<const std::wstring> text,
+                                HWND notify, UINT message) {
+    if (!dirty()) return;
+    if (saving()) {
+        // A manual save of a newer edit should follow the active write immediately.
+        if (writingRevision_ != revision_) due_ = 0;
+        return;
+    }
+    due_.reset();
+    auto work = std::make_unique<Work>(Work{path, baseline_, std::move(text), stamp_, notify, message, {}});
+    auto pending = work->completion.get_future();
+    auto* job = work.release();
+    if (!TrySubmitThreadpoolCallback(Work::run, job, nullptr)) {
+        delete job;
+        error_ = L"Windows could not start the save. Your edits are still in the editor.";
+        return;
+    }
+    writingRevision_ = revision_;
+    pending_ = std::move(pending);
 }
 
-DocumentSession::Outcome DocumentSession::flush(const fs::path& path, Tick now,
-                                                const std::function<std::wstring()>& readBuffer) {
-    if (!dirty()) return Outcome::unchanged;
-    const auto revision = revision_;
-    due_.reset();
+std::optional<DocumentSession::Outcome> DocumentSession::finishSave(Tick now, bool wait) {
+    if (!saving() || (!wait && pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready))
+        return {};
     try {
-        auto text = preserveEndings(text_, readBuffer());
-        auto bytes = encode(text, bytes_.starts_with(utf8Bom));
-        const bool write = bytes != bytes_;
-        if (write) {
-            const auto result = writeNote(path, bytes, bytes_);
-            if (result.status != SaveStatus::saved) {
-                if (result.status == SaveStatus::blocked && retries_ < 4) {
-                    ++retries_;
-                    due_ = now + 300;
-                    error_ = L"File locked. Retrying save…";
-                    return Outcome::retry;
-                }
-                error_ = L"Autosave failed. " + explain(result);
-                return Outcome::failed;
-            }
-            stamp_ = fileStamp(path);
+        auto result = pending_.get();
+        if (result.write.status == SaveStatus::blocked && retries_ < 4) {
+            ++retries_;
+            due_ = now + 300;
+            error_ = L"File locked. Retrying save…";
+            return Outcome::retry;
         }
-        bytes_ = std::move(bytes);
-        text_ = std::move(text);
-        savedRevision_ = revision;
+        if (!result.baseline) {
+            error_ = L"Autosave failed. " + explain(result.write);
+            return Outcome::failed;
+        }
+        const bool written = baseline_ != result.baseline;
+        baseline_ = std::move(result.baseline);
+        stamp_ = result.stamp;
+        savedRevision_ = writingRevision_;
         retries_ = 0;
         error_.clear();
-        return write ? Outcome::written : Outcome::unchanged;
-    } catch (const std::runtime_error&) {
+        return written ? Outcome::written : Outcome::unchanged;
+    } catch (const std::exception&) {
         error_ = L"Autosave failed. Your edits are still in the editor.";
         return Outcome::failed;
     }

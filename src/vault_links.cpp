@@ -68,7 +68,7 @@ ResolvedLink resolve(const VaultSnapshot& catalog, const fs::path& source,
     if (error || stop.stop_requested()) return {};
     const auto tryPath = [&](const fs::path& base) {
         const auto path = catalog.notes.find((base / target).lexically_normal());
-        return path == catalog.notes.end() ? std::nullopt : safeFile(root, canonicalVault, *path);
+        return path == catalog.notes.end() ? std::nullopt : safeFile(root, canonicalVault, path->first);
     };
 
     // An explicitly relative link is anchored to the current note's folder.
@@ -84,7 +84,7 @@ ResolvedLink resolve(const VaultSnapshot& catalog, const fs::path& source,
     }
 
     std::optional<fs::path> match;
-    for (const auto& path : catalog.notes) {
+    for (const auto& [path, stamp] : catalog.notes) {
         if (stop.stop_requested()) return {};
         if (!endsWithPath(path, target)) continue;
         if (match) return {LinkStatus::ambiguous, {}, {}};

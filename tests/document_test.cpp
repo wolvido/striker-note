@@ -30,22 +30,23 @@ void persistence(const fs::path& path) {
     session.edited(600);
     check(session.due() == 1250, "Save did not debounce");
     session.edited(1200);
-    session.deferForGesture(1850);
     session.edited(1950);
     check(session.due() == 2000, "Continuous input postponed save indefinitely");
-    const auto result = session.flush(path, 2000, [&] {
-        session.edited(2001);
-        return L"A\r\nsecond\r\nthird";
-    });
+    session.startSave(path, std::make_shared<const std::wstring>(L"A\r\nsecond\r\nthird"));
+    session.edited(2001);
+    check(session.saving() && !session.due(), "Overlapping write scheduled");
+    const auto result = session.finishSave(2002, true);
     check(result == Outcome::written && session.dirty() && session.due() == 2651,
           "An older write cleared a newer edit");
     check(readBytes(path) == std::string(utf8Bom) + "A\r\nsecond\nthird", "Changed BOM or line endings");
-    check(session.flush(path, 2651, [] { return L"B\r\nsecond\r\nthird"; }) == Outcome::written,
+    session.startSave(path, std::make_shared<const std::wstring>(L"B\r\nsecond\r\nthird"));
+    check(session.finishSave(2651, true) == Outcome::written,
           "Previous write did not advance baseline");
     check(!session.dirty() && !session.due(), "Successful flush left work pending");
     session.edited(3000);
     std::ofstream(path, std::ios::binary) << "external";
-    check(session.flush(path, 3100, [] { return L"C"; }) == Outcome::failed &&
+    session.startSave(path, std::make_shared<const std::wstring>(L"C"));
+    check(session.finishSave(3100, true) == Outcome::failed &&
           session.dirty() && !session.error().empty() && readBytes(path) == "external",
           "Conflict did not preserve both versions");
 }
@@ -63,6 +64,12 @@ void catalog(const fs::path& root) {
           initial->notes.contains(folder / L"a.md"), "Incorrect catalog membership");
     check(VaultCatalog::scan(root, initial, running) == initial, "Unchanged tree rebuilt");
     check(!VaultCatalog::scan(root, initial, [] { return true; }), "Cancelled scan published");
+    std::ofstream(folder / L"A.MD") << "new content";
+    const auto edited = VaultCatalog::scan(root, initial, running);
+    check(edited != initial && edited->listing(folder) == initial->listing(folder) &&
+          edited->notes.at(folder / L"A.MD") == fileStamp(folder / L"A.MD"),
+          "File edit must refresh search metadata without rebuilding the folder");
+    initial = edited;
     const auto moved = root.parent_path() / L"Moved";
     fs::rename(root, moved);
     auto failed = VaultCatalog::scan(root, initial, running);

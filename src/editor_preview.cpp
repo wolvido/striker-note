@@ -185,20 +185,24 @@ void EditorView::rebuildPreview() {
         const auto end = sourceEnd(start);
         Line line{start, end, 0, 0, std::wstring::npos, 0, 0, {}};
         while (paragraph < paragraphs.size() && paragraphs[paragraph].start < start) ++paragraph;
-        const auto* parsed = paragraph < paragraphs.size() ? &paragraphs[paragraph] : nullptr;
         if (inBlock) revealedThrough = blocks[nextBlock].end;
-        if (parsed && start >= revealedThrough && !parsed->spans.empty()) {
-            if (start != revealed_.line) {
-                line.heading = parsed->heading;
-                line.paragraph = paragraph;
-            } else if (std::ranges::any_of(parsed->spans, [](const auto& span) {
-                return span.style == MarkdownPreview::Style::code;
-            })) {
-                line.paragraph = paragraph;
-            }
-        }
+        if (paragraph < paragraphs.size() && start >= revealedThrough)
+            describeParagraph(line, paragraph);
         lines_.push_back(std::move(line));
         start = end + 1;
+    }
+}
+
+void EditorView::describeParagraph(Line& row, std::size_t index) const {
+    const auto& parsed = preview_->lines()[index];
+    if (parsed.spans.empty()) return;
+    if (row.start != revealed_.line) {
+        row.heading = parsed.heading;
+        row.paragraph = index;
+    } else if (std::ranges::any_of(parsed.spans, [](const auto& span) {
+        return span.style == MarkdownPreview::Style::code;
+    })) {
+        row.paragraph = index;
     }
 }
 
@@ -365,14 +369,14 @@ void EditorView::drawCell(const Cell& cell, float y, COLORREF tint) {
 UINT32 EditorView::displayPosition(const Cell& cell, const Line& line, long source) {
     if (!cell.content) return static_cast<UINT32>(std::clamp(source, line.start, line.end) - line.start);
     const auto& positions = cell.content->sourcePositions;
-    return static_cast<UINT32>(std::ranges::lower_bound(positions, source) - positions.begin());
+    return static_cast<UINT32>(std::ranges::lower_bound(positions, source - cell.content->sourceStart) - positions.begin());
 }
 
 long EditorView::sourcePosition(const Cell& cell, const Line& line, UINT32 display) {
     if (!cell.content) return std::min(line.end, line.start + static_cast<long>(display));
     const auto& positions = cell.content->sourcePositions;
     if (positions.empty()) return std::clamp(cell.content->sourceStart, line.start, line.end);
-    return display < positions.size() ? positions[display] : positions.back() + 1;
+    return cell.content->sourceStart + (display < positions.size() ? positions[display] : positions.back() + 1);
 }
 
 bool EditorView::toggleAt(float x, float y) {

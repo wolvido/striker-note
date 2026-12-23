@@ -34,11 +34,10 @@ bool SearchPanel::attach(HWND owner, HINSTANCE instance,
                             LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_NOTIFY);
     heading_ = child(L"STATIC", SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS | SS_NOPREFIX);
     empty_ = child(L"STATIC", SS_LEFT | SS_NOPREFIX);
-    buffer_ = child(MSFTEDIT_CLASS, ES_MULTILINE | ES_READONLY);
-    if (!input_ || !list_ || !heading_ || !empty_ || !buffer_ ||
+    if (!input_ || !list_ || !heading_ || !empty_ ||
         !rail_.attach(panel_, instance) || !listRail_.attach(panel_, instance) ||
         !SetWindowSubclass(list_, listProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
-        !excerpt_.attach(panel_, buffer_, instance, markdown_, [](WPARAM) { return false; },
+        !excerpt_.attach(panel_, instance, markdown_, [](WPARAM) { return false; },
             [] {}, [](long) { return false; }, [this] { rail_.update(wide_ ? excerpt_.window() : nullptr); }))
         return false;
     excerpt_.setLivePreview(true);
@@ -153,12 +152,10 @@ void SearchPanel::previewSelection() {
     auto label = hit.title;
     if (!hit.heading.empty()) label += L"  ›  " + hit.heading;
     SetWindowTextW(heading_,label.c_str());
-    SetWindowTextW(buffer_,hit.excerpt.empty() ? L"" : hit.excerpt.c_str());
+    excerpt_.load(hit.excerpt);
     const auto start = hit.position < 0 ? static_cast<long>(hit.excerpt.size()) :
         hit.position - hit.excerptStart;
     excerpt_.restoreSelection({start, start + static_cast<long>(hit.matched.size())});
-    markdown_.reset();
-    excerpt_.textChanged();
     excerpt_.ensureLayout();
     excerpt_.setOffset(0);
     if (hit.position >= 0) SendMessageW(excerpt_.window(), EM_SCROLLCARET, 0, 0);

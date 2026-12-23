@@ -1,5 +1,7 @@
 #pragma once
 
+#include "file_stamp.h"
+
 #include <windows.h>
 #include <atomic>
 #include <condition_variable>
@@ -8,7 +10,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <thread>
 #include <vector>
 
@@ -34,7 +35,7 @@ struct VaultSnapshot {
             return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
         }
     };
-    std::set<std::filesystem::path, PathLess> notes;
+    std::map<std::filesystem::path, FileStamp, PathLess> notes;
     bool partial = false;
     bool rootOnly = false;
     Listing listing(const std::filesystem::path& folder) const;

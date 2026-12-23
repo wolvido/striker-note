@@ -17,7 +17,7 @@ struct BlockText {
     };
     std::wstring text;
     std::vector<Run> runs;
-    std::vector<long> sourcePositions;
+    std::vector<long> sourcePositions; // offsets relative to sourceStart
     long sourceStart = 0;
     std::vector<CodeToken> syntax;
 };

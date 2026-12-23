@@ -17,18 +17,19 @@
 
 #include "preview.h"
 
-std::wstring richEditText(HWND editor, bool useCrLf);
+#include "text_buffer.h"
 
 class EditorView {
 public:
     static constexpr int sideInset = 32;
-    bool attach(HWND parent, HWND buffer, HINSTANCE instance, MarkdownPreview& preview,
+    bool attach(HWND parent, HINSTANCE instance, MarkdownPreview& preview,
                 std::function<bool(WPARAM)> wheel, std::function<void()> interrupt,
-                std::function<bool(long)> follow, std::function<void()> rail);
+                std::function<bool(long)> follow, std::function<void()> rail,
+                std::function<void()> edited = {}, std::function<bool()> dirty = {});
     ~EditorView();
     HWND window() const { return window_; }
-    void textChanged();
-    void selectionChanged();
+    void load(std::wstring_view source);
+    TextBuffer::Snapshot content() const { return buffer_.snapshot(); }
     void setLivePreview(bool enabled);
     void setViewportWidth(std::optional<int> pixels);
     void setOffset(double value);
@@ -37,7 +38,7 @@ public:
     bool hasLayoutWork() const { return nextPending_ < lines_.size() && !viewportPixels_; }
     void layoutSlice();
     std::wstring_view snapshot();
-    struct Selection { long anchor{}, caret{}; };
+    using Selection = TextBuffer::Selection;
     Selection saveSelection() const;
     void restoreSelection(Selection saved);
     bool composing() const { return composing_; }
@@ -123,7 +124,14 @@ private:
     void select(long anchor, long position);
     void revealCaret();
     void keyboard(WPARAM key, LPARAM flags);
-    LRESULT input(UINT message, WPARAM wParam, LPARAM lParam);
+    void selectionChanged();
+    void edited(Selection replaced);
+    bool updateLine(Selection replaced);
+    void describeParagraph(Line& row, std::size_t index) const;
+    void replace(std::wstring_view text, TextBuffer::Action action = TextBuffer::Action::single,
+                 long caretAfter = -1);
+    void erase(bool forward, bool word);
+    void paste();
     void updateRail();
     void pointer(LPARAM position, bool extend, bool word);
     void contextMenu(LPARAM position);
@@ -139,12 +147,16 @@ private:
     static constexpr float topInset = 7.0f;
     static constexpr float bottomInset = 12.0f;
     HWND window_{};
-    HWND buffer_{};
+    TextBuffer buffer_;
+    std::function<void()> edited_;
+    std::function<bool()> dirty_;
+    wchar_t highSurrogate_{};
     std::function<bool(WPARAM)> wheel_;
     std::function<void()> interrupt_;
     std::function<bool(long)> follow_;
     std::function<void()> rail_;
-    std::wstring text_;
+    TextBuffer::Snapshot rendered_;
+    std::wstring_view text_;
     std::vector<Line> lines_;
     std::unordered_map<std::size_t, std::vector<Cell>> layouts_;
     MarkdownPreview* preview_{};
@@ -167,8 +179,6 @@ private:
     float layoutWidth_ = 1;
     unsigned dpi_ = 96;
     double offset_ = 0;
-    // Rich Edit owns the range. Its sorted endpoints omit direction.
-    bool reversed_ = false;
     bool composing_ = false;
     float preferredX_ = -1;
     bool needsText_ = true;
