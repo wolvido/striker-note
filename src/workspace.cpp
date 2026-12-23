@@ -35,18 +35,32 @@ Document* Workspace::find(const fs::path& path) const {
     return nullptr;
 }
 
+void Workspace::consumeBlank() {
+    if (!blankSelected()) return;
+    const auto blank = current_;
+    current_ = nullptr;
+    std::erase_if(tabs_, [blank](const auto& tab) { return tab.get() == blank; });
+}
+
 Document* Workspace::add(std::unique_ptr<Document> doc) {
+    if (doc->path().empty()) return tabs_.emplace_back(std::move(doc)).get();
     if (auto* open = find(doc->path())) return open;
     // A reopened note becomes the target of older Back locations.
     for (auto& location : history_)
         if (samePath(*location.file, doc->path())) location.file = doc->reference();
+    if (blankSelected()) {
+        const auto slot = std::ranges::find_if(tabs_, [&](const auto& tab) { return tab.get() == current_; });
+        current_ = nullptr;
+        *slot = std::move(doc);
+        return slot->get();
+    }
     return tabs_.emplace_back(std::move(doc)).get();
 }
 
 void Workspace::select(Document* target, bool focusNote) {
     current_ = target;
     if (focusNote) leaveSettings();
-    if (!target) return;
+    if (!target || blankSelected()) return;
     const auto& doc = *target;
     std::erase_if(recent_, [&](const auto& ref) { return samePath(*ref, doc.path()); });
     recent_.insert(recent_.begin(), doc.reference());
@@ -54,7 +68,7 @@ void Workspace::select(Document* target, bool focusNote) {
 }
 
 void Workspace::remember(const Location& from, bool jumped) {
-    if (from.file && current_ && (jumped || from.file != current_->reference()))
+    if (from.file && current() && (jumped || from.file != current_->reference()))
         history_.push_back(from);
 }
 

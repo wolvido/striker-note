@@ -69,6 +69,10 @@ constexpr UINT updateInstallId = 124;
 constexpr UINT updateAutoId = 125;
 constexpr UINT switchVaultId = 126;
 constexpr UINT treeSurfaceId = 127;
+constexpr UINT newTabId = 128;
+constexpr UINT newNoteId = 129;
+constexpr UINT goToId = 130;
+constexpr UINT loadingId = 131;
 constexpr UINT appIconId = 201;
 constexpr UINT_PTR refreshTimer = 1;
 constexpr UINT_PTR frameTimer = 3;
@@ -165,7 +169,7 @@ public:
     HWND tree{};
     HWND treeSurface{};
     HWND vaultName{};
-    HWND emptyState{};
+    HWND emptyState{}, newNoteButton{}, goToButton{}, loading{};
     HWND status{};
     HWND openButton{};
     HWND searchButton{};
@@ -221,7 +225,7 @@ public:
     std::deque<fs::path> launchRequests;
     bool livePreview = getSetting(L"EditorMode") != L"source";
     bool sidebarVisible = true;
-    int sidebarWidth = 242;
+    int sidebarWidth = 242, dragStartWidth = 242;
     std::optional<int> pendingSidebarWidth;
     bool draggingSidebar = false;
     bool scrollLayoutQueued = false;
@@ -250,7 +254,9 @@ public:
     }
 
     bool createControls() {
-        ui::setDark(getSetting(L"Theme") == L"dark");
+        loading = control(L"STATIC", L"", SS_OWNERDRAW, loadingId);
+        newNoteButton = control(L"BUTTON", L"New note", WS_TABSTOP | BS_OWNERDRAW, newNoteId);
+        goToButton = control(L"BUTTON", L"Go to file", WS_TABSTOP | BS_OWNERDRAW, goToId);
         const auto savedWidth = getSetting(L"SidebarWidth");
         if (!savedWidth.empty()) {
             wchar_t* end = nullptr;
@@ -300,7 +306,7 @@ public:
             0, 0, 0, 0, window, nullptr, instance, nullptr);
         emptyState = control(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS);
         status = control(L"STATIC", L"", SS_LEFTNOWORDWRAP | SS_CENTERIMAGE | SS_PATHELLIPSIS);
-        if (!openButton || !title || !feedback || !previewButton || !themeButton || !sidebarButton ||
+        if (!loading || !newNoteButton || !goToButton || !openButton || !title || !feedback || !previewButton || !themeButton || !sidebarButton ||
             !minimizeButton || !maximizeButton || !closeWindowButton || !vaultName ||
             !emptyState || !treeSurface || !tree || !status || !searchButton || !findInput ||
             !findPrevious || !findNext || !findClose || !findStatus || !settingsButton ||
@@ -316,7 +322,7 @@ public:
                     else showSettings();
                 } else if (close) closeTab(index);
                 else if (index < tabs().size()) selectTab(index);
-            }, [this] { chooseNote(); }))
+            }, [this] { newTab(); }))
             return false;
         if (!treeView.initialize() ||
             !splitter.attach(window, instance, [this](int x, bool commit) { resizeSidebar(x, commit); }) ||
@@ -325,6 +331,7 @@ public:
             !SetWindowSubclass(tree, treeProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
             !SetWindowSubclass(title, titleProc, 1, reinterpret_cast<DWORD_PTR>(this)))
             return false;
+        SetWindowPos(loading, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         setFonts();
         applyTheme(false);
         update();
@@ -461,6 +468,7 @@ public:
             positions = DeferWindowPos(positions, child, nullptr, x, y, w, h,
                 SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_NOZORDER | visibility);
         };
+        if (loading) place(loading, 0, 0, width, height);
         place(openButton, px(12), px(8), px(32), px(32));
         place(searchButton, px(view.sidebar ? 49 : 86), px(8), px(32), px(32));
         place(sidebarButton, view.sidebar ? view.sidebar - px(43) : px(49), px(8), px(32), px(32));
@@ -478,7 +486,15 @@ public:
         place(themeButton, themeX, footer + px(2), px(32), view.footer - px(4));
         place(settingsButton, settingsX, footer + px(2), px(32), view.footer - px(4));
         place(previewButton, previewX, footer + px(4), px(94), view.footer - px(8));
-        place(emptyState, left + px(20), top + bodyHeight / 2 - px(16),
+        const bool welcome = !current() && !settingsSelected();
+        const int center = left + bodyWidth / 2;
+        const int actionY = top + bodyHeight / 2;
+        const int button = std::min(px(132), std::max(1, bodyWidth / 2 - px(16)));
+        place(newNoteButton, center - (root.empty() ? button / 2 : button + px(5)), actionY,
+              button, px(38), welcome ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        place(goToButton, center + px(5), actionY, button, px(38),
+              welcome && !root.empty() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        place(emptyState, left + px(20), actionY - px(54),
               std::max(0, bodyWidth - px(40)), px(32),
               !current() && !settingsSelected() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
         place(status, left + px(20), footer,
@@ -609,7 +625,12 @@ public:
         const auto next = std::clamp(MulDiv(x, 96, view.dpi), sidebarMinimum, maximum);
         if (!commit) {
             if (!draggingSidebar && next == sidebarWidth) return;
+            if (!draggingSidebar) dragStartWidth = sidebarWidth;
             draggingSidebar = true;
+            if (next == sidebarMinimum) {
+                ReleaseCapture(); // WM_CAPTURECHANGED commits this same pointer position.
+                return;
+            }
             pendingSidebarWidth = next;
             wheel.cancel();
             armFrameClock();
@@ -618,6 +639,12 @@ public:
         const bool refitEditor = draggingSidebar || sidebarWidth != next;
         draggingSidebar = false;
         pendingSidebarWidth.reset();
+        if (next == sidebarMinimum && sidebarVisible) {
+            sidebarWidth = std::max(dragStartWidth, sidebarMinimum + 1);
+            toggleSidebar();
+            stopFrameClockIfIdle();
+            return;
+        }
         sidebarWidth = next;
         if (refitEditor) layout(view.sidebar);
         setSetting(L"SidebarWidth", std::to_wstring(sidebarWidth));
@@ -909,7 +936,7 @@ public:
     }
 
     std::size_t tabIndex() const {
-        const auto it = std::ranges::find_if(tabs(), [this](const auto& tab) { return tab.get() == current(); });
+        const auto it = std::ranges::find_if(tabs(), [this](const auto& tab) { return tab.get() == documents.selected(); });
         return it == tabs().end() ? TabStrip::noTab : static_cast<std::size_t>(it - tabs().begin());
     }
 
@@ -922,7 +949,7 @@ public:
         std::vector<TabStrip::Item> labels;
         labels.reserve(tabs().size());
         for (const auto& tab : tabs())
-            labels.push_back({tab->path().stem().wstring(), tab->dirty(), !tab->session.error().empty()});
+            labels.push_back({tab->path().empty() ? L"New tab" : tab->path().stem().wstring(), tab->dirty(), !tab->session.error().empty()});
         if (settingsOpen()) labels.push_back({L"Settings", false});
         tabStrip.update(std::move(labels), settingsSelected() ? tabs().size() : tabIndex());
         const auto vaultTitle = root.filename().wstring();
@@ -930,8 +957,8 @@ public:
             (L"Switch vault. Current vault: " + (vaultTitle.empty() ? root.wstring() : vaultTitle)).c_str());
         EnableWindow(previewButton, current() && !settingsSelected());
         if (!current()) {
-            SetWindowTextW(emptyState, root.empty() ? L"Open a vault to start writing."
-                                                    : L"Choose a note from the file list.");
+            SetWindowTextW(emptyState, root.empty() ? L"Striker Note" : L"New tab");
+            SetWindowTextW(newNoteButton, root.empty() ? L"Open vault" : L"New note");
         }
         ShowWindow(emptyState, !current() && !settingsSelected() ? SW_SHOWNA : SW_HIDE);
         ShowWindow(title, current() && !settingsSelected() ? SW_SHOWNA : SW_HIDE);
@@ -954,7 +981,7 @@ public:
         const auto footer = current() ? (relative.empty() ? note() : relative).wstring() +
             (livePreview ? L"    Live Preview" : L"    Source") +
             (dirty() ? (current()->session.error().empty() ? L"  ·  Saving…" : L"  ·  Unsaved") : L"  ·  UTF-8") :
-            root.empty() ? L"Open a vault to start writing.  Ctrl+O" : L"Choose a Markdown file in " + root.wstring();
+            root.empty() ? L"Open a vault to start writing.  Ctrl+O" : L"Ctrl+N   New note     Ctrl+P   Go to file";
         SetWindowTextW(status, settingsSelected() ? L"" : footer.c_str());
     }
 
@@ -1440,7 +1467,7 @@ public:
     }
 
     void activate(Document* doc, bool selectNote = true) {
-        if (current() == doc) {
+        if (documents.selected() == doc) {
             if (selectNote) leaveSettings();
             return;
         }
@@ -1459,7 +1486,7 @@ public:
         if (!current() || !pathInVault(note(), root).empty()) setSetting(L"LastNote", note().native());
         update();
         if (!current()) {
-            if (!settingsSelected()) SetFocus(tree);
+            if (!settingsSelected()) SetFocus(newNoteButton);
             return;
         }
         if (settingsSelected()) return;
@@ -1472,6 +1499,7 @@ public:
 
     bool openNote(const fs::path& path) {
         if (auto* open = documents.find(path)) {
+            documents.consumeBlank();
             activate(open);
             return true;
         }
@@ -1488,7 +1516,7 @@ public:
     void closeTab(std::size_t index) {
         if (index >= tabs().size()) return;
         cancelLink();
-        const auto active = tabs()[index].get() == current();
+        const auto active = tabs()[index].get() == documents.selected();
         if (active) commitTitle(false);
         if (!confirmClose(*tabs()[index])) return;
         if (active && tabs().size() == 1) activate(nullptr, !settingsSelected());
@@ -1730,6 +1758,40 @@ public:
         if (!selected.empty() && !samePath(selected, root) && confirmCloseAll()) openRoot(selected);
     }
 
+    void newTab() {
+        searchPanel.hide();
+        cancelLink();
+        activate(documents.add(std::make_unique<Document>(fs::path{})));
+    }
+
+    void newNote() {
+        if (root.empty()) {
+            chooseVault();
+            return;
+        }
+        searchPanel.hide();
+        for (unsigned n = 0;; ++n) {
+            const auto name = n ? L"Untitled " + std::to_wstring(n) : std::wstring(L"Untitled");
+            const auto path = root / (name + L".md");
+            if (documents.find(path)) continue;
+            const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                          CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) {
+                if (GetLastError() == ERROR_FILE_EXISTS) continue;
+                update(L"Could not create a note in this vault. Check folder permissions.", true);
+                return;
+            }
+            CloseHandle(file);
+            catalog.refresh();
+            visit(path);
+            if (current() && samePath(note(), path)) {
+                SetFocus(title);
+                SendMessageW(title, EM_SETSEL, 0, -1);
+            }
+            return;
+        }
+    }
+
     void chooseNote() {
         if (root.empty()) {
             chooseVault();
@@ -1920,10 +1982,34 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         case WM_DRAWITEM: {
             const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (app->loading && item->hwndItem == app->loading) {
+                const auto& theme = ui::colors();
+                const auto dc = item->hDC;
+                const int saved = SaveDC(dc);
+                const auto dpi = GetDpiForWindow(window);
+                const int size = MulDiv(56, dpi, 96);
+                const int mid = item->rcItem.bottom / 2;
+                ui::fill(dc, item->rcItem, theme.paper);
+                DrawIconEx(dc, (item->rcItem.right - size) / 2, mid - size,
+                           LoadIconW(app->instance, MAKEINTRESOURCEW(appIconId)),
+                           size, size, 0, nullptr, DI_NORMAL);
+                SetBkMode(dc, TRANSPARENT);
+                SelectObject(dc, app->editorFont);
+                SetTextColor(dc, theme.text);
+                RECT label{0, mid + size / 5, item->rcItem.right, mid + size};
+                DrawTextW(dc, L"Striker Note", -1, &label, DT_CENTER | DT_SINGLELINE);
+                label.top += size / 2;
+                label.bottom += size;
+                SelectObject(dc, app->uiFont);
+                SetTextColor(dc, theme.secondary);
+                DrawTextW(dc, L"Loading…", -1, &label, DT_CENTER | DT_SINGLELINE);
+                RestoreDC(dc, saved);
+                return TRUE;
+            }
             if (item->CtlType == ODT_BUTTON) {
                 if (!app->drawIconButton(*item))
                     ui::paintButton(*item, app->uiFont, GetDpiForWindow(window),
-                                    false, ui::colors().paper);
+                                    item->CtlID == newNoteId, ui::colors().paper);
                 return TRUE;
             }
             break;
@@ -1943,7 +2029,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_COMMAND:
-            if (LOWORD(wParam) == openVaultId || LOWORD(wParam) == switchVaultId) app->chooseVault();
+            if (LOWORD(wParam) == newTabId) app->newTab();
+            else if (LOWORD(wParam) == newNoteId) app->newNote();
+            else if (LOWORD(wParam) == goToId) app->toggleSearch();
+            else if (LOWORD(wParam) == openVaultId || LOWORD(wParam) == switchVaultId) app->chooseVault();
             else if (LOWORD(wParam) == searchId) app->toggleSearch();
             else if (LOWORD(wParam) == findId && !lParam) app->showFind();
             else if (LOWORD(wParam) == findId && HIWORD(wParam) == EN_CHANGE) app->refreshFind(true);
@@ -2119,7 +2208,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     type.hInstance = instance;
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(appIconId));
-    type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ui::setDark(getSetting(L"Theme") == L"dark");
+    type.hbrBackground = CreateSolidBrush(ui::colors().paper);
     type.lpszClassName = windowClass;
     RegisterClassW(&type);
     const HWND window = CreateWindowExW(0, windowClass, L"Striker Note", WS_OVERLAPPEDWINDOW |
@@ -2131,6 +2221,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 1;
     }
     ACCEL shortcuts[] = {
+        {FVIRTKEY | FCONTROL, 'T', newTabId},
+        {FVIRTKEY | FCONTROL, 'N', newNoteId},
         {FVIRTKEY | FCONTROL, 'O', openVaultId},
         {FVIRTKEY | FCONTROL, 'P', searchId},
         {FVIRTKEY | FCONTROL, 'F', findId},
@@ -2148,8 +2240,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetWindowPos(window, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     ShowWindow(window, SW_SHOWMAXIMIZED);
+    UpdateWindow(app.loading);
     if (path.empty()) app.restore();
     else app.openLaunchPath(path);
+    DestroyWindow(app.loading);
+    app.loading = nullptr;
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     PostMessageW(window, WM_TIMER, updateTimer, 0);
 
     MSG message{};

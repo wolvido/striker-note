@@ -43,7 +43,10 @@ public:
     Document* add(std::unique_ptr<Document> doc);
     void remove(std::size_t index);
     void reset();
-    Document* current() const { return current_; }
+    Document* selected() const { return current_; }
+    bool blankSelected() const { return current_ && current_->path().empty(); }
+    Document* current() const { return blankSelected() ? nullptr : current_; }
+    void consumeBlank();
     void select(Document* doc, bool focusNote);
     bool settingsOpen() const { return settings_ != Settings::closed; }
     bool settingsSelected() const { return settings_ == Settings::active; }

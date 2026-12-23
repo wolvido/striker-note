@@ -18,7 +18,7 @@ public:
 
     static constexpr auto noTab = std::numeric_limits<std::size_t>::max();
     bool attach(HWND parent, HINSTANCE instance, std::function<void(std::size_t, bool)> click,
-                std::function<void()> openNote);
+                std::function<void()> newTab);
     HWND window() const { return window_; }
     void update(std::vector<Item> tabs, std::size_t selected);
     void setFont(HFONT font);
@@ -52,5 +52,5 @@ private:
     bool tracking_ = false;
     std::vector<Item> tabs_;
     std::function<void(std::size_t, bool)> click_;
-    std::function<void()> openNote_;
+    std::function<void()> newTab_;
 };

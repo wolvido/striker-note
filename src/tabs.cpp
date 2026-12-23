@@ -10,7 +10,7 @@ constexpr wchar_t className[] = L"StrikerNote.Tabs";
 }
 
 bool TabStrip::attach(HWND parent, HINSTANCE instance, std::function<void(std::size_t, bool)> click,
-                      std::function<void()> openNote) {
+                      std::function<void()> newTab) {
     WNDCLASSW type{};
     type.lpfnWndProc = windowProc;
     type.hInstance = instance;
@@ -18,7 +18,7 @@ bool TabStrip::attach(HWND parent, HINSTANCE instance, std::function<void(std::s
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     click_ = std::move(click);
-    openNote_ = std::move(openNote);
+    newTab_ = std::move(newTab);
     window_ = CreateWindowExW(0, className, L"Open notes", WS_CHILD | WS_VISIBLE,
                               0, 0, 0, 0, parent, nullptr, instance, this);
     return window_ != nullptr;
@@ -182,7 +182,7 @@ LRESULT CALLBACK TabStrip::windowProc(HWND window, UINT message, WPARAM wParam, 
         case WM_LBUTTONUP:
         case WM_MBUTTONUP: {
             const auto hit = strip->hitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-            if (hit.add && message == WM_LBUTTONUP) strip->openNote_();
+            if (hit.add && message == WM_LBUTTONUP) strip->newTab_();
             else if (hit.index != noTab)
                 strip->click_(hit.index, hit.close || message == WM_MBUTTONUP);
             return 0;
