@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StrikerNote VERSION 0.17.0 LANGUAGES CXX RC)
+project(StrikerNote VERSION 0.18.0 LANGUAGES CXX RC)
 
 include(FetchContent)
 if(POLICY CMP0135)
@@ -37,11 +37,11 @@ target_include_directories(StrikerCore PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/g
 target_link_libraries(StrikerCore PRIVATE StrikerLexilla ole32)
 
 add_executable(StrikerNote WIN32 src/main.cpp src/workspace.cpp src/navigation.cpp src/editor_view.cpp
-  src/editor_preview.cpp src/tabs.cpp src/ui.cpp src/vault_links.cpp src/vault_search.cpp src/search_store.cpp
+  src/editor_images.cpp src/editor_preview.cpp src/tabs.cpp src/ui.cpp src/vault_links.cpp src/vault_search.cpp src/search_store.cpp
   src/search_panel.cpp src/updater.cpp src/vault_tree.cpp src/vault_tree_view.cpp src/windows.rc)
 set_source_files_properties(src/windows.rc PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/striker.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/striker.ico")
-target_link_libraries(StrikerNote PRIVATE StrikerCore comctl32 ole32 shell32 uuid gdi32 advapi32 uxtheme imm32 d2d1 dwrite dwmapi winhttp bcrypt)
+target_link_libraries(StrikerNote PRIVATE StrikerCore comctl32 ole32 shell32 uuid gdi32 advapi32 uxtheme imm32 windowscodecs d2d1 dwrite dwmapi winhttp bcrypt)
 if(MSVC)
   set_property(TARGET StrikerNote StrikerCore StrikerLexilla PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
   target_compile_options(StrikerLexilla PRIVATE /utf-8)
@@ -72,8 +72,8 @@ if(BUILD_TESTING)
   striker_test(Preview tests/preview_test.cpp)
   striker_test(Document tests/document_test.cpp)
   striker_test(EditorLayout tests/editor_layout_test.cpp)
-  target_sources(EditorLayoutTests PRIVATE src/editor_view.cpp src/editor_preview.cpp src/ui.cpp)
-  target_link_libraries(EditorLayoutTests PRIVATE gdi32 imm32 d2d1 dwrite)
+  target_sources(EditorLayoutTests PRIVATE src/editor_view.cpp src/editor_images.cpp src/editor_preview.cpp src/ui.cpp)
+  target_link_libraries(EditorLayoutTests PRIVATE gdi32 imm32 windowscodecs d2d1 dwrite)
   add_test(NAME Workspace COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/workspace_test.py" "$<TARGET_FILE:StrikerNote>")
   set_tests_properties(Workspace PROPERTIES TIMEOUT 90)

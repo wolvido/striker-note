@@ -19,7 +19,9 @@ if (!$multi -and !($cache -match '^CMAKE_BUILD_TYPE:STRING=Release$')) {
 if ($LASTEXITCODE) { throw 'Build failed.' }
 & $ctest[0] --test-dir $Build -C Release --output-on-failure --no-tests=error
 if ($LASTEXITCODE) { throw 'Tests failed.' }
-$exe = if ($multi) { "$Build/Release/StrikerNote.exe" } else { "$Build/StrikerNote.exe" }
+$runtime = ($cache -match '^CMAKE_RUNTIME_OUTPUT_DIRECTORY:') -replace '^.*?=', ''
+if (!$runtime) { $runtime = $Build }
+$exe = if ($multi) { "$runtime/Release/StrikerNote.exe" } else { "$runtime/StrikerNote.exe" }
 & "$PSScriptRoot/Package.ps1" -Exe $exe -Compiler $Compiler -Output build/local-release
 if (!$Publish) { return }
 

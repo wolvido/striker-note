@@ -37,9 +37,11 @@ bool SearchPanel::attach(HWND owner, HINSTANCE instance,
     if (!input_ || !list_ || !heading_ || !empty_ ||
         !rail_.attach(panel_, instance) || !listRail_.attach(panel_, instance) ||
         !SetWindowSubclass(list_, listProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
-        !excerpt_.attach(panel_, instance, markdown_, [](WPARAM) { return false; },
-            [] {}, [](long) { return false; }, [this] { rail_.update(wide_ ? excerpt_.window() : nullptr); }))
+        !previewSurface_.create(panel_, instance))
         return false;
+    excerpt_.bind(markdown_, [](WPARAM) { return false; }, [] {}, [](long) { return false; },
+                  [this] { rail_.update(wide_ ? excerpt_.window() : nullptr); });
+    previewSurface_.present(&excerpt_);
     excerpt_.setLivePreview(true);
     SendMessageW(input_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Find a note…"));
     SendMessageW(input_, EM_SETLIMITTEXT, 220, 0);
@@ -56,8 +58,20 @@ std::wstring SearchPanel::queryText() const {
     return text;
 }
 
-void SearchPanel::show() {
+UINT SearchPanel::selectedCommand() const {
+    const auto index = static_cast<std::size_t>(SendMessageW(list_, LB_GETCURSEL, 0, 0));
+    return index < hits_.size() ? hits_[index].command : 0;
+}
+
+void SearchPanel::shortcutPrompt(const std::wstring& hint) {
+    SendMessageW(input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(hint.c_str()));
+}
+
+void SearchPanel::show(bool commands) {
     if (!panel_) return;
+    commands_ = commands;
+    KillTimer(panel_, queryTimer);
+    shortcutPrompt(commands ? L"Run a command…    F2 to change shortcut" : L"Find a note…");
     changeSuppressed_ = true;
     SetWindowTextW(input_, L"");
     changeSuppressed_ = false;
@@ -79,7 +93,7 @@ void SearchPanel::fit() {
     GetClientRect(GetParent(panel_), &bounds);
     const auto dpi = GetDpiForWindow(panel_);
     const auto px = [dpi](int dip) { return MulDiv(dip, dpi, 96); };
-    const auto width = std::clamp(bounds.right - px(48), 1L, static_cast<long>(px(880)));
+    const auto width = std::clamp(bounds.right - px(48), 1L, static_cast<long>(px(commands_ ? 540 : 880)));
     const auto height = std::clamp(bounds.bottom - px(96), 1L, static_cast<long>(px(505)));
     SetWindowPos(panel_, HWND_TOP, (bounds.right - width) / 2, px(56), width, height,
                  SWP_NOACTIVATE | SWP_NOCOPYBITS);
@@ -101,7 +115,6 @@ void SearchPanel::fonts() {
     SendMessageW(input_,WM_SETFONT,reinterpret_cast<WPARAM>(bold_),TRUE);
     SendMessageW(heading_,WM_SETFONT,reinterpret_cast<WPARAM>(bold_),TRUE);
     SendMessageW(empty_,WM_SETFONT,reinterpret_cast<WPARAM>(normal_),TRUE);
-    SendMessageW(list_,LB_SETITEMHEIGHT,0,MulDiv(69,dpi,96));
     if (oldNormal) DeleteObject(oldNormal);
     if (oldBold) DeleteObject(oldBold);
 }
@@ -114,7 +127,8 @@ void SearchPanel::layout() {
     GetClientRect(panel_,&rect);
     const auto width = rect.right;
     const auto height = rect.bottom;
-    wide_ = width >= px(700);
+    wide_ = !commands_ && width >= px(700);
+    SendMessageW(list_, LB_SETITEMHEIGHT, 0, px(commands_ ? 38 : 69));
     const int listWidth = wide_ ? width * 43 / 100 : width - px(24);
     const int left = px(12) + listWidth + px(8);
     MoveWindow(input_,px(17),px(18),width-px(34),px(26),TRUE);
@@ -146,6 +160,7 @@ void SearchPanel::setHits(std::vector<SearchHit> hits, const wchar_t* empty) {
 }
 
 void SearchPanel::previewSelection() {
+    if (commands_) return;
     const auto index = static_cast<std::size_t>(SendMessageW(list_,LB_GETCURSEL,0,0));
     if (index >= hits_.size()) return;
     const auto& hit = hits_[index];
@@ -204,7 +219,17 @@ void SearchPanel::paintRow(const DRAWITEMSTRUCT& item) const {
     SelectObject(item.hDC,bold_);
     SetTextColor(item.hDC,palette.text);
     constexpr UINT style = DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX | DT_VCENTER;
+    if (commands_) {
+        area.top = item.rcItem.top;
+        area.bottom = item.rcItem.bottom;
+        SelectObject(item.hDC,normal_);
+        SetTextColor(item.hDC,palette.secondary);
+        DrawTextW(item.hDC,hit.snippet.c_str(),-1,&area,style | DT_RIGHT);
+        area.right -= px(122);
+        SetTextColor(item.hDC,palette.text);
+    }
     DrawTextW(item.hDC,hit.title.c_str(),-1,&area,style);
+    if (commands_) return;
     SelectObject(item.hDC,normal_);
     SetTextColor(item.hDC,palette.secondary);
     area.top = area.bottom;
@@ -256,6 +281,7 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_COMMAND: {
             const auto child = reinterpret_cast<HWND>(lParam);
             if (child==input_ && HIWORD(wParam)==EN_CHANGE && !changeSuppressed_) {
+                if (commands_) { search_(queryText()); return 0; }
                 setHits({}, L"Searching…");
                 SetTimer(panel_,queryTimer,80,nullptr);
             } else if (child==list_ && HIWORD(wParam)==LBN_SELCHANGE) previewSelection();

@@ -17,6 +17,7 @@ struct SearchHit {
     std::wstring title, folder, heading, snippet, excerpt, matched;
     long position = -1;
     long excerptStart = 0;
+    UINT command = 0;
 };
 
 struct SearchDraft {

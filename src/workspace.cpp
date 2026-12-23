@@ -68,8 +68,10 @@ void Workspace::select(Document* target, bool focusNote) {
 }
 
 void Workspace::remember(const Location& from, bool jumped) {
-    if (from.file && current() && (jumped || from.file != current_->reference()))
-        history_.push_back(from);
+    constexpr std::size_t limit = 256;
+    if (!from.file || !current() || (!jumped && from.file == current_->reference())) return;
+    history_.push_back(from);
+    if (history_.size() > limit) history_.pop_front();
 }
 
 std::optional<Location> Workspace::previous() const {

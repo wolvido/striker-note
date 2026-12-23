@@ -10,7 +10,10 @@ public:
                 std::function<void(std::wstring)> search,
                 std::function<void(SearchHit)> open,
                 std::function<void()> close);
-    void show();
+    void show(bool commands = false);
+    UINT selectedCommand() const;
+    void shortcutPrompt(const std::wstring& hint);
+    bool commands() const { return commands_; }
     void hide();
     bool visible() const;
     EditorView* pendingLayout() {
@@ -36,9 +39,11 @@ private:
     HFONT normal_{}, bold_{};
     unsigned dpi_{};
     bool changeSuppressed_ = false;
+    bool commands_ = false;
     bool wide_ = true;
     std::vector<SearchHit> hits_;
     MarkdownPreview markdown_;
+    EditorSurface previewSurface_;
     EditorView excerpt_;
     ScrollRail rail_;
     ScrollRail listRail_;

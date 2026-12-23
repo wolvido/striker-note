@@ -26,6 +26,7 @@ public:
     // Caller guarantees only this logical line changed. Return its index or
     // decline if the edit may change the structure of adjacent Markdown.
     std::optional<std::size_t> updateLine(std::shared_ptr<const std::wstring> text, long start, long end);
+    std::optional<long> footnoteAt(std::wstring_view source, long position) const;
     std::optional<WikiTarget> wikiLinkAt(std::wstring_view source, long position) const;
     std::optional<long> headingPosition(std::wstring_view source, std::wstring_view heading) const;
     const std::vector<MarkdownBlock>& blocks() const { return blocks_; }
@@ -40,7 +41,7 @@ public:
     };
     Reveal reveal(CHARRANGE selection) const;
 
-    enum class Style { plain, marker, bold, italic, boldItalic, code, link };
+    enum class Style { plain, marker, bold, italic, boldItalic, code, link, strike, highlight, footnote, math };
 
     struct Span {
         long start;

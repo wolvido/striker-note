@@ -40,6 +40,33 @@ void history() {
     check(!b.canUndo() && !b.canRedo() && b.size() == 0, "Reload");
 }
 
+void boundedHistory() {
+    TextBuffer b;
+    b.load(L"");
+    const std::wstring chunk(3 * 1024 * 1024, L'x');
+    for (int i = 0; i < 12; ++i) {
+        b.replace({0,0}, chunk);
+        b.replace({0,b.size()}, L"");
+    }
+    int steps = 0;
+    while (b.undo()) {
+        ++steps;
+        check(b.size() == (steps % 2 ? static_cast<long>(chunk.size()) : 0), "Undo continuity");
+    }
+    check(steps >= 8 && steps <= 11, "Old backing strings were not evicted");
+    for (int i = 0; i < steps; ++i) check(b.redo().has_value(), "Redo continuity");
+    check(!b.canRedo() && !b.size(), "Redo end");
+    b.load(std::wstring(18 * 1024 * 1024, L'a'));
+    auto saved = b.snapshot();
+    for (int i = 0; i < 40; ++i) b.replace({1000,1000}, L"x");
+    for (int i = 0; i < 40; ++i) check(b.undo().has_value(), "Shared source charged repeatedly");
+    b.replace({0,b.size()}, L"");
+    check(b.undo() && *b.snapshot() == *saved, "Oversized deletion lost undo");
+    check(b.redo() && !b.size(), "Oversized deletion lost redo");
+    b.load(L"");
+    check(!b.canUndo() && !b.canRedo() && saved->front() == L'a', "Snapshot survived reload");
+}
+
 void unicode() {
     for (auto cluster : {L"\U0001F642", L"e\u0301", L"\U0001F469\u200d\U0001F4BB",
                          L"\U0001F1F5\U0001F1ED"}) {
@@ -79,6 +106,7 @@ void differential() {
 
 int main() try {
     history();
+    boundedHistory();
     unicode();
     differential();
     return 0;

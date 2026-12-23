@@ -12,15 +12,6 @@ bool isSpace(wchar_t ch) {
     return std::iswspace(ch) != 0;
 }
 
-bool listItem(std::wstring_view line) {
-    if (line.size() >= 2 &&
-        (line.front() == L'-' || line.front() == L'*' || line.front() == L'+'))
-        return isSpace(line[1]);
-    const auto end = line.find_first_not_of(L"0123456789");
-    return end > 0 && end <= 9 && end + 1 < line.size() &&
-           (line[end] == L'.' || line[end] == L')') && isSpace(line[end + 1]);
-}
-
 bool horizontalRule(std::wstring_view line) {
     const auto marker = line.front();
     if (marker != L'-' && marker != L'_' && marker != L'*') return false;
@@ -156,7 +147,7 @@ std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text
                     line.setextUnderline = ch == L'=' ? 1 : 2;
                 const auto content = source.substr(first);
                 line.rule = horizontalRule(content);
-                line.paragraph = !line.setextUnderline && !line.rule && ch != L'>' && !listItem(content);
+                line.paragraph = !line.setextUnderline && !line.rule && ch != L'>' && !listPrefix(content);
                 std::size_t inlineStart = 0;
                 if (ch == L'#' && width <= 6 && (first + width == source.size() ||
                                                 isSpace(source[first + width]))) {
@@ -218,7 +209,47 @@ void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_
                 continue;
             }
         }
-        if (ch != L'*' && ch != L'_' && ch != L'`') {
+        if (ch == L'[' && !escaped(text, i) && (i == 0 || text[i-1] != L'!')) {
+            const auto label = text.find_first_of(L"[]", i + 1);
+            if (label != text.npos && label > i + 1 && text.substr(label, 2) == L"](") {
+                const auto end = text.find_first_of(L"()", label+2);
+                if (end != text.npos && text[end] == L')') {
+                    span(i, i+1, Style::marker);
+                    span(i+1, label, Style::link);
+                    span(label, end+1, Style::marker);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if (ch == L'[' && text.substr(i, 2) == L"[^" && !escaped(text, i)) {
+            const auto end = text.find_first_of(L"[] \t", i + 2);
+            if (end != text.npos && text[end] == L']' && end > i + 2) {
+                span(i, i + 2, Style::marker);
+                span(i + 2, end, Style::footnote);
+                span(end, end + 1, Style::marker);
+                i = end + 1;
+                continue;
+            }
+        }
+        if (ch == L'$' && !escaped(text, i)) {
+            const auto width = runLength(text, i);
+            const auto open = i + width;
+            auto close = text.find(ch, open);
+            while (close != text.npos && escaped(text, close)) close = text.find(ch, close + 1);
+            if (width <= 2 && close != text.npos && close > open && runLength(text, close) == width &&
+                !isSpace(text[open]) && !isSpace(text[close - 1]) &&
+                (close + width == text.size() || !std::iswdigit(text[close + width]))) {
+                span(i, open, Style::marker);
+                span(open, close, Style::math);
+                span(close, close + width, Style::marker);
+                i = close + width;
+                continue;
+            }
+            i = open;
+            continue;
+        }
+        if (ch != L'~' && ch != L'=' && ch != L'*' && ch != L'_' && ch != L'`') {
             ++i;
             continue;
         }
@@ -239,7 +270,7 @@ void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_
                 i = next + width;
                 continue;
             }
-        } else if (width <= 3) {
+        } else if ((ch == L'~' || ch == L'=') ? width == 2 : width <= 3) {
             const bool beforeWord = i > start && identifier(text[i - 1]);
             const bool afterWord = end < text.size() && identifier(text[end]);
             const bool insideWord = ch == L'_' && beforeWord && afterWord;
@@ -250,7 +281,8 @@ void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_
                 const auto open = emphasis.back().start;
                 emphasis.pop_back();
                 span(open, open + width, Style::marker);
-                span(open + width, i, width == 1 ? Style::italic :
+                span(open + width, i, ch == L'~' ? Style::strike : ch == L'=' ? Style::highlight :
+                                      width == 1 ? Style::italic :
                                       width == 2 ? Style::bold : Style::boldItalic);
                 span(i, end, Style::marker);
             } else if (opens) {
@@ -276,10 +308,70 @@ BlockText MarkdownPreview::formatBlockText(std::wstring_view text, long sourceSt
     return formatText(text, sourceStart, line.spans, true);
 }
 
+namespace {
+// Emit only transformations with an unambiguous source mapping. Unknown
+// TeX commands stay readable and every displayed glyph still has a caret.
+void mathGlyphs(std::wstring_view text, std::size_t start, std::size_t end,
+                std::unordered_map<std::size_t, wchar_t>& glyphs, std::vector<bool>& hidden) {
+    static const std::unordered_map<std::wstring_view, wchar_t> symbols{
+        {L"alpha",L'α'}, {L"beta",L'β'}, {L"gamma",L'γ'}, {L"delta",L'δ'}, {L"epsilon",L'ε'},
+        {L"theta",L'θ'}, {L"lambda",L'λ'}, {L"mu",L'μ'}, {L"pi",L'π'}, {L"rho",L'ρ'},
+        {L"sigma",L'σ'}, {L"phi",L'φ'}, {L"omega",L'ω'}, {L"Delta",L'Δ'}, {L"Omega",L'Ω'},
+        {L"sum",L'∑'}, {L"int",L'∫'}, {L"infty",L'∞'}, {L"sqrt",L'√'}, {L"partial",L'∂'},
+        {L"times",L'×'}, {L"div",L'÷'}, {L"cdot",L'·'}, {L"pm",L'±'}, {L"neq",L'≠'},
+        {L"leq",L'≤'}, {L"geq",L'≥'}, {L"approx",L'≈'}, {L"to",L'→'}, {L"in",L'∈'}
+    };
+    for (auto i = start; i + 1 < end; ++i) {
+        if (text[i] == L'\\') {
+            auto j = i + 1;
+            while (j < end && std::iswalpha(text[j])) ++j;
+            const auto token = text.substr(i + 1, j - i - 1);
+            if (const auto it = symbols.find(token); it != symbols.end()) {
+                glyphs[i] = it->second;
+                std::fill(hidden.begin()+i+1, hidden.begin()+j, true);
+            } else if (token == L"frac" && j < end && text[j] == L'{') {
+                const auto mid = text.find_first_of(L"{}", j+1);
+                if (mid < end && text.substr(mid,2) == L"}{") {
+                    const auto last = text.find_first_of(L"{}", mid+2);
+                    const auto simple = [](std::wstring_view term) {
+                        return !term.empty() && std::ranges::all_of(term, [](wchar_t c) { return std::iswalnum(c); });
+                    };
+                    if (last < end && text[last] == L'}' && simple(text.substr(j+1, mid-j-1)) &&
+                        simple(text.substr(mid+2, last-mid-2))) {
+                        std::fill(hidden.begin()+i, hidden.begin()+j, true);
+                        glyphs[j] = L'(';
+                        glyphs[mid] = L'⁄';
+                        hidden[mid+1] = true;
+                        glyphs[last] = L')';
+                    }
+                }
+            }
+            i = j - 1;
+        } else if (text[i] == L'^' || text[i] == L'_') {
+            const std::wstring_view digits = text[i] == L'^' ? L"⁰¹²³⁴⁵⁶⁷⁸⁹" : L"₀₁₂₃₄₅₆₇₈₉";
+            const bool group = text[i+1] == L'{';
+            const auto first = i + (group ? 2 : 1);
+            auto last = first;
+            while (last < end && text[last] >= L'0' && text[last] <= L'9') {
+                ++last;
+                if (!group) break;
+            }
+            if (last == first || (group && (last == end || text[last] != L'}'))) continue;
+            hidden[i] = true;
+            if (group) hidden[i+1] = hidden[last] = true;
+            for (auto k = first; k < last; ++k) glyphs[k] = digits[text[k] - L'0'];
+            i = last - 1;
+        }
+    }
+}
+}
+
 BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
                                       const std::vector<Span>& spans, bool unescapePipe) {
     std::vector<bool> hidden(text.size());
+    std::unordered_map<std::size_t, wchar_t> glyphs;
     for (const auto& span : spans) {
+        if (span.style == Style::math) mathGlyphs(text, span.start, span.end, glyphs, hidden);
         if (span.style == Style::marker)
             std::fill(hidden.begin() + span.start, hidden.begin() + span.end, true);
     }
@@ -291,7 +383,8 @@ BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
         const bool escape = unescapePipe && text[i] == L'\\' && i + 1 < text.size() &&
                             text[i + 1] == L'|' && !escaped(text, i);
         if (!hidden[i] && !escape) {
-            formatted.text.push_back(text[i]);
+            const auto glyph = glyphs.empty() ? glyphs.end() : glyphs.find(i);
+            formatted.text.push_back(glyph == glyphs.end() ? text[i] : glyph->second);
             formatted.sourcePositions.push_back(static_cast<long>(i));
         }
     }
@@ -304,6 +397,10 @@ BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
             case Style::boldItalic: style = BlockStyle::boldItalic; break;
             case Style::code: style = BlockStyle::code; break;
             case Style::link: style = BlockStyle::link; break;
+            case Style::strike: style = BlockStyle::strike; break;
+            case Style::highlight: style = BlockStyle::highlight; break;
+            case Style::footnote: style = BlockStyle::footnote; break;
+            case Style::math: style = BlockStyle::math; break;
             default: continue;
         }
         const auto start = displayPosition[span.start];
@@ -311,6 +408,33 @@ BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
         if (length) formatted.runs.push_back({start, length, style});
     }
     return formatted;
+}
+
+std::optional<long> MarkdownPreview::footnoteAt(std::wstring_view source, long position) const {
+    const bool cached = source == *text_ && !lines_.empty();
+    const auto parsed = cached ? std::vector<Line>{} : parse(source);
+    const auto& rows = cached ? lines_ : parsed;
+    const auto index = activeLine(rows, position, position);
+    if (index == std::wstring::npos) return {};
+    const auto& row = rows[index];
+    for (const auto& span : row.spans) {
+        if (span.style != Style::footnote || position < row.start+span.start-2 ||
+            position > row.start+span.end+1) continue;
+        const auto ref = source.substr(row.start+span.start-2, span.end-span.start+3);
+        const auto definition = std::wstring(ref) + L":";
+        const bool reverse = source.substr(row.start).starts_with(definition);
+        for (const auto& candidate : rows) {
+            if (candidate.fence != Line::Fence::none) continue;
+            if (!reverse && source.substr(candidate.start).starts_with(definition))
+                return candidate.start + static_cast<long>(definition.size());
+            if (!reverse || source.substr(candidate.start).starts_with(definition)) continue;
+            for (const auto& other : candidate.spans)
+                if (other.style == Style::footnote &&
+                    source.substr(candidate.start + other.start-2, ref.size()) == ref)
+                    return candidate.start + other.start;
+        }
+    }
+    return {};
 }
 
 std::optional<WikiTarget> MarkdownPreview::wikiLinkAt(std::wstring_view source, long position) const {
@@ -402,7 +526,34 @@ void MarkdownPreview::updateSnapshot(std::shared_ptr<const std::wstring> text) {
     for (const auto& line : parsed)
         blockLines.push_back({line.start, line.end, line.blockAvailable && !line.heading,
                               line.paragraph, line.setextUnderline, line.rule});
+    std::vector<MarkdownBlock> equations;
+    const auto delimiter = [&](std::size_t i) {
+        const auto& line = parsed[i];
+        return line.blockAvailable && trimmed(source.substr(line.start, line.end-line.start)) == L"$$";
+    };
+    for (std::size_t i = 0; i < parsed.size(); ++i) {
+        if (!delimiter(i)) continue;
+        auto end = i + 1;
+        while (end < parsed.size() && !delimiter(end) && parsed[end].fence == Line::Fence::none) ++end;
+        if (end == parsed.size() || !delimiter(end) || end == i+1) continue;
+        MarkdownBlock block;
+        block.kind = MarkdownBlock::Kind::equation;
+        block.start = parsed[i].start;
+        block.lastText = parsed[end].end;
+        block.end = end+1 < parsed.size() ? parsed[end+1].start : static_cast<long>(source.size());
+        for (auto j = i; j <= end; ++j) {
+            blockLines[j].available = false;
+            if (j == i || j == end) continue;
+            const auto& line = parsed[j];
+            const auto raw = source.substr(line.start, line.end-line.start);
+            block.rows.push_back({line.start, {formatText(raw, line.start,
+                {{0, line.end-line.start, Style::math}}, false)}});
+        }
+        equations.push_back(std::move(block));
+        i = end;
+    }
     auto blocks = parseBlocks(source, blockLines, formatBlockText);
+    for (auto& equation : equations) blocks.push_back(std::move(equation));
     std::unordered_map<std::wstring_view, const MarkdownBlock*> previousCode;
     if (syntaxHighlighting_) {
         for (const auto& block : blocks_) {
@@ -486,6 +637,7 @@ std::optional<std::size_t> MarkdownPreview::updateLine(
     const long delta = end - old.end;
     const std::wstring_view before(*text_), after(*text);
     const auto raw = after.substr(start, end - start);
+    if (trimmed(raw) == L"$$" || trimmed(before.substr(start, old.end-start)) == L"$$") return {};
     if (old.fence != Line::Fence::none || raw.find(L'|') != raw.npos ||
         start < static_cast<long>(frontmatterEnd(before)) || start < static_cast<long>(frontmatterEnd(after))) return {};
 

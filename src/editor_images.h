@@ -1,0 +1,38 @@
+#pragma once
+
+#include <windows.h>
+#include <d2d1.h>
+#include <wrl/client.h>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+// Only the displayed pane decodes images. One bounded worker at a time,
+// and only for references encountered during painting.
+class EditorImages {
+public:
+    static constexpr UINT ready = WM_APP + 77;
+    void reset();
+    bool empty() const { return images_.empty(); }
+    void beginFrame() { for (auto& image : images_) image.visible = false; }
+    void discardDevice();
+    void draw(HWND window, ID2D1RenderTarget& target, const std::filesystem::path& root,
+              const std::filesystem::path& folder, const std::wstring& name,
+              D2D1_RECT_F area, IDWriteTextFormat* font, ID2D1Brush* brush);
+    void finish();
+    float height(const std::wstring& name, float width) const;
+private:
+    struct Image {
+        std::wstring name;
+        UINT width{}, height{};
+        bool visible = false;
+        std::vector<BYTE> pixels;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        void decode(const std::filesystem::path& root, const std::filesystem::path& folder);
+    };
+    std::vector<Image> images_;
+    unsigned generation_{}, pendingGeneration_{};
+    Image pending_;
+    std::jthread worker_;
+};

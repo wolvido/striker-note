@@ -3,6 +3,7 @@
 #include "document_session.h"
 #include "editor_view.h"
 
+#include <deque>
 #include <memory>
 #include <vector>
 
@@ -59,7 +60,7 @@ public:
     std::optional<Location> previous() const;
     void backCompleted() { history_.pop_back(); }
 private:
-    std::vector<Location> history_;
+    std::deque<Location> history_;
     enum class Settings { closed, background, active };
     Settings settings_ = Settings::closed;
     Document* current_{};

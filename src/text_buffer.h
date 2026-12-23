@@ -20,6 +20,10 @@ public:
     enum class Action { single, typing, backspace, forwardDelete };
     using Snapshot = std::shared_ptr<const std::wstring>;
 
+    TextBuffer() = default;
+    TextBuffer(const TextBuffer&) = delete;
+    TextBuffer& operator=(const TextBuffer&) = delete;
+
     void load(std::wstring_view text);
     long size() const;
     Snapshot snapshot() const;
@@ -37,11 +41,15 @@ public:
     void breakGroup() { group_ = Action::single; }
 
 private:
+    struct Backing;
     struct Node;
     using Tree = std::shared_ptr<const Node>;
     struct Revision { Tree root; Selection selection; };
     struct History { Revision revision; long first, end; };
     std::optional<Selection> restore(std::deque<History>& from, std::deque<History>& to);
+    void trimHistory(std::deque<History>& preserve);
+    // Referenced only by this buffer's trees. Snapshots can outlive the trees.
+    std::size_t backingBytes_ = 0;
     Revision current_;
     std::deque<History> undo_, redo_;
     Action group_ = Action::single;

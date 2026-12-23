@@ -43,8 +43,8 @@ const MarkdownBlock* EditorView::blockOf(const Line& line) const {
 EditorView::Cell EditorView::layoutCell(const BlockText& text, float left, float width, int heading,
                                         ColumnAlignment align, bool wrap, bool monospace) const {
     Cell cell{nullptr, &text, left, std::max(1.0f, width)};
-    if (FAILED(write_->CreateTextLayout(text.text.data(), static_cast<UINT32>(text.text.size()),
-            format_.Get(), cell.width, 10000000.0f, cell.layout.GetAddressOf())))
+    if (FAILED(surface_->write_->CreateTextLayout(text.text.data(), static_cast<UINT32>(text.text.size()),
+            surface_->format_.Get(), cell.width, 10000000.0f, cell.layout.GetAddressOf())))
         return cell;
     auto& layout = cell.layout;
     if (monospace) {
@@ -62,7 +62,7 @@ EditorView::Cell EditorView::layoutCell(const BlockText& text, float left, float
     if (!wrap) {
         layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        layout->SetTrimming(&trimming, ellipsis_.Get());
+        layout->SetTrimming(&trimming, surface_->ellipsis_.Get());
     }
     layout->SetTextAlignment(align == ColumnAlignment::right ? DWRITE_TEXT_ALIGNMENT_TRAILING :
                              align == ColumnAlignment::center ? DWRITE_TEXT_ALIGNMENT_CENTER :
@@ -75,6 +75,12 @@ EditorView::Cell EditorView::layoutCell(const BlockText& text, float left, float
             layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
         if (run.style == BlockStyle::code) layout->SetFontFamilyName(L"Consolas", range);
         if (run.style == BlockStyle::link) layout->SetUnderline(TRUE, range);
+        if (run.style == BlockStyle::strike) layout->SetStrikethrough(TRUE, range);
+        if (run.style == BlockStyle::math) layout->SetFontFamilyName(L"Cambria Math", range);
+        if (run.style == BlockStyle::footnote) {
+            layout->SetFontSize(12, range);
+            layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+        }
     }
     return cell;
 }
@@ -90,7 +96,7 @@ std::vector<EditorView::Cell> EditorView::layoutCells(Line& line) const {
             layoutCell(*line.formatted, 0, layoutWidth_, line.heading, ColumnAlignment::left, true) :
             Cell{makeLayout(line), nullptr, 0, layoutWidth_}};
     }
-    if (block->kind == Kind::rule) return {};
+    if (block->kind == Kind::rule || block->kind == Kind::image) return {};
     const auto& data = block->rows[line.row].cells;
     if (block->kind == Kind::code) {
         if (compactFenceHeight(line)) return {};
@@ -98,7 +104,9 @@ std::vector<EditorView::Cell> EditorView::layoutCells(Line& line) const {
     }
     std::vector<Cell> cells;
     cells.reserve(data.size());
-    if (block->kind == Kind::table) {
+    if (block->kind == Kind::equation) {
+        cells.push_back(layoutCell(data.front(), 0, layoutWidth_, 0, ColumnAlignment::center, true));
+    } else if (block->kind == Kind::table) {
         const auto width = layoutWidth_ / block->columns.size();
         for (std::size_t i = 0; i < data.size(); ++i)
             cells.push_back(layoutCell(data[i], i * width + 7, width - 14, line.row == 0 ? 6 : 0,
@@ -117,7 +125,8 @@ std::vector<EditorView::Cell> EditorView::layoutCells(Line& line) const {
         }
     } else {
         const bool title = block->kind == Kind::callout && line.row == 0;
-        const float pad = block->kind == Kind::quote ? 16.0f : block->kind == Kind::bullets ? 23.0f :
+        const float pad = block->kind == Kind::quote ? 16.0f : block->kind == Kind::bullets ?
+                          (block->rows[line.row].numbered && block->rows[line.row].checkbox < 0 ? 0.0f : 23.0f) :
                           title && block->foldable ? 27.0f : 13.0f;
         cells.push_back(layoutCell(data.front(), pad, layoutWidth_ - pad - 10, title ? 6 : 0,
                                    ColumnAlignment::left, true));
@@ -132,7 +141,7 @@ bool EditorView::rowNeedsMeasurement(const Line& line) const {
             const auto& text = block->rows[line.row].cells.front().text;
             return text.find(L'\t') != text.npos || text.size() * fontSize > layoutWidth_ - 26;
         }
-        return block->kind == Kind::callout || block->kind == Kind::quote || block->kind == Kind::bullets;
+        return block->kind == Kind::equation || block->kind == Kind::callout || block->kind == Kind::quote || block->kind == Kind::bullets;
     }
     return line.heading != 0 ||
         !fitsOneLine(std::wstring_view(text_).substr(line.start, line.end - line.start));
@@ -213,8 +222,8 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
     const auto height = line.bottom - line.top;
     const auto right = inset_ + layoutWidth_;
     const auto fill = [&](float left, float top, float end, float bottom, COLORREF tint) {
-        brush_->SetColor(color(tint));
-        target_->FillRectangle(D2D1::RectF(left, top, end, bottom), brush_.Get());
+        surface_->brush_->SetColor(color(tint));
+        surface_->target_->FillRectangle(D2D1::RectF(left, top, end, bottom), surface_->brush_.Get());
     };
     const auto mid = y + height / 2;
     switch (block->kind) {
@@ -222,19 +231,19 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
             const bool first = line.row == 0;
             const bool last = line.row + 1 == block->rows.size();
             if (first && !revealed_.contains(line.block)) {
-                brush_->SetColor(color(theme.secondary));
+                surface_->brush_->SetColor(color(theme.secondary));
                 const auto& label = block->codeLabel.text;
-                target_->DrawText(label.data(), static_cast<UINT32>(label.size()), codeLabelFormat_.Get(),
-                    D2D1::RectF(inset_ + 12, y + 3, right - 28, y + height), brush_.Get(),
+                surface_->target_->DrawText(label.data(), static_cast<UINT32>(label.size()), surface_->codeLabelFormat_.Get(),
+                    D2D1::RectF(inset_ + 12, y + 3, right - 28, y + height), surface_->brush_.Get(),
                     D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 const auto x = right - 16;
-                target_->DrawRectangle(D2D1::RectF(x - 4, y + 7, x + 3, y + 14), brush_.Get());
-                target_->DrawLine({x - 2, y + 5}, {x + 5, y + 5}, brush_.Get());
-                target_->DrawLine({x + 5, y + 5}, {x + 5, y + 12}, brush_.Get());
+                surface_->target_->DrawRectangle(D2D1::RectF(x - 4, y + 7, x + 3, y + 14), surface_->brush_.Get());
+                surface_->target_->DrawLine({x - 2, y + 5}, {x + 5, y + 5}, surface_->brush_.Get());
+                surface_->target_->DrawLine({x + 5, y + 5}, {x + 5, y + 12}, surface_->brush_.Get());
             } else if (!first && !(last && block->closingFence) && !cells.empty() && cells.front().layout) {
                 const auto& text = block->rows[line.row].cells.front().text;
                 unsigned column = 0, nextGuide = 4;
-                brush_->SetColor(color(theme.rule));
+                surface_->brush_->SetColor(color(theme.rule));
                 for (UINT32 i = 0; i < text.size() && (text[i] == L' ' || text[i] == L'\t'); ++i) {
                     column += text[i] == L'\t' ? 4 - column % 4 : 1;
                     if (column < nextGuide || i + 1 >= text.size()) continue;
@@ -243,12 +252,18 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
                     DWRITE_HIT_TEST_METRICS metrics{};
                     if (SUCCEEDED(cells.front().layout->HitTestTextPosition(i + 1, FALSE, &x, &unused, &metrics))) {
                         x += inset_ + cells.front().left;
-                        target_->DrawLine({x - 1, y}, {x - 1, y + height}, brush_.Get(), 0.75f);
+                        surface_->target_->DrawLine({x - 1, y}, {x - 1, y + height}, surface_->brush_.Get(), 0.75f);
                     }
                 }
             }
             break;
         }
+        case Kind::equation: break;
+        case Kind::image:
+            surface_->brush_->SetColor(color(theme.secondary));
+            surface_->images_.draw(window_, *surface_->target_.Get(), root_, folder_, block->type,
+                D2D1::RectF(inset_, y, right, y+height), surface_->format_.Get(), surface_->brush_.Get());
+            break;
         case Kind::rule:
             fill(inset_, mid, right, mid + 2, theme.rule);
             break;
@@ -270,39 +285,53 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
         case Kind::callout: {
             const auto palette = calloutColors(block->type);
             if (block->collapsed) {
-                brush_->SetColor(color(palette.fill));
-                target_->FillRoundedRectangle(D2D1::RoundedRect(
-                    D2D1::RectF(inset_, y, right, y + height), 5, 5), brush_.Get());
+                surface_->brush_->SetColor(color(palette.fill));
+                surface_->target_->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(inset_, y, right, y + height), 5, 5), surface_->brush_.Get());
             } else {
                 fill(inset_, y, right, y + height, palette.fill);
             }
             fill(inset_, y, inset_+3, y+height, palette.accent);
             if (line.row == 0 && block->foldable) {
-                brush_->SetColor(color(palette.accent));
+                surface_->brush_->SetColor(color(palette.accent));
                 const float left = inset_ + 11;
                 const auto first = D2D1::Point2F(left, mid - (block->collapsed ? 4 : 2));
                 const auto vertex = D2D1::Point2F(left + (block->collapsed ? 5 : 3), mid +
                                                                         (block->collapsed ? 0 : 2));
                 const auto last = D2D1::Point2F(left + (block->collapsed ? 0 : 6), mid +
                                                                         (block->collapsed ? 4 : -2));
-                target_->DrawLine(first, vertex, brush_.Get(), 1.5f);
-                target_->DrawLine(vertex, last, brush_.Get(), 1.5f);
+                surface_->target_->DrawLine(first, vertex, surface_->brush_.Get(), 1.5f);
+                surface_->target_->DrawLine(vertex, last, surface_->brush_.Get(), 1.5f);
             }
             break;
         }
         case Kind::quote:
             fill(inset_, y, inset_+2, y+height, theme.accent);
             break;
-        case Kind::bullets:
-            brush_->SetColor(color(theme.secondary));
-            target_->FillEllipse(D2D1::Ellipse({inset_+8, y+11}, 2.1f, 2.1f), brush_.Get());
+        case Kind::bullets: {
+            const auto& row = block->rows[line.row];
+            if (row.checkbox >= 0) {
+                const auto checked = text_[row.start + row.checkbox] != L' ';
+                auto* brush = surface_->brush_.Get();
+                brush->SetColor(color(checked ? theme.accent : theme.secondary));
+                const auto box = D2D1::RoundedRect(D2D1::RectF(inset_+1, y+5, inset_+15, y+19), 3, 3);
+                surface_->target_->DrawRoundedRectangle(box, brush, 1.5f);
+                if (checked) {
+                    surface_->target_->DrawLine({inset_+4,y+12}, {inset_+7,y+15}, brush, 2);
+                    surface_->target_->DrawLine({inset_+7,y+15}, {inset_+12,y+9}, brush, 2);
+                }
+            } else if (!row.numbered) {
+                surface_->brush_->SetColor(color(theme.secondary));
+                surface_->target_->FillEllipse(D2D1::Ellipse({inset_+8, y+11}, 2.1f, 2.1f), surface_->brush_.Get());
+            }
             break;
+        }
         case Kind::tags:
-            brush_->SetColor(color(theme.selection));
+            surface_->brush_->SetColor(color(theme.selection));
             for (const auto& cell : cells)
-                target_->FillRoundedRectangle(D2D1::RoundedRect(
+                surface_->target_->FillRoundedRectangle(D2D1::RoundedRect(
                     D2D1::RectF(inset_+cell.left-8, y+1, inset_+cell.left+cell.width+8, y+height-1),
-                    10, 10), brush_.Get());
+                    10, 10), surface_->brush_.Get());
             break;
     }
 }
@@ -319,10 +348,10 @@ COLORREF EditorView::textColor(const Line& line) const {
     return ui::colors().text;
 }
 
-void EditorView::drawInlineCode(const Cell& cell, float y) {
+void EditorView::drawInlineBackgrounds(const Cell& cell, float y) {
     if (!cell.content || !cell.layout) return;
     for (const auto& run : cell.content->runs) {
-        if (run.style != BlockStyle::code) continue;
+        if (run.style != BlockStyle::code && run.style != BlockStyle::highlight) continue;
         UINT32 count = 0;
         const auto x = inset_ + cell.left;
         cell.layout->HitTestTextRange(run.start, run.length, x, y, nullptr, 0, &count);
@@ -330,10 +359,13 @@ void EditorView::drawInlineCode(const Cell& cell, float y) {
         std::vector<DWRITE_HIT_TEST_METRICS> boxes(count);
         if (FAILED(cell.layout->HitTestTextRange(run.start, run.length, x, y, boxes.data(), count, &count)))
             continue;
-        brush_->SetColor(color(ui::colors().dark ? RGB(43, 49, 49) : RGB(232, 237, 240)));
+        const auto tint = run.style == BlockStyle::highlight
+            ? (ui::colors().dark ? RGB(99, 81, 19) : RGB(255, 235, 141))
+            : (ui::colors().dark ? RGB(43, 49, 49) : RGB(232, 237, 240));
+        surface_->brush_->SetColor(color(tint));
         for (const auto& box : boxes)
-            target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left - 1, box.top + 2,
-                box.left + box.width + 1, box.top + box.height - 2), 4, 4), brush_.Get());
+            surface_->target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left - 1, box.top + 2,
+                box.left + box.width + 1, box.top + box.height - 2), 4, 4), surface_->brush_.Get());
     }
 }
 
@@ -345,24 +377,24 @@ void EditorView::updateCodeColors() {
     static constexpr COLORREF light[]{RGB(104, 48, 159), RGB(42, 107, 54), RGB(155, 71, 27),
                                       RGB(82, 105, 105), RGB(17, 95, 119), RGB(117, 88, 14),
                                       RGB(177, 38, 59)};
-    for (std::size_t i = 0; i < syntaxBrushes_.size(); ++i)
-        syntaxBrushes_[i]->SetColor(color(ui::colors().dark ? dark[i] : light[i]));
+    for (std::size_t i = 0; i < surface_->syntaxBrushes_.size(); ++i)
+        surface_->syntaxBrushes_[i]->SetColor(color(ui::colors().dark ? dark[i] : light[i]));
 }
 
 void EditorView::drawCell(const Cell& cell, float y, COLORREF tint) {
     if (!cell.layout) return;
     if (cell.content) {
         for (const auto& run : cell.content->runs) {
-            if (run.style == BlockStyle::link || run.style == BlockStyle::code)
-                cell.layout->SetDrawingEffect(run.style == BlockStyle::link ? linkBrush_.Get() :
-                    codeBrush_.Get(), {run.start, run.length});
+            if (run.style == BlockStyle::link || run.style == BlockStyle::footnote || run.style == BlockStyle::code)
+                cell.layout->SetDrawingEffect(run.style != BlockStyle::code ? surface_->linkBrush_.Get() :
+                    surface_->codeBrush_.Get(), {run.start, run.length});
         }
         for (const auto& token : cell.content->syntax)
-            cell.layout->SetDrawingEffect(syntaxBrushes_[static_cast<std::size_t>(token.color)].Get(),
+            cell.layout->SetDrawingEffect(surface_->syntaxBrushes_[static_cast<std::size_t>(token.color)].Get(),
                                           {token.start, token.length});
     }
-    brush_->SetColor(color(tint));
-    target_->DrawTextLayout({inset_ + cell.left, y}, cell.layout.Get(), brush_.Get(),
+    surface_->brush_->SetColor(color(tint));
+    surface_->target_->DrawTextLayout({inset_ + cell.left, y}, cell.layout.Get(), surface_->brush_.Get(),
                             D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
 }
 
@@ -384,6 +416,17 @@ bool EditorView::toggleAt(float x, float y) {
         return false;
     const auto& line = lines_[lineAt(y)];
     const auto* block = blockOf(line);
+    if (block && block->kind == Kind::bullets && edited_ && x <= 18 && y - line.top <= 22) {
+        const auto mark = block->rows[line.row].checkbox;
+        if (mark < 0) return false;
+        const long at = line.start + mark;
+        const auto before = saveSelection();
+        if (buffer_.replace({at, at+1}, text_[at] == L' ' ? L"x" : L" ")) {
+            buffer_.select(before);
+            edited({at, at+1});
+        }
+        return true;
+    }
     if (!block || line.row != 0 || !preview_->toggleCallout(line.block)) return false;
     needsLayout_ = true;
     ensureLayout();

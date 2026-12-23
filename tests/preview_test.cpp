@@ -38,6 +38,26 @@ void compare(MarkdownPreview& cached, std::wstring_view text) {
 
 int main() try {
     MarkdownPreview preview;
+    const std::wstring rich = L"~~old~~ ==mark== " L"\x60==raw==\x60" L" $x^2 + \\pi$ [^n]\r[^n]: Note";
+    preview.update(rich);
+    const auto rendered = preview.formatLine(preview.lines().front());
+    check(rendered.text == L"old mark ==raw== x² + π n", "Inline live formatting");
+    check(rendered.runs.size() == 5 && rendered.runs[0].style == BlockStyle::strike &&
+          rendered.runs[1].style == BlockStyle::highlight, "Strike and highlight styles");
+    check(preview.footnoteAt(rich, static_cast<long>(rich.find(L"[^n]"))) ==
+          static_cast<long>(rich.rfind(L": Note")+1), "Footnote definition");
+    check(preview.footnoteAt(rich, static_cast<long>(rich.rfind(L"[^n]"))) ==
+          static_cast<long>(rich.find(L"[^n]")+2), "Footnote backlink");
+    preview.update(L"1. One\r2. Two\r- [x] Done\r- [ ] Next\r![[photo.png]]\r![alt](media/a%20b.jpg)");
+    check(preview.blocks().size() == 3 && preview.blocks()[0].rows.size() == 4 &&
+          preview.blocks()[0].rows[0].numbered && preview.blocks()[0].rows[3].checkbox == 3 &&
+          preview.blocks()[1].type == L"photo.png" && preview.blocks()[2].type == L"media/a b.jpg",
+          "Lists and local image references");
+    preview.update(L"intro\r$$\rx^{12} + y_2 = \\frac{1}{2}\r$$\rend");
+    check(preview.blocks().size() == 1 && preview.blocks()[0].kind == MarkdownBlock::Kind::equation &&
+          preview.blocks()[0].rows.front().cells.front().text == L"x¹² + y₂ = (1⁄2)", "Display equation");
+    preview.update(L"[site](https://example.com) and \\~~literal~~");
+    check(preview.formatLine(preview.lines()[0]).text == L"site and \\~~literal~~", "Link and escaped strike");
     const std::wstring body =
         L"\r**Bold** [[File|alias]] and `x()`\r## Heading\r"
         L"Name | Value\r--- | ---\rFoo | Bar\r> [!tip] Try it\r> text\r";

@@ -6,6 +6,7 @@
 #include <cwctype>
 #include <stdexcept>
 #include <utility>
+#include <unordered_set>
 
 namespace {
 std::wstring normalize(std::wstring_view text) {
@@ -70,20 +71,34 @@ long boundary(std::wstring_view text, long position, bool forward, bool word) {
 }
 }
 
+// Count each allocation once, regardless of how many leaves or revisions
+// share it. Asynchronous saves own the string, never the accounting object.
+struct TextBuffer::Backing {
+    std::size_t& total;
+    Snapshot text;
+    std::size_t bytes() const { return (text->capacity() + 1) * sizeof(wchar_t); }
+    Backing(std::size_t& total, Snapshot text) : total(total), text(std::move(text)) {
+        total += bytes();
+    }
+    Backing(const Backing&) = delete;
+    ~Backing() { total -= bytes(); }
+};
+
 // Persistent AVL rope. Leaves are slices of immutable backing strings. Splits
 // share the original allocation, and undo retains only roots, never flat copies.
 struct TextBuffer::Node {
     Tree left, right;
-    Snapshot source;
+    using Source = std::shared_ptr<const Backing>;
+    Source source;
     long offset{}, length;
     int height;
 
-    Node(Snapshot data, long start, long count)
+    Node(Source data, long start, long count)
         : source(std::move(data)), offset(start), length(count), height(1) {}
     Node(Tree a, Tree b) : left(std::move(a)), right(std::move(b)),
         length(left->length + right->length), height(1 + std::max(left->height, right->height)) {}
 
-    static Tree leaf(const Snapshot& text, long start, long count) {
+    static Tree leaf(const Source& text, long start, long count) {
         return count ? std::make_shared<Node>(text, start, count) : nullptr;
     }
     static Tree branch(const Tree& a, const Tree& b) {
@@ -112,7 +127,7 @@ struct TextBuffer::Node {
             auto merged = std::make_shared<std::wstring>();
             a->append(*merged);
             b->append(*merged);
-            return leaf(merged, 0, a->length + b->length);
+            return leaf(std::make_shared<Backing>(a->source->total, merged), 0, a->length + b->length);
         }
         return branch(a, b);
     }
@@ -129,15 +144,19 @@ struct TextBuffer::Node {
         auto [head, suffix] = split(node->right, at - node->left->length);
         return {join(node->left, head), suffix};
     }
+    std::size_t storage(std::unordered_set<const Backing*>& seen) const {
+        if (source) return seen.insert(source.get()).second ? source->bytes() : 0;
+        return left->storage(seen) + right->storage(seen);
+    }
     void append(std::wstring& out) const {
-        if (source) out.append(*source, offset, length);
+        if (source) out.append(*source->text, offset, length);
         else { left->append(out); right->append(out); }
     }
 };
 
 void TextBuffer::load(std::wstring_view text) {
     auto source = std::make_shared<const std::wstring>(normalize(text));
-    current_ = {Node::leaf(source, 0, static_cast<long>(source->size())), {}};
+    current_ = {Node::leaf(std::make_shared<Backing>(backingBytes_, source), 0, static_cast<long>(source->size())), {}};
     flat_ = std::move(source);
     undo_.clear();
     redo_.clear();
@@ -149,8 +168,8 @@ long TextBuffer::size() const { return current_.root ? current_.root->length : 0
 TextBuffer::Snapshot TextBuffer::snapshot() const {
     if (!flat_) {
         const auto& root = current_.root;
-        if (root && root->source && root->source->size() == static_cast<std::size_t>(root->length))
-            return flat_ = root->source;
+        if (root && root->source && root->source->text->size() == static_cast<std::size_t>(root->length))
+            return flat_ = root->source->text;
         auto text = std::make_shared<std::wstring>();
         text->reserve(size());
         if (root) root->append(*text);
@@ -195,9 +214,13 @@ bool TextBuffer::replace(Selection range, std::wstring_view text, Action action,
     const auto remaining = size() - (last - first);
     if (inserted->size() > static_cast<std::size_t>(LONG_MAX - 1 - remaining)) return false;
     const auto count = static_cast<long>(inserted->size());
-    auto [prefix, rest] = Node::split(current_.root, first);
-    const auto suffix = Node::split(rest, last - first).second;
-    auto result = Node::join(Node::join(prefix, Node::leaf(inserted, 0, count)), suffix);
+    Tree result;
+    {
+        auto [prefix, rest] = Node::split(current_.root, first);
+        const auto suffix = Node::split(rest, last - first).second;
+        const auto added = count ? Node::leaf(std::make_shared<Backing>(backingBytes_, inserted), 0, count) : nullptr;
+        result = Node::join(Node::join(prefix, added), suffix);
+    }
     // The saved range always describes the text in the original revision.
     // Typing grows only the result. Repeated deletions extend the original range.
     if (action == Action::single || action != group_ || selection().start() != selection().end()) {
@@ -213,7 +236,24 @@ bool TextBuffer::replace(Selection range, std::wstring_view text, Action action,
     const auto caret = caretAfter < 0 ? first + count : std::min(caretAfter, remaining + count);
     current_ = {std::move(result), {caret, caret}};
     flat_.reset();
+    trimHistory(undo_);
     return true;
+}
+
+void TextBuffer::trimHistory(std::deque<History>& preserve) {
+    constexpr std::size_t budget = 32 * 1024 * 1024;
+    // Live slices never overlap. Their logical size is a cheap lower bound
+    // on storage that eviction cannot free. Only walk the tree under pressure.
+    if (undo_.size() + redo_.size() <= 1 || backingBytes_ <= budget + size() * sizeof(wchar_t)) return;
+    std::unordered_set<const Backing*> seen;
+    const auto live = current_.root ? current_.root->storage(seen) : 0;
+    // Drop the most distant states first. Keep the immediate inverse of
+    // the last action even for a single deletion larger than the budget.
+    auto& other = &preserve == &undo_ ? redo_ : undo_;
+    while (backingBytes_ > budget + live && undo_.size() + redo_.size() > 1) {
+        auto& farthest = preserve.size() > other.size() ? preserve : other;
+        farthest.pop_front();
+    }
 }
 
 std::optional<TextBuffer::Selection> TextBuffer::restore(
@@ -227,6 +267,7 @@ std::optional<TextBuffer::Selection> TextBuffer::restore(
     from.pop_back();
     flat_.reset();
     breakGroup();
+    trimHistory(to);
     return replaced;
 }
 

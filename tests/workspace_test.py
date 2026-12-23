@@ -23,6 +23,7 @@ for api, result, args in [
     (user.ShowWindow, w.BOOL, [w.HWND, c.c_int]),
     (user.SetWindowPos, w.BOOL, [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]),
     (user.GetDlgItem, w.HWND, [w.HWND, c.c_int]),
+    (user.GetScrollPos, c.c_int, [w.HWND, c.c_int]),
     (user.GetWindowLongW, w.LONG, [w.HWND, c.c_int]),
     (user.SendMessageW, c.c_ssize_t, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
     (user.PostMessageW, w.BOOL, [w.HWND, w.UINT, w.WPARAM, w.LPARAM]),
@@ -174,6 +175,40 @@ class Workspace(unittest.TestCase):
         self.click(0)
         self.assertEqual(text(self.title), "A")
 
+    def test_bounded_back_history(self):
+        self.launch()
+        self.click(1)
+        for _ in range(259):
+            self.command(108)
+        self.assertEqual(text(self.title), "A")
+        for i in range(256):
+            self.command(104)
+            self.assertEqual(text(self.title), "A" if i % 2 else "B")
+        self.command(104)
+        self.assertEqual(text(self.title), "A")
+
+    def test_shared_editor_preserves_tab_state(self):
+        self.a.write_bytes(b"paragraph of text\n" * 600)
+        self.launch()
+        ed = self.editor()
+        send(ed, 177, 0, 0)
+        send(ed, 258, ord("!"), 1)
+        send(ed, 0x115, 3, 0)  # WM_VSCROLL, SB_PAGEDOWN
+        position = user.GetScrollPos(ed, 1)
+        self.assertGreater(position, 0)
+        self.click(1)
+        self.assertEqual(self.editor(), ed)
+        self.assertIsNone(child(self.main, ed, "StrikerNote.Editor", None))
+        self.assertEqual(user.GetScrollPos(ed, 1), 0)
+        self.assertEqual(text(ed), "bravo")
+        self.command(109)
+        self.assertEqual(self.editor(), ed)
+        self.assertEqual(user.GetScrollPos(ed, 1), position)
+        send(ed, 0x304, 0, 0)
+        self.assertTrue(text(ed).startswith("paragraph"))
+        self.command(108)
+        self.assertEqual(text(ed), "bravo")
+
     def test_pending_save_survives_navigation(self):
         self.two_tabs()
         for delay in (.1, .8):
@@ -192,7 +227,13 @@ class Workspace(unittest.TestCase):
                 finally:
                     kernel.CloseHandle(handle)
                 try:
-                    wait_for("pending retry was lost", lambda: not send(original, 0xB8, 0, 0), 3)
+                    def saved():
+                        # ReplaceFileW can briefly deny a read during the swap.
+                        try:
+                            return self.a.read_bytes() == expected
+                        except PermissionError:
+                            return False
+                    wait_for("pending retry was lost", saved, 3)
                     self.assertEqual(self.a.read_bytes(), expected)
                 finally:
                     self.command(109)
@@ -337,6 +378,108 @@ class Workspace(unittest.TestCase):
         finally:
             user.SetKeyboardState((c.c_ubyte * 256)())
             user.AttachThreadInput(test_thread, thread, False)
+
+    def test_formatting_and_command_palette(self):
+        self.launch()
+        ed = self.editor()
+        def ctrl(letter):
+            with self.keyboard(ed) as keys:
+                keys[0x11] = 0x80
+                self.assertTrue(user.SetKeyboardState(keys))
+                user.PostMessageW(ed, 256, ord(letter), 1)
+                time.sleep(.08)
+
+        for mode in ("live", "source"):
+            for key, mark in (("B", "**"), ("I", "*")):
+                send(ed, 177, 0, -1)
+                ctrl(key)
+                self.assertEqual(text(ed), mark + "alpha" + mark)
+                ctrl(key)
+                self.assertEqual(text(ed), "alpha")
+                send(ed, 0x304, 0, 0)
+                self.assertEqual(text(ed), mark + "alpha" + mark)
+                send(ed, 0x304, 0, 0)
+                self.assertEqual(text(ed), "alpha")
+            self.command(103)
+        send(ed, 177, 0, -1)
+        ctrl("P")
+        panel = child(self.main, None, "StrikerNote.Search", None)
+        self.assertTrue(visible(panel))
+        field = child(panel, None, "Edit", None)
+        set_text(field, "highlight")
+        user.PostMessageW(field, 256, 13, 0)
+        wait_for("highlight command", lambda: text(ed) == "==alpha==")
+        ctrl("O")
+        self.assertTrue(visible(panel))
+        set_text(field, "bravo")
+        results = child(panel, None, "ListBox", None)
+        wait_for("quick switch", lambda: visible(results) and send(results, 0x18B, 0, 0) == 1)
+        user.PostMessageW(field, 256, 13, 0)
+        wait_for("switched", lambda: text(self.title) == "B")
+
+    def test_tasks_and_numbering(self):
+        self.a.write_bytes(b"intro\n- [ ] sample\n\n9. ninth")
+        self.launch()
+        ed = self.editor()
+        dpi = user.GetDpiForWindow(ed)
+        point = round(40*dpi/96) | round(43*dpi/96) << 16
+        send(ed, 0x201, 1, point)
+        send(ed, 0x202, 0, point)
+        self.assertIn("- [x] sample", text(ed))
+        send(ed, 0x304, 0, 0)
+        self.assertIn("- [ ] sample", text(ed))
+        send(ed, 177, len(text(ed)), len(text(ed)))
+        send(ed, 258, 13, 1)
+        self.assertTrue(text(ed).endswith("10. "))
+        send(ed, 258, 13, 1)
+        self.assertTrue(text(ed).endswith("ninth\r"))
+
+    def test_settings_keys(self):
+        self.launch()
+        self.command(122)
+        field, rows, hint, change, reset = (user.GetDlgItem(self.main,i) for i in (141,142,145,143,144))
+        self.assertTrue(visible(rows))
+        set_text(field, "highlight")
+        self.assertEqual(send(rows,0x18B,0,0),1)
+        self.command(143)
+        with self.keyboard(rows) as keys:
+            keys[0x11] = 0x80
+            user.SetKeyboardState(keys)
+            user.PostMessageW(rows,256,ord("B"),1)
+            wait_for("shortcut conflict",lambda: "assigned to Toggle bold" in text(hint))
+            self.assertFalse(user.IsWindowEnabled(reset))
+            user.PostMessageW(rows,256,ord("H"),1)
+            wait_for("shortcut assigned",lambda: user.IsWindowEnabled(reset))
+        set_text(field,"Ctrl+H")
+        self.assertEqual(send(rows,0x18B,0,0),1)
+        self.command(144)
+        self.assertFalse(user.IsWindowEnabled(reset))
+        self.command(140)
+        self.assertFalse(visible(rows))
+        self.assertTrue(visible(user.GetDlgItem(self.main,123)))
+        self.command(139)
+        self.assertTrue(visible(rows))
+
+    def test_hotkey_customization(self):
+        self.launch()
+        ed = self.editor()
+        send(ed, 177, 0, -1)
+        self.command(132)
+        panel = child(self.main, None, "StrikerNote.Search", None)
+        field = child(panel, None, "Edit", None)
+        set_text(field, "highlight")
+        user.PostMessageW(field, 256, 0x71, 1)
+        wait_for("shortcut capture", lambda: not text(field))
+        with self.keyboard(field) as keys:
+            keys[0x11] = 0x80
+            user.SetKeyboardState(keys)
+            user.PostMessageW(field, 256, ord("H"), 1)
+            results = child(panel, None, "ListBox", None)
+            wait_for("assigned", lambda: visible(results))
+            user.PostMessageW(field, 256, 27, 1)
+            wait_for("closed", lambda: not visible(panel))
+            user.PostMessageW(ed, 256, ord("H"), 1)
+            wait_for("custom highlight", lambda: text(ed) == "==alpha==")
 
     def test_editor_shortcut_and_find(self):
         self.launch()

@@ -16,13 +16,15 @@ struct EditorLayoutTest {
     HWND parent = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 800, 600, nullptr,
                                 nullptr, GetModuleHandleW(nullptr), nullptr);
     MarkdownPreview preview;
+    EditorSurface surface;
     EditorView view;
 
     EditorLayoutTest() {
         check(parent, "Parent creation failed");
-        check(view.attach(parent, GetModuleHandleW(nullptr), preview,
-            [](WPARAM) { return false; }, [] {}, [](long) { return false; }, [] {}, [] {}),
-            "Editor creation failed");
+        check(surface.create(parent, GetModuleHandleW(nullptr)), "Editor creation failed");
+        view.bind(preview,
+            [](WPARAM) { return false; }, [] {}, [](long) { return false; }, [] {}, [] {});
+        surface.present(&view);
         view.width_ = 330;
         view.height_ = 300;
     }
@@ -107,6 +109,61 @@ struct EditorLayoutTest {
     }
 
     // Isolate DirectWrite and row positioning from painting, search and file IO.
+    void dragSelection(bool profile = false) {
+        view.setLivePreview(true);
+        std::wstring body = L"intro\r**Formatted** words\r";
+        for (int i = 0; i < (profile ? 12000 : 12); ++i)
+            body += i % 2 ? L"> quoted text\r" : L"- **sample** line\r";
+        load(body);
+        const auto before = view.revealed_;
+        const auto point = [&](int row, int x) {
+            return MAKELPARAM(static_cast<int>((view.inset_ + x) * view.scale()),
+                static_cast<int>((view.topInset + view.lines_[row].top + 9) * view.scale()));
+        };
+        const auto input = [&](UINT event, int row, int x) {
+            SendMessageW(view.window(), event, event == WM_LBUTTONUP ? 0 : MK_LBUTTON, point(row, x));
+            view.ensureLayout();
+        };
+        input(WM_LBUTTONDOWN, 1, 5);
+        check(view.dragging_, "Missing drag capture");
+        const auto anchor = view.saveSelection().anchor;
+        const auto start = std::chrono::steady_clock::now();
+        int changes = 0;
+        for (int i = 0; i < 80; ++i) {
+            const auto previous = view.revealed_;
+            input(WM_MOUSEMOVE, 2 + i % 8, 74);
+            if (view.revealed_ != previous) ++changes;
+        }
+        if (profile) {
+            std::cout << "80 moves, " << changes << " reveal changes, "
+                      << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
+                      << " ms excluding paint\n";
+        } else {
+            check(view.revealed_ == before && !changes, "Drag changed preview geometry");
+        }
+        const auto selected = view.saveSelection();
+        check(selected.anchor == anchor && selected.caret > anchor, "Drag lost selection");
+        input(WM_LBUTTONUP, 9, 74);
+        check(!view.dragging_ && selected == view.saveSelection(), "Release moved selection");
+        check(view.revealed_ == preview.reveal(view.selection()) && view.revealed_ != before,
+              "Missing final reveal");
+
+        input(WM_LBUTTONDOWN, 1, 40);
+        check(view.revealed_.line == -1, "Revealed syntax before click release");
+        input(WM_LBUTTONUP, 1, 40);
+        check(view.revealed_.line == view.lines_[1].start, "Click did not reveal syntax");
+        const auto clicked = view.revealed_;
+        input(WM_LBUTTONDOWN, 6, 75);
+        input(WM_MOUSEMOVE, 2, 45);
+        const auto reverse = view.saveSelection();
+        check(reverse.caret < reverse.anchor && view.revealed_ == clicked, "Reverse drag reflow");
+        SetCapture(parent);
+        view.ensureLayout();
+        check(!view.dragging_ && reverse == view.saveSelection() &&
+              view.revealed_ == preview.reveal(view.selection()), "Interrupted drag");
+        ReleaseCapture();
+    }
+
     void profileSlices(int width) {
         using Clock = std::chrono::steady_clock;
         view.setLivePreview(true);
@@ -124,6 +181,28 @@ struct EditorLayoutTest {
         std::ranges::sort(times);
         std::cout << width << " chars, " << times.size() << " slices, median "
                   << times[times.size()/2] << " ms, max " << times.back() << " ms\n";
+    }
+
+    void markupEdits() {
+        view.setLivePreview(true);
+        load(L"one\rtwo");
+        view.restoreSelection({7,0});
+        view.toggleMarkup(L"**");
+        check(view.snapshot() == L"**one**\r**two**", "Multi-line bold");
+        view.toggleMarkup(L"**");
+        check(view.snapshot() == L"one\rtwo" && view.saveSelection() == EditorView::Selection{7,0},
+              "Multi-line unwrap");
+        view.restoreSelection({0,3});
+        view.toggleMarkup(L"**");
+        view.toggleMarkup(L"*");
+        check(view.snapshot() == L"***one***\rtwo", "Nested emphasis");
+        view.toggleMarkup(L"**");
+        check(view.snapshot() == L"*one*\rtwo", "Remove bold, preserve italic");
+        view.toggleMarkup(L"*");
+        view.insertLink();
+        check(view.snapshot() == L"[one]()\rtwo" && view.saveSelection().caret == 6, "Insert link");
+        SendMessageW(view.window(), WM_UNDO, 0, 0);
+        check(view.snapshot() == L"one\rtwo", "Undo link");
     }
 
     void blockEdits() {
@@ -209,12 +288,18 @@ struct EditorLayoutTest {
 };
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--drag") {
+        EditorLayoutTest{}.dragSelection(true);
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--profile") {
         for (int width : {120, 65000, 130000}) EditorLayoutTest{}.profileSlices(width);
         return 0;
     }
+    EditorLayoutTest{}.dragSelection();
     EditorLayoutTest{}.editSequence(true);
     EditorLayoutTest{}.editSequence(false);
+    EditorLayoutTest{}.markupEdits();
     EditorLayoutTest{}.blockEdits();
     EditorLayoutTest{}.run(true);
     EditorLayoutTest{}.run(false);

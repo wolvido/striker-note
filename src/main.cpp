@@ -73,6 +73,48 @@ constexpr UINT newTabId = 128;
 constexpr UINT newNoteId = 129;
 constexpr UINT goToId = 130;
 constexpr UINT loadingId = 131;
+constexpr UINT hotkeysPageId = 139, updatesPageId = 140, filterId = 141, bindingsId = 142,
+               changeKeyId = 143, resetKeyId = 144, keyHintId = 145;
+constexpr UINT paletteId = 132, insertLinkId = 138;
+constexpr UINT boldId = 133, italicId = 134, strikeId = 135, highlightId = 136, inlineCodeId = 137;
+
+struct Command {
+    WORD id;
+    const wchar_t* label;
+    WORD key = 0;
+    BYTE modifiers = FCONTROL;
+    std::wstring_view marker{};
+    std::wstring shortcut() const {
+        if (!key) return {};
+        std::wstring name = modifiers & FALT ? L"Alt+" : L"Ctrl+";
+        if (modifiers & FSHIFT) name += L"Shift+";
+        switch (key) {
+            case VK_TAB: return name + L"Tab";
+            case VK_RETURN: return name + L"Enter";
+            case VK_LEFT: return name + L"Left";
+            case VK_OEM_COMMA: return name + L",";
+            default: return name + static_cast<wchar_t>(key);
+        }
+    }
+};
+constexpr Command defaultCommands[]{
+    {searchId, L"Go to file", 'O'}, {newNoteId, L"New note", 'N'}, {newTabId, L"New tab", 'T'},
+    {findId, L"Find in note", 'F'}, {openVaultId, L"Open vault"},
+    {openNoteId, L"Open file from disk", 'O', FCONTROL | FSHIFT},
+    {insertLinkId, L"Insert Markdown link", 'K'},
+    {boldId, L"Toggle bold", 'B', FCONTROL, L"**"},
+    {italicId, L"Toggle italic", 'I', FCONTROL, L"*"},
+    {strikeId, L"Toggle strikethrough", 0, 0, L"~~"},
+    {highlightId, L"Toggle highlight", 0, 0, L"=="},
+    {inlineCodeId, L"Toggle inline code", 0, 0, L"\x60"},
+    {previewId, L"Toggle Live Preview / Source", 'E'},
+    {sidebarId, L"Toggle sidebar", 'B', FCONTROL | FSHIFT},
+    {themeId, L"Toggle light / dark theme"}, {settingsId, L"Open settings", VK_OEM_COMMA},
+    {saveId, L"Save note", 'S'}, {closeTabId, L"Close tab", 'W'},
+    {nextTabId, L"Next tab", VK_TAB}, {prevTabId, L"Previous tab", VK_TAB, FCONTROL | FSHIFT},
+    {followLinkId, L"Follow link", VK_RETURN}, {backId, L"Go back", VK_LEFT, FALT},
+    {paletteId, L"Command palette", 'P'}
+};
 constexpr UINT appIconId = 201;
 constexpr UINT_PTR refreshTimer = 1;
 constexpr UINT_PTR frameTimer = 3;
@@ -164,6 +206,217 @@ LRESULT CALLBACK titleProc(HWND title, UINT message, WPARAM wParam, LPARAM lPara
 
 class App {
 public:
+    std::vector<Command> commands{std::begin(defaultCommands), std::end(defaultCommands)};
+    HACCEL accelerator{};
+    UINT editingShortcut{};
+
+    void buildShortcuts() {
+        std::vector<ACCEL> keys;
+        for (const auto& cmd : commands)
+            if (cmd.key) keys.push_back({static_cast<BYTE>(FVIRTKEY | cmd.modifiers), cmd.key, cmd.id});
+        const auto next = CreateAcceleratorTableW(keys.data(), static_cast<int>(keys.size()));
+        if (next) {
+            if (accelerator) DestroyAcceleratorTable(accelerator);
+            accelerator = next;
+        }
+    }
+
+    static bool assignable(WORD key, BYTE flags) {
+        if (flags != FCONTROL && flags != (FCONTROL | FSHIFT)) return false;
+        if (key >= '0' && key <= '9') return true;
+        return key >= 'A' && key <= 'Z' && !wcschr(L"ACVXYZ", key);
+    }
+
+    void loadShortcuts() {
+        for (auto& cmd : commands) {
+            if (cmd.id == paletteId) continue;
+            const auto value = getSetting((L"Shortcut" + std::to_wstring(cmd.id)).c_str());
+            if (value.size() == 2 && assignable(value[1], static_cast<BYTE>(value[0]))) {
+                cmd.modifiers = static_cast<BYTE>(value[0]);
+                cmd.key = value[1];
+            }
+        }
+        buildShortcuts();
+    }
+
+    HWND hotkeysPage{}, updatesPage{}, keyFilter{}, keyList{}, keyHint{}, changeKey{}, resetKey{};
+    ScrollRail keyRail;
+    bool hotkeys = true, keyError = false;
+    UINT recording{};
+
+    Command* selectedBinding() {
+        const auto row = SendMessageW(keyList, LB_GETCURSEL, 0, 0);
+        if (row == LB_ERR) return nullptr;
+        const auto index = SendMessageW(keyList, LB_GETITEMDATA, row, 0);
+        return static_cast<size_t>(index) < commands.size() ? &commands[index] : nullptr;
+    }
+
+    void hint(const std::wstring& message, bool error = false) {
+        keyError = error;
+        SetWindowTextW(keyHint, message.c_str());
+    }
+
+    void bindingSelected() {
+        recording = 0;
+        const auto* cmd = selectedBinding();
+        EnableWindow(changeKey, cmd != nullptr);
+        EnableWindow(resetKey, cmd && cmd->shortcut() != defaultCommands[cmd-commands.data()].shortcut());
+        hint(cmd ? L"Double-click a command or press F2 to change its shortcut." :
+                   L"No matching commands. Try another name or key.");
+        keyRail.update(hotkeys && settingsSelected() ? keyList : nullptr);
+    }
+
+    void filterBindings(UINT keep = 0) {
+        wchar_t query[128]{};
+        GetWindowTextW(keyFilter, query, 128);
+        SendMessageW(keyList, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(keyList, LB_RESETCONTENT, 0, 0);
+        LRESULT selected = 0;
+        for (auto& cmd : commands) {
+            if (cmd.id == paletteId) continue;
+            const auto name = std::wstring(cmd.label) + L" " + cmd.shortcut();
+            if (*query && FindStringOrdinal(FIND_FROMSTART, name.c_str(), -1, query, -1, TRUE) < 0) continue;
+            const auto row = SendMessageW(keyList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+            SendMessageW(keyList, LB_SETITEMDATA, row, &cmd - commands.data());
+            if (cmd.id == keep) selected = row;
+        }
+        SendMessageW(keyList, LB_SETCURSEL, selected, 0);
+        SendMessageW(keyList, WM_SETREDRAW, TRUE, 0);
+        bindingSelected();
+        InvalidateRect(keyList, nullptr, FALSE);
+    }
+
+    void drawBinding(const DRAWITEMSTRUCT& item) const {
+        const auto& theme = ui::colors();
+        const auto dc = item.hDC;
+        const auto dpi = GetDpiForWindow(window);
+        const auto px = [dpi](int value) { return MulDiv(value,dpi,96); };
+        RECT row = item.rcItem;
+        ui::fill(dc, row, theme.paper);
+        if (item.itemID == UINT(-1) || item.itemData >= commands.size()) return;
+        const auto& cmd = commands[item.itemData];
+        const auto selected = item.itemState & ODS_SELECTED;
+        InflateRect(&row, -px(2), -px(2));
+        if (selected) ui::rounded(dc, row, theme.selection, px(6));
+        const auto saved = SaveDC(dc);
+        SetBkMode(dc, TRANSPARENT);
+        SelectObject(dc, uiFont);
+        auto key = cmd.shortcut();
+        const bool listening = recording == cmd.id;
+        if (listening) key = L"Press keys…";
+        else if (key.empty()) key = L"Unassigned";
+        SIZE size{};
+        GetTextExtentPoint32W(dc,key.data(),static_cast<int>(key.size()),&size);
+        RECT pill = row;
+        pill.right -= px(12);
+        pill.left = pill.right - size.cx - px(20);
+        InflateRect(&pill, 0, -px(6));
+        ui::rounded(dc,pill,listening ? theme.action : theme.toolbar,px(5));
+        SetTextColor(dc,listening ? theme.actionText : cmd.key ? theme.text : theme.secondary);
+        constexpr UINT flags = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+        DrawTextW(dc,key.c_str(),-1,&pill,flags | DT_CENTER);
+        row.left += px(12);
+        row.right = pill.left - px(8);
+        SetTextColor(dc,theme.text);
+        DrawTextW(dc,cmd.label,-1,&row,flags);
+        RestoreDC(dc,saved);
+    }
+
+    std::wstring assignShortcut(UINT id, WPARAM key) {
+        auto it = std::ranges::find(commands, id, &Command::id);
+        if (it == commands.end()) return L"Command unavailable.";
+        auto next = defaultCommands[it - commands.begin()];
+        const bool reset = key == VK_BACK;
+        if (!reset) {
+            next.key = static_cast<WORD>(key);
+            next.modifiers = (GetKeyState(VK_CONTROL) < 0 ? FCONTROL : 0) |
+                             (GetKeyState(VK_SHIFT) < 0 ? FSHIFT : 0);
+            if (!assignable(next.key, next.modifiers))
+                return L"Use Ctrl or Ctrl+Shift with a non-reserved letter or digit.";
+        }
+        for (const auto& other : commands)
+            if (next.key && next.id != other.id && next.key == other.key && next.modifiers == other.modifiers)
+                return next.shortcut() + L" is assigned to " + other.label + L". Choose another shortcut.";
+        *it = next;
+        setSetting((L"Shortcut" + std::to_wstring(it->id)).c_str(), reset ? std::wstring{} :
+            std::wstring{static_cast<wchar_t>(it->modifiers),static_cast<wchar_t>(it->key)});
+        buildShortcuts();
+        return {};
+    }
+
+    void startRecording() {
+        if (const auto* cmd = selectedBinding()) {
+            SetFocus(keyList);
+            recording = cmd->id;
+            hint(L"Press Ctrl or Ctrl+Shift with a letter or digit. Esc cancels.");
+            InvalidateRect(keyList,nullptr,FALSE);
+        }
+    }
+
+    void applyBinding(WPARAM key) {
+        const auto* cmd = selectedBinding();
+        if (!cmd) return;
+        const UINT id = cmd->id;
+        const auto error = assignShortcut(id,key);
+        if (!error.empty()) { hint(error,true); return; }
+        SetFocus(keyList);
+        filterBindings(id);
+        if (selectedBinding() != cmd) {
+            SetWindowTextW(keyFilter, L"");
+            filterBindings(id);
+        }
+        hint(std::wstring(cmd->label) + (key == VK_BACK ? L" restored to default." : L" shortcut saved."));
+    }
+
+    bool editShortcut(const MSG& msg) {
+        if (settingsSelected() && hotkeys && !searchPanel.visible()) {
+            if (recording && msg.message == WM_LBUTTONDOWN) bindingSelected();
+            if (msg.message == WM_KEYDOWN && msg.hwnd == keyList) {
+                if (recording) {
+                    if (msg.wParam == VK_ESCAPE) bindingSelected();
+                    else if (msg.wParam != VK_CONTROL && msg.wParam != VK_SHIFT) applyBinding(msg.wParam);
+                    InvalidateRect(keyList,nullptr,FALSE);
+                    return true;
+                }
+                if (msg.wParam == VK_F2 || msg.wParam == VK_RETURN) { startRecording(); return true; }
+            }
+            if (msg.message == WM_KEYDOWN && msg.hwnd == keyFilter &&
+                (msg.wParam == VK_DOWN || msg.wParam == VK_RETURN)) {
+                SetFocus(keyList);
+                if (msg.wParam == VK_RETURN) startRecording();
+                return true;
+            }
+        }
+        if (!searchPanel.visible() || !searchPanel.commands()) {
+            editingShortcut = 0;
+            return false;
+        }
+        if (msg.message == WM_LBUTTONDOWN && editingShortcut) {
+            editingShortcut = 0;
+            searchPanel.show(true);
+        }
+        if (msg.message != WM_KEYDOWN) return false;
+        if (!editingShortcut) {
+            if (msg.wParam != VK_F2) return false;
+            editingShortcut = searchPanel.selectedCommand();
+            if (!editingShortcut) return true;
+            const auto it = std::ranges::find(commands, editingShortcut, &Command::id);
+            searchPanel.show(true);
+            searchPanel.setHits({}, (std::wstring(it->label) +
+                L"\nPress Ctrl or Ctrl+Shift and a letter or digit.\nBackspace resets. Esc cancels.").c_str());
+            searchPanel.shortcutPrompt(L"Waiting for shortcut…");
+            return true;
+        }
+        if (msg.wParam == VK_CONTROL || msg.wParam == VK_SHIFT) return true;
+        if (msg.wParam != VK_ESCAPE) {
+            const auto error = assignShortcut(editingShortcut, msg.wParam);
+            if (!error.empty()) { searchPanel.shortcutPrompt(error); return true; }
+        }
+        editingShortcut = 0;
+        searchPanel.show(true);
+        return true;
+    }
+
     HWND window{};
     const wchar_t* launchProperty{};
     HWND tree{};
@@ -194,6 +447,7 @@ public:
     VaultRevision snapshot;
     VaultTree hierarchy;
     std::optional<WikiTarget> waitingLink;
+    EditorSurface editorSurface;
     Workspace documents;
     bool confirmingDiscard = false;
     Document* current() const { return documents.current(); }
@@ -265,9 +519,29 @@ public:
                 sidebarWidth = static_cast<int>(std::max<long>(value, sidebarMinimum));
         }
         openButton = control(L"BUTTON", L"Open vault", WS_TABSTOP | BS_OWNERDRAW, openVaultId);
-        searchButton = control(L"BUTTON", L"Find a note (Ctrl+P)", WS_TABSTOP | BS_OWNERDRAW, searchId);
+        searchButton = control(L"BUTTON", L"Find a note", WS_TABSTOP | BS_OWNERDRAW, searchId);
         settingsButton = control(L"BUTTON", L"Settings", WS_TABSTOP | BS_OWNERDRAW, settingsId);
-        settingsTitle = control(L"STATIC", L"Updates", SS_NOPREFIX);
+        settingsTitle = control(L"STATIC", L"Settings", SS_NOPREFIX);
+        hotkeysPage = control(L"BUTTON", L"Keyboard shortcuts", WS_TABSTOP | BS_OWNERDRAW, hotkeysPageId);
+        updatesPage = control(L"BUTTON", L"Updates", WS_TABSTOP | BS_OWNERDRAW, updatesPageId);
+        keyFilter = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, filterId);
+        SendMessageW(keyFilter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search commands or shortcuts…"));
+        SendMessageW(keyFilter, EM_SETLIMITTEXT, 127, 0);
+        SendMessageW(keyFilter, EM_SETMARGINS, EC_LEFTMARGIN, 10);
+        keyList = control(L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOINTEGRALHEIGHT |
+            LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY, bindingsId);
+        keyHint = control(L"STATIC", L"", SS_NOPREFIX, keyHintId);
+        changeKey = control(L"BUTTON", L"Change shortcut", WS_TABSTOP | BS_OWNERDRAW, changeKeyId);
+        resetKey = control(L"BUTTON", L"Restore default", WS_TABSTOP | BS_OWNERDRAW, resetKeyId);
+        if (!keyList || !keyFilter || !keyHint || !changeKey || !resetKey || !hotkeysPage || !updatesPage ||
+            !keyRail.attach(window, instance)) return false;
+        SetWindowSubclass(keyList, [](HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
+            if (event == WM_NCPAINT) return 0;
+            const auto result = DefSubclassProc(hwnd,event,wp,lp);
+            if (event == WM_VSCROLL || event == WM_MOUSEWHEEL || event == WM_KEYDOWN)
+                reinterpret_cast<App*>(data)->keyRail.update(hwnd);
+            return result;
+        }, 1, reinterpret_cast<DWORD_PTR>(this));
         settingsVersion = control(L"STATIC", (std::wstring(L"Striker Note ") + appVersion).c_str(), SS_NOPREFIX);
         updateAuto = control(L"BUTTON", L"Automatically check for updates once a day", WS_TABSTOP | BS_AUTOCHECKBOX, updateAutoId);
         updateCheck = control(L"BUTTON", L"Check for updates", WS_TABSTOP | BS_OWNERDRAW, updateCheckId);
@@ -326,6 +600,7 @@ public:
             return false;
         if (!treeView.initialize() ||
             !splitter.attach(window, instance, [this](int x, bool commit) { resizeSidebar(x, commit); }) ||
+            !editorSurface.create(window, instance) ||
             !editorRail.attach(window, instance) ||
             !SetWindowSubclass(treeSurface, treeProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
             !SetWindowSubclass(tree, treeProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
@@ -341,8 +616,9 @@ public:
         return true;
     }
 
-    bool createEditor(Document& doc) {
-        return doc.view.attach(window, instance, doc.preview,
+    void bindEditor(Document& doc) {
+        doc.view.imageLocation(root, doc.path().parent_path());
+        doc.view.bind(doc.preview,
             [this, &doc](WPARAM input) { return current() == &doc && scrollWheel(input); },
             [this, &doc] { if (current() == &doc) stopWheel(); },
             [this, &doc](long position) { return current() == &doc && followAt(position); },
@@ -370,8 +646,9 @@ public:
         editorFont = makeFont(13, FW_NORMAL, L"Segoe UI");
         titleFont = makeFont(29, FW_BOLD, L"Segoe UI");
         for (auto control : {openButton, previewButton, themeButton, tree, status, findInput, findStatus,
-                             settingsVersion, updateAuto, updateStatus})
+                             settingsVersion, updateAuto, updateStatus, keyFilter, keyHint, keyList})
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
+        SendMessageW(keyList, LB_SETITEMHEIGHT, 0, MulDiv(42,dpi,96));
         tabStrip.setFont(uiFont);
         SendMessageW(vaultName, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
         SendMessageW(emptyState, WM_SETFONT, reinterpret_cast<WPARAM>(editorFont), TRUE);
@@ -532,18 +809,29 @@ public:
             place(editorView(), left, top + header, editorWidth, std::max(0, bodyHeight - header),
                   settingsSelected() ? SWP_HIDEWINDOW : 0);
         }
-        const int settingsLeft = left + px(25);
-        const int settingsWidth = std::max(0, bodyWidth - px(48));
-        const UINT settingsVisibility = settingsSelected() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
-        place(settingsTitle, settingsLeft, top + px(26), settingsWidth, px(49), settingsVisibility);
-        place(settingsVersion, settingsLeft, top + px(85), settingsWidth, px(24), settingsVisibility);
-        place(updateAuto, settingsLeft, top + px(118), settingsWidth, px(28), settingsVisibility);
-        place(updateCheck, settingsLeft, top + px(160), px(150), px(34), settingsVisibility);
-        place(updateInstall, settingsLeft + px(158), top + px(160), px(140), px(34),
-              settingsSelected() && updater.release ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
-        place(updateStatus, settingsLeft, top + px(208), settingsWidth, px(42), settingsVisibility);
-        place(updateProgress, settingsLeft, top + px(256), std::min(settingsWidth, px(430)), px(12),
-              settingsSelected() && updater.state == Updater::State::downloading ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        const int settingsWidth = std::clamp(bodyWidth - px(48), 0, px(750));
+        const int settingsLeft = left + (bodyWidth - settingsWidth) / 2;
+        const UINT page = settingsSelected() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        const UINT keys = settingsSelected() && hotkeys ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        const UINT updates = settingsSelected() && !hotkeys ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        const int y = top + px(128);
+        const int bottom = top + bodyHeight - px(16);
+        place(settingsTitle, settingsLeft, top + px(12), settingsWidth, px(50), page);
+        place(hotkeysPage, settingsLeft, top + px(71), px(169), px(34), page);
+        place(updatesPage, settingsLeft + px(177), top + px(71), px(100), px(34), page);
+        place(keyFilter, settingsLeft, y, settingsWidth, px(26), keys);
+        place(keyList, settingsLeft, y + px(36), settingsWidth, std::max(0,bottom-y-px(120)), keys);
+        place(keyHint, settingsLeft, bottom-px(78), settingsWidth, px(38), keys);
+        place(changeKey, settingsLeft, bottom-px(34), px(146), px(34), keys);
+        place(resetKey, settingsLeft + px(154), bottom-px(34), px(136), px(34), keys);
+        place(settingsVersion, settingsLeft, y, settingsWidth, px(26), updates);
+        place(updateAuto, settingsLeft, y + px(34), settingsWidth, px(36), updates);
+        place(updateCheck, settingsLeft, y + px(84), px(150), px(34), updates);
+        place(updateInstall, settingsLeft + px(158), y + px(84), px(140), px(34),
+              updater.release ? updates : SWP_HIDEWINDOW);
+        place(updateStatus, settingsLeft, y + px(130), settingsWidth, px(46), updates);
+        place(updateProgress, settingsLeft, y + px(180), std::min(settingsWidth, px(430)), px(12),
+              updater.state == Updater::State::downloading ? updates : SWP_HIDEWINDOW);
         if (!positions || !EndDeferWindowPos(positions)) {
             if (damage) DeleteObject(damage);
             return;
@@ -653,6 +941,7 @@ public:
 
     void syncScrollbars() {
         syncTreeSize();
+        keyRail.update(settingsSelected() && hotkeys ? keyList : nullptr);
         const auto edge = draggingSidebar ? std::optional<int>(workspace().area.right) : std::nullopt;
         editorRail.update(settingsSelected() ? nullptr : editorView(), edge);
     }
@@ -981,7 +1270,7 @@ public:
         const auto footer = current() ? (relative.empty() ? note() : relative).wstring() +
             (livePreview ? L"    Live Preview" : L"    Source") +
             (dirty() ? (current()->session.error().empty() ? L"  ·  Saving…" : L"  ·  Unsaved") : L"  ·  UTF-8") :
-            root.empty() ? L"Open a vault to start writing.  Ctrl+O" : L"Ctrl+N   New note     Ctrl+P   Go to file";
+            root.empty() ? L"Open a vault to start writing." : L"Ctrl+P   Command palette";
         SetWindowTextW(status, settingsSelected() ? L"" : footer.c_str());
     }
 
@@ -993,7 +1282,15 @@ public:
         documents.showSettings();
         update();
         layout();
-        SetFocus(automaticUpdates ? updateAuto : updateCheck);
+        focusSettings();
+    }
+
+    void focusSettings() {
+        if (hotkeys) {
+            filterBindings();
+            SetFocus(keyFilter);
+            SendMessageW(keyFilter, EM_SETSEL, 0, -1);
+        } else SetFocus(updateCheck);
     }
 
     void leaveSettings() {
@@ -1067,6 +1364,7 @@ public:
         if (!confirmCloseAll()) return;
         if (updater.launch(window)) DestroyWindow(window);
         else {
+            hotkeys = false;
             showSettings();
             SetWindowTextW(updateStatus, L"Windows couldn't open the setup wizard. Choose Install update to retry.");
         }
@@ -1246,28 +1544,45 @@ public:
 
     void closeSearch() {
         searchPanel.hide();
-        if (settingsSelected()) SetFocus(updateCheck);
+        if (settingsSelected()) focusSettings();
         else SetFocus(current() ? editorView() : tree);
     }
 
-    void toggleSearch() {
-        if (searchPanel.visible()) {
+    void toggleSearch(bool palette = false) {
+        editingShortcut = 0;
+        if (searchPanel.visible() && searchPanel.commands() == palette) {
             closeSearch();
             return;
         }
-        if (root.empty()) {
+        if (!palette && root.empty()) {
             update(L"Open a vault to search for notes.");
             return;
         }
         stopWheel();
         cancelLink();
-        catalog.refresh();
-        searchPanel.show();
+        if (!palette) catalog.refresh();
+        searchPanel.show(palette);
     }
 
     void requestSearch(std::wstring query) {
         sentSearch = query;
         searchGeneration = 0;
+        if (searchPanel.commands()) {
+            std::vector<SearchHit> hits;
+            for (const auto& cmd : commands) {
+                if (cmd.id == paletteId || ((cmd.id == insertLinkId || !cmd.marker.empty()) && (!current() || settingsSelected()))) continue;
+                const std::wstring label = cmd.label;
+                const auto name = label + L" " + cmd.shortcut();
+                if (!query.empty() && FindStringOrdinal(FIND_FROMSTART, name.c_str(), -1, query.c_str(), -1, TRUE) < 0) continue;
+                SearchHit item;
+                item.title = label;
+                item.snippet = cmd.shortcut();
+                item.command = cmd.id;
+                hits.push_back(std::move(item));
+            }
+            searchPanel.setHits(std::move(hits), L"No matching commands.");
+            return;
+        }
         if (query.find_first_not_of(L" \t") == std::wstring::npos) {
             std::vector<SearchHit> hits;
             for (const auto& ref : documents.recent()) {
@@ -1296,7 +1611,7 @@ public:
 
     void finishSearch() {
         auto result = searchIndex.takeResults();
-        if (result && searchPanel.visible() && result->generation == searchGeneration &&
+        if (result && searchPanel.visible() && !searchPanel.commands() && result->generation == searchGeneration &&
             sentSearch == searchPanel.queryText())
             searchPanel.setHits(std::move(result->hits), L"No matching notes.");
     }
@@ -1307,6 +1622,11 @@ public:
     }
 
     void openSearchHit(const SearchHit& hit) {
+        if (const auto action = hit.command) {
+            closeSearch();
+            SendMessageW(window, WM_COMMAND, action, 0);
+            return;
+        }
         searchPanel.hide();
         const auto previous = location();
         visit(hit.path);
@@ -1398,7 +1718,7 @@ public:
     }
 
     bool searchKeys(const MSG& message) {
-        if (searchPanel.keyboard(message)) return true;
+        if (editShortcut(message) || searchPanel.keyboard(message)) return true;
         if (searchPanel.visible() && message.message == WM_LBUTTONDOWN &&
             message.hwnd != searchButton && !searchPanel.contains(message.hwnd))
             searchPanel.hide();
@@ -1472,11 +1792,9 @@ public:
             return;
         }
         stopWheel();
-        if (current()) {
-            commitTitle(false);
-            ShowWindow(editorView(), SW_HIDE);
-        }
+        if (current()) commitTitle(false);
         documents.select(doc, selectNote);
+        editorSurface.present(current() ? &current()->view : nullptr);
         finding = false;
         findMatches.clear();
         resetTitle();
@@ -1504,10 +1822,7 @@ public:
             return true;
         }
         auto doc = std::make_unique<Document>(path);
-        if (!createEditor(*doc)) {
-            showError(L"Could not start the note editor.");
-            return false;
-        }
+        bindEditor(*doc);
         if (!loadDocument(*doc)) return false;
         activate(documents.add(std::move(doc)));
         return true;
@@ -1604,7 +1919,14 @@ public:
     bool followAt(long position) {
         if (position < 0 || !current()) return false;
         try {
-            auto target = current()->preview.wikiLinkAt(current()->view.snapshot(), position);
+            const auto raw = current()->view.snapshot();
+            if (const auto dest = current()->preview.footnoteAt(raw, position)) {
+                const auto previous = location();
+                selectText(*dest, *dest);
+                documents.remember(previous, true);
+                return true;
+            }
+            auto target = current()->preview.wikiLinkAt(raw, position);
             if (!target) return false;
             if (target->file.empty()) {
                 visit(note(), target->heading);
@@ -1646,7 +1968,7 @@ public:
         if (next->rootOnly) return;
         if (snapshot != next || searchPanel.visible()) searchIndex.reconcile(next);
         snapshot = std::move(next);
-        if (searchPanel.visible() && sentSearch == searchPanel.queryText())
+        if (searchPanel.visible() && !searchPanel.commands() && sentSearch == searchPanel.queryText())
             requestSearch(sentSearch);
         if (waitingLink && current()) {
             links.request(window, linkMessage, snapshot, note(), std::move(*waitingLink));
@@ -1689,6 +2011,7 @@ public:
         stopWheel();
         stopTreeWheel();
         sidebar.jump(0);
+        editorSurface.present(nullptr);
         documents.reset();
         resetTitle();
         scheduleAutosave();
@@ -1961,20 +2284,22 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             app->paint();
             return 0;
         case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
         case WM_CTLCOLORBTN:
         case WM_CTLCOLORSTATIC: {
             const HWND child = reinterpret_cast<HWND>(lParam);
             const HDC dc = reinterpret_cast<HDC>(wParam);
             const auto& theme = ui::colors();
             const auto error = theme.dark ? RGB(255, 124, 133) : RGB(170, 29, 43);
-            SetTextColor(dc, child == app->feedback ? (app->feedbackError ? error : theme.accent) :
+            SetTextColor(dc, child == app->keyHint ? (app->keyError ? error : theme.secondary) :
+                         child == app->feedback ? (app->feedbackError ? error : theme.accent) :
                          child == app->updateStatus && (app->updater.state == Updater::State::checkFailed ||
                              app->updater.state == Updater::State::downloadFailed) ? error :
                          child == app->title ? theme.accent :
                          child == app->status || child == app->emptyState || child == app->findStatus
                              ? theme.secondary : theme.text);
             const COLORREF surface = child == app->vaultName
-                ? theme.sidebar : child == app->findInput || child == app->findStatus
+                ? theme.sidebar : child == app->keyFilter || child == app->findInput || child == app->findStatus
                 ? theme.toolbar : theme.paper;
             SetBkColor(dc, surface);
             SetDCBrushColor(dc, surface);
@@ -2006,10 +2331,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 RestoreDC(dc, saved);
                 return TRUE;
             }
+            if (item->CtlID == bindingsId) { app->drawBinding(*item); return TRUE; }
             if (item->CtlType == ODT_BUTTON) {
                 if (!app->drawIconButton(*item))
                     ui::paintButton(*item, app->uiFont, GetDpiForWindow(window),
-                                    item->CtlID == newNoteId, ui::colors().paper);
+                                    item->CtlID == newNoteId || item->CtlID == changeKeyId ||
+                                    item->CtlID == (app->hotkeys ? hotkeysPageId : updatesPageId), ui::colors().paper);
                 return TRUE;
             }
             break;
@@ -2029,7 +2356,27 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_COMMAND:
-            if (LOWORD(wParam) == newTabId) app->newTab();
+            if (LOWORD(wParam) == hotkeysPageId || LOWORD(wParam) == updatesPageId) {
+                app->hotkeys = LOWORD(wParam) == hotkeysPageId;
+                app->layout();
+                app->focusSettings();
+            }
+            else if (LOWORD(wParam) == filterId && HIWORD(wParam) == EN_CHANGE) app->filterBindings();
+            else if (LOWORD(wParam) == bindingsId && HIWORD(wParam) == LBN_KILLFOCUS && app->recording)
+                app->bindingSelected();
+            else if (LOWORD(wParam) == bindingsId && HIWORD(wParam) == LBN_SELCHANGE) app->bindingSelected();
+            else if (LOWORD(wParam) == bindingsId && HIWORD(wParam) == LBN_DBLCLK) app->startRecording();
+            else if (LOWORD(wParam) == changeKeyId) app->startRecording();
+            else if (LOWORD(wParam) == resetKeyId) app->applyBinding(VK_BACK);
+            else if (LOWORD(wParam) == paletteId) app->toggleSearch(true);
+            else if (LOWORD(wParam) == insertLinkId && app->current() && GetFocus() == app->editorView())
+                app->current()->view.insertLink();
+            else if (LOWORD(wParam) >= boldId && LOWORD(wParam) <= inlineCodeId) {
+                const auto cmd = std::ranges::find(app->commands, LOWORD(wParam), &Command::id);
+                if (cmd != app->commands.end() && app->current() && GetFocus() == app->editorView())
+                    app->current()->view.toggleMarkup(cmd->marker);
+            }
+            else if (LOWORD(wParam) == newTabId) app->newTab();
             else if (LOWORD(wParam) == newNoteId) app->newNote();
             else if (LOWORD(wParam) == goToId) app->toggleSearch();
             else if (LOWORD(wParam) == openVaultId || LOWORD(wParam) == switchVaultId) app->chooseVault();
@@ -2220,23 +2567,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         CoUninitialize();
         return 1;
     }
-    ACCEL shortcuts[] = {
-        {FVIRTKEY | FCONTROL, 'T', newTabId},
-        {FVIRTKEY | FCONTROL, 'N', newNoteId},
-        {FVIRTKEY | FCONTROL, 'O', openVaultId},
-        {FVIRTKEY | FCONTROL, 'P', searchId},
-        {FVIRTKEY | FCONTROL, 'F', findId},
-        {FVIRTKEY | FCONTROL | FSHIFT, 'O', openNoteId},
-        {FVIRTKEY | FCONTROL | FSHIFT, 'B', sidebarId},
-        {FVIRTKEY | FCONTROL, 'S', saveId},
-        {FVIRTKEY | FCONTROL, 'E', previewId},
-        {FVIRTKEY | FCONTROL, 'W', closeTabId},
-        {FVIRTKEY | FCONTROL, VK_TAB, nextTabId},
-        {FVIRTKEY | FCONTROL | FSHIFT, VK_TAB, prevTabId},
-        {FVIRTKEY | FCONTROL, VK_RETURN, followLinkId},
-        {FVIRTKEY | FALT, VK_LEFT, backId}
-    };
-    const HACCEL accelerator = CreateAcceleratorTableW(shortcuts, static_cast<int>(std::size(shortcuts)));
+    app.loadShortcuts();
     SetWindowPos(window, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     ShowWindow(window, SW_SHOWMAXIMIZED);
@@ -2251,7 +2582,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     MSG message{};
     const auto dispatch = [&] {
         if (!app.searchKeys(message) && !(app.current() && app.current()->view.shortcut(message)) &&
-            !TranslateAcceleratorW(window, accelerator, &message) &&
+            !TranslateAcceleratorW(window, app.accelerator, &message) &&
             !(message.message == WM_KEYDOWN && message.wParam == VK_TAB &&
               message.hwnd != app.editorView() && IsDialogMessageW(window, &message))) {
             TranslateMessage(&message);
@@ -2295,7 +2626,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             app.stepFrame();
         }
     }
-    DestroyAcceleratorTable(accelerator);
+    DestroyAcceleratorTable(app.accelerator);
     CoUninitialize();
     return static_cast<int>(message.wParam);
 }

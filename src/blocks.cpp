@@ -20,14 +20,29 @@ std::optional<std::wstring_view> quote(std::wstring_view line) {
     return line;
 }
 
-std::optional<std::wstring_view> bullet(std::wstring_view line) {
-    const auto first = line.find_first_not_of(L' ');
-    if (first >= 4) return std::nullopt;
-    const auto content = line.substr(first);
-    if (content.size() < 2 || (content.front() != L'-' && content.front() != L'*' &&
-                               content.front() != L'+') || !std::iswspace(content[1]))
-        return std::nullopt;
-    return trim(content.substr(2));
+std::wstring imageName(std::wstring_view line) {
+    line = trim(line);
+    std::wstring_view path;
+    if (line.starts_with(L"![[") && line.ends_with(L"]]")) {
+        path = line.substr(3, line.size()-5);
+        path = path.substr(0, path.find(L'|'));
+    } else if (line.starts_with(L"![") && line.ends_with(L")")) {
+        const auto open = line.find(L"](");
+        if (open == line.npos) return {};
+        path = line.substr(open+2, line.size()-open-3);
+        if (path.starts_with(L"<") && path.ends_with(L">")) path = path.substr(1, path.size()-2);
+    } else return {};
+    if (path.find_first_of(L":[]") != path.npos) return {};
+    const auto dot = path.rfind(L'.');
+    if (dot == path.npos) return {};
+    std::wstring ext(path.substr(dot));
+    for (auto& c : ext) c = static_cast<wchar_t>(std::towlower(c));
+    if (ext != L".png" && ext != L".jpg" && ext != L".jpeg" && ext != L".gif" &&
+        ext != L".bmp" && ext != L".webp") return {};
+    std::wstring name(path);
+    for (auto i = name.find(L"%20"); i != name.npos; i = name.find(L"%20",i+1))
+        name.replace(i, 3, L" ");
+    return name;
 }
 
 std::vector<std::wstring_view> standaloneTags(std::wstring_view line) {
@@ -107,6 +122,25 @@ std::optional<ColumnAlignment> alignment(std::wstring_view delimiter) {
 
 } // namespace
 
+std::optional<ListPrefix> listPrefix(std::wstring_view line) {
+    const auto first = line.find_first_not_of(L" \t");
+    if (first == line.npos) return {};
+    const auto end = line.find_first_not_of(L"0123456789", first);
+    if (end == line.npos || end - first > 9 || end + 1 >= line.size() ||
+        !std::iswspace(line[end + 1])) return {};
+    const bool numbered = first != end;
+    if (numbered ? line[end] != L'.' && line[end] != L')'
+                 : line[end] != L'*' && line[end] != L'+' && line[end] != L'-') return {};
+    ListPrefix prefix{first, end + 2, numbered};
+    const auto mark = line.substr(prefix.length, 3);
+    if ((mark == L"[ ]" || mark == L"[x]" || mark == L"[X]") &&
+        (line.size() == prefix.length + 3 || std::iswspace(line[prefix.length + 3]))) {
+        prefix.checkbox = static_cast<int>(prefix.length + 1);
+        prefix.length = std::min(line.size(), prefix.length + 4);
+    }
+    return prefix;
+}
+
 std::vector<MarkdownBlock> parseBlocks(std::wstring_view source,
                                        const std::vector<BlockSourceLine>& lines,
                                        FormatBlockText format) {
@@ -142,6 +176,10 @@ std::vector<MarkdownBlock> parseBlocks(std::wstring_view source,
         if (lines[first].rule && !underlinesHeading) {
             block.kind = MarkdownBlock::Kind::rule;
             block.rows.push_back({block.start, {}});
+        } else if (auto image = imageName(line); !image.empty()) {
+            block.kind = MarkdownBlock::Kind::image;
+            block.type = std::move(image);
+            block.rows.push_back({block.start, {}});
         } else if (const auto header = callout(line)) {
             block.type = header->type;
             block.foldable = header->foldable;
@@ -172,15 +210,17 @@ std::vector<MarkdownBlock> parseBlocks(std::wstring_view source,
                 block.rows.push_back({lines[i].start, {formatted(*body)}});
                 ++i;
             }
-        } else if (const auto item = bullet(line)) {
+        } else if (auto item = listPrefix(line)) {
             block.kind = MarkdownBlock::Kind::bullets;
-            block.rows.push_back({block.start, {formatted(*item)}});
-            while (i < lines.size() && lines[i].available && !lines[i].rule) {
-                const auto next = bullet(text(i));
-                if (!next) break;
-                block.rows.push_back({lines[i].start, {formatted(*next)}});
+            i = first;
+            do {
+                const auto raw = text(i);
+                const auto offset = item->numbered && item->checkbox < 0 ? item->indent : item->length;
+                block.rows.push_back({lines[i].start, {formatted(trim(raw.substr(offset)))},
+                                      item->checkbox, item->numbered});
                 ++i;
-            }
+            } while (i < lines.size() && lines[i].available && !lines[i].rule &&
+                     (item = listPrefix(text(i))));
         } else if (const auto tags = standaloneTags(line);
                    !tags.empty() && (i == lines.size() || !lines[i].headingUnderline)) {
             block.kind = MarkdownBlock::Kind::tags;

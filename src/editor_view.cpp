@@ -31,7 +31,7 @@ D2D1_COLOR_F color(COLORREF value) {
 }
 }
 
-bool EditorView::attach(HWND parent, HINSTANCE instance, MarkdownPreview& preview,
+void EditorView::bind(MarkdownPreview& preview,
                         std::function<bool(WPARAM)> wheel, std::function<void()> interrupt,
                         std::function<bool(long)> follow, std::function<void()> rail,
                         std::function<void()> edited, std::function<bool()> dirty) {
@@ -42,14 +42,17 @@ bool EditorView::attach(HWND parent, HINSTANCE instance, MarkdownPreview& previe
     interrupt_ = std::move(interrupt);
     follow_ = std::move(follow);
     rail_ = std::move(rail);
+}
+
+bool EditorSurface::create(HWND parent, HINSTANCE instance) {
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                   reinterpret_cast<IUnknown**>(write_.GetAddressOf()))) ||
         FAILED(write_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSize, L"",
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, EditorView::fontSize, L"",
             format_.GetAddressOf())) ||
         FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf())))
         return false;
-    format_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lineHeight, 18.0f);
+    format_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, EditorView::lineHeight, 18.0f);
     if (FAILED(write_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"",
         codeLabelFormat_.GetAddressOf()))) return false;
@@ -68,8 +71,55 @@ bool EditorView::attach(HWND parent, HINSTANCE instance, MarkdownPreview& previe
     return window_ != nullptr;
 }
 
-EditorView::~EditorView() {
+EditorSurface::~EditorSurface() {
     if (window_) DestroyWindow(window_);
+}
+
+EditorView::~EditorView() {
+    if (surface_) surface_->present(nullptr);
+}
+
+void EditorSurface::present(EditorView* view) {
+    if (active_ == view) return;
+    if (active_) {
+        if (GetCapture() == window_) ReleaseCapture();
+        if (GetFocus() == window_) SetFocus(GetParent(window_));
+        // DirectWrite drawing effects hold references to target brushes.
+        active_->layouts_.clear();
+        active_->window_ = nullptr;
+        active_->surface_ = nullptr;
+    }
+    images_.reset();
+    active_ = view;
+    if (!view) {
+        ShowWindow(window_, SW_HIDE);
+        return;
+    }
+    view->surface_ = this;
+    view->window_ = window_;
+    view->syncViewport();
+    // The native scroll range belongs to the shared window. Restore it even
+    // when the incoming document can reuse its existing layout unchanged.
+    view->updateRail();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void EditorView::syncViewport() {
+    RECT area{};
+    GetClientRect(window_, &area);
+    dpi_ = GetDpiForWindow(window_);
+    width_ = area.right / scale();
+    height_ = area.bottom / scale();
+}
+
+void EditorSurface::discardTarget() {
+    images_.discardDevice();
+    if (active_) active_->layouts_.clear();
+    syntaxBrushes_ = {};
+    brush_.Reset();
+    linkBrush_.Reset();
+    codeBrush_.Reset();
+    target_.Reset();
 }
 
 void EditorView::load(std::wstring_view source) {
@@ -83,14 +133,16 @@ void EditorView::load(std::wstring_view source) {
 
 void EditorView::selectionChanged() {
     caretOn_ = true;
-    needsSelection_ = live_;
+    // Hit testing and selection painting must use the same Markdown geometry
+    // from mouse-down through the last captured move.
+    needsSelection_ = live_ && !dragging_;
     if (window_) InvalidateRect(window_, nullptr, FALSE);
 }
 
 EditorView::TextLayout EditorView::makeLayout(const Line& line) const {
     TextLayout layout;
-    write_->CreateTextLayout(text_.data() + line.start, static_cast<UINT32>(line.end - line.start),
-                             format_.Get(), layoutWidth_, 10000000.0f, layout.GetAddressOf());
+    surface_->write_->CreateTextLayout(text_.data() + line.start, static_cast<UINT32>(line.end - line.start),
+                             surface_->format_.Get(), layoutWidth_, 10000000.0f, layout.GetAddressOf());
     return layout;
 }
 
@@ -126,7 +178,8 @@ void EditorView::ensureLayout() {
     }
     const auto oldReveal = revealed_;
     if (live_ && (changed || needsLayout_)) preview_->updateSnapshot(rendered_);
-    revealed_ = live_ ? preview_->reveal(selection()) : MarkdownPreview::Reveal{};
+    if (changed || needsLayout_ || needsSelection_)
+        revealed_ = live_ ? preview_->reveal(selection()) : MarkdownPreview::Reveal{};
     const bool rebuild = changed || needsLayout_ || oldReveal != revealed_;
     needsText_ = needsLayout_ = needsSelection_ = false;
     if (!rebuild && !widthChanged) {
@@ -189,6 +242,10 @@ void EditorView::prepareRows(std::vector<Line> previous, std::wstring_view oldTe
         line.metrics.reset();
         line.pending = rowNeedsMeasurement(line);
         if (!line.pending) {
+            if (const auto* block = blockOf(line); block && block->kind == MarkdownBlock::Kind::image) {
+                line.height = surface_->images_.height(block->type, layoutWidth_);
+                continue;
+            }
             const float compact = compactFenceHeight(line);
             line.height = compact ? compact : lineHeight;
             continue;
@@ -429,11 +486,12 @@ void EditorView::revealCaret() {
     selectionChanged();
 }
 
-bool EditorView::createTarget() {
+bool EditorSurface::createTarget() {
     if (target_) return true;
     RECT area{};
     GetClientRect(window_, &area);
     if (area.right <= 0 || area.bottom <= 0) return false;
+    dpi_ = GetDpiForWindow(window_);
     const auto options = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE),
         static_cast<float>(dpi_), static_cast<float>(dpi_));
@@ -443,12 +501,12 @@ bool EditorView::createTarget() {
     if (FAILED(target_->CreateSolidColorBrush(color(ui::colors().text), brush_.ReleaseAndGetAddressOf())) ||
         FAILED(target_->CreateSolidColorBrush(color(ui::colors().accent), linkBrush_.ReleaseAndGetAddressOf())) ||
         FAILED(target_->CreateSolidColorBrush(color(ui::colors().code), codeBrush_.ReleaseAndGetAddressOf()))) {
-        target_.Reset();
+        discardTarget();
         return false;
     }
     for (auto& syntax : syntaxBrushes_) {
         if (FAILED(target_->CreateSolidColorBrush(color(ui::colors().text), syntax.ReleaseAndGetAddressOf()))) {
-            target_.Reset();
+            discardTarget();
             return false;
         }
     }
@@ -456,22 +514,45 @@ bool EditorView::createTarget() {
     return true;
 }
 
+void EditorView::refreshImages() {
+    if (!live_ || lines_.empty()) return;
+    const auto y = static_cast<float>(offset_ / scale());
+    const auto anchor = lineAt(y);
+    const auto inset = y - lines_[anchor].top;
+    const bool bottom = atBottom();
+    auto first = lines_.size();
+    for (auto i = anchor; i < lines_.size() && lines_[i].top < y + page(); ++i) {
+        const auto* block = blockOf(lines_[i]);
+        if (!block || block->kind != MarkdownBlock::Kind::image) continue;
+        const auto height = surface_->images_.height(block->type, layoutWidth_);
+        if (height == lines_[i].height) continue;
+        lines_[i].height = height;
+        first = std::min(first, i);
+    }
+    if (first != lines_.size()) {
+        positionRows(first);
+        restoreViewport(anchor, inset, bottom);
+    }
+}
+
 void EditorView::paint() {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(window_, &state);
     ensureLayout();
     const auto& theme = ui::colors();
-    if (!createTarget()) {
+    if (!surface_->createTarget()) {
         ui::fill(dc, state.rcPaint, theme.paper);
         EndPaint(window_, &state);
         return;
     }
-    target_->BeginDraw();
-    target_->Clear(color(theme.paper));
-    linkBrush_->SetColor(color(theme.accent));
-    codeBrush_->SetColor(color(theme.code));
+    if (!surface_->images_.empty() && !dragging_) refreshImages();
+    surface_->images_.beginFrame();
+    surface_->target_->BeginDraw();
+    surface_->target_->Clear(color(theme.paper));
+    surface_->linkBrush_->SetColor(color(theme.accent));
+    surface_->codeBrush_->SetColor(color(theme.code));
     updateCodeColors();
-    target_->PushAxisAlignedClip(D2D1::RectF(0, topInset, viewportWidth(), topInset + page()),
+    surface_->target_->PushAxisAlignedClip(D2D1::RectF(0, topInset, viewportWidth(), topInset + page()),
                                  D2D1_ANTIALIAS_MODE_ALIASED);
     const auto range = selection();
     const auto viewTop = static_cast<float>(offset_ / scale());
@@ -485,30 +566,30 @@ void EditorView::paint() {
                 const auto first = i - line.row;
                 const auto top = lines_[first].top - viewTop + topInset;
                 const auto bottom = lines_[first + block->rows.size() - 1].bottom - viewTop + topInset;
-                brush_->SetColor(color(theme.dark ? RGB(13, 15, 16) : RGB(239, 243, 246)));
-                target_->FillRoundedRectangle(D2D1::RoundedRect(
-                    D2D1::RectF(inset_, top, inset_ + layoutWidth_, bottom), 8, 8), brush_.Get());
+                surface_->brush_->SetColor(color(theme.dark ? RGB(13, 15, 16) : RGB(239, 243, 246)));
+                surface_->target_->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(inset_, top, inset_ + layoutWidth_, bottom), 8, 8), surface_->brush_.Get());
             }
             const auto& cells = lineLayout(i);
             drawDecoration(line, cells, y);
-            for (const auto& cell : cells) drawInlineCode(cell, y);
+            for (const auto& cell : cells) drawInlineBackgrounds(cell, y);
             const long start = std::max(range.cpMin, line.start);
             const long end = std::min(range.cpMax, line.end);
             for (const auto& cell : cells) {
-                if (!cell.layout) continue;
+                if (start >= end || !cell.layout) continue;
                 const auto first = displayPosition(cell, line, start);
                 const auto last = displayPosition(cell, line, end);
-                if (start >= end || first >= last) continue;
+                if (first >= last) continue;
                 UINT32 count = 0;
                 cell.layout->HitTestTextRange(first, last-first, inset_+cell.left, y, nullptr, 0, &count);
                 if (count) {
                     std::vector<DWRITE_HIT_TEST_METRICS> boxes(count);
                     if (SUCCEEDED(cell.layout->HitTestTextRange(first, last-first, inset_+cell.left, y,
                                                            boxes.data(), count, &count))) {
-                        brush_->SetColor(color(theme.selection));
+                        surface_->brush_->SetColor(color(theme.selection));
                         for (const auto& box : boxes)
-                            target_->FillRectangle(D2D1::RectF(box.left, box.top, box.left + box.width,
-                                                               box.top + box.height), brush_.Get());
+                            surface_->target_->FillRectangle(D2D1::RectF(box.left, box.top, box.left + box.width,
+                                                               box.top + box.height), surface_->brush_.Get());
                     }
                 }
             }
@@ -516,8 +597,8 @@ void EditorView::paint() {
                 const auto endCaret = caretAt(line.end);
                 const auto x = inset_ + endCaret.x;
                 const auto top = endCaret.y - viewTop + topInset;
-                brush_->SetColor(color(theme.selection));
-                target_->FillRectangle(D2D1::RectF(x, top, x + 6, top + lineHeight), brush_.Get());
+                surface_->brush_->SetColor(color(theme.selection));
+                surface_->target_->FillRectangle(D2D1::RectF(x, top, x + 6, top + lineHeight), surface_->brush_.Get());
             }
             for (const auto& cell : cells) drawCell(cell, y, textColor(line));
         }
@@ -527,18 +608,110 @@ void EditorView::paint() {
         const auto x = caret.x + inset_;
         const auto y = caret.y - viewTop + topInset;
         if (caretOn_ && range.cpMin == range.cpMax) {
-            brush_->SetColor(color(theme.text));
-            target_->FillRectangle(D2D1::RectF(x, y + 2, x + 1.0f, y + caret.height - 2), brush_.Get());
+            surface_->brush_->SetColor(color(theme.text));
+            surface_->target_->FillRectangle(D2D1::RectF(x, y + 2, x + 1.0f, y + caret.height - 2), surface_->brush_.Get());
         }
         SetCaretPos(static_cast<int>(x * scale()), static_cast<int>(y * scale()));
     }
-    target_->PopAxisAlignedClip();
-    if (FAILED(target_->EndDraw())) {
-        brush_.Reset();
-        target_.Reset();
+    surface_->target_->PopAxisAlignedClip();
+    if (FAILED(surface_->target_->EndDraw())) {
+        surface_->discardTarget();
         InvalidateRect(window_, nullptr, FALSE);
     }
     EndPaint(window_, &state);
+}
+
+// Apply the entire command as one edit, including multi-line selections.
+// Keep the inner text selected so a second invocation removes the marks.
+void EditorView::toggleMarkup(std::wstring_view marker) {
+    if (!edited_ || composing_ || marker.empty()) return;
+    const auto original = saveSelection();
+    const auto source = content();
+    const std::wstring_view text(*source);
+    auto from = original.start(), to = original.end();
+    const auto n = static_cast<long>(marker.size());
+    const auto surrounds = [&](long count) {
+        if (from < count || to + static_cast<std::size_t>(count) > text.size()) return false;
+        for (long i = 0; i < count; ++i)
+            if (text[from-i-1] != marker.front() || text[to+i] != marker.front()) return false;
+        return true;
+    };
+    // One star inside a pair of bold markers should add italic.
+    const bool combine = marker == L"*" && surrounds(2) && !surrounds(3);
+    if (!combine && surrounds(n)) {
+        from -= n;
+        to += n;
+    }
+    const auto input = text.substr(from, to - from);
+    const auto marked = [&](std::wstring_view part) {
+        return part.size() >= marker.size() * 2 && part.starts_with(marker) && part.ends_with(marker);
+    };
+    bool unwrap = true;
+    for (std::size_t i = 0; i < input.size();) {
+        const auto end = input.find(L'\r', i);
+        const auto part = input.substr(i, end - i);
+        if (!part.empty() && !marked(part)) unwrap = false;
+        if (end == input.npos) break;
+        i = end + 1;
+    }
+    const bool empty = input.empty();
+    std::wstring out;
+    for (std::size_t i = 0;;) {
+        const auto end = input.find(L'\r', i);
+        auto part = input.substr(i, end - i);
+        if (empty || !part.empty()) {
+            if (unwrap && !empty) out += part.substr(n, part.size() - 2 * n);
+            else out.append(marker).append(part).append(marker);
+        }
+        if (end == input.npos) break;
+        out += L'\r';
+        i = end + 1;
+    }
+    if (input == out) return;
+    const auto inner = !unwrap || empty;
+    const auto first = from + (inner && !input.starts_with(L'\r') ? n : 0);
+    const auto last = from + static_cast<long>(out.size()) - (inner && !input.ends_with(L'\r') ? n : 0);
+    interrupt_();
+    if (!buffer_.replace({from, to}, out)) return;
+    buffer_.select(original.anchor > original.caret ? Selection{last, first} : Selection{first, last});
+    edited({from, to});
+}
+
+void EditorView::insertLink() {
+    if (!edited_ || composing_) return;
+    const auto range = selection();
+    auto label = std::wstring(snapshot().substr(range.cpMin, range.cpMax-range.cpMin));
+    if (label.find(L'\r') != label.npos) return;
+    const auto cursor = label.empty() ? range.cpMin+1 : range.cpMax+3;
+    replace(L"[" + label + L"]()", TextBuffer::Action::single, cursor);
+}
+
+bool EditorView::continueList() {
+    const auto range = selection();
+    if (!live_ || range.cpMin != range.cpMax || GetKeyState(VK_SHIFT) < 0) return false;
+    ensureLayout();
+    const auto& row = lines_[lineFor(range.cpMin)];
+    if (range.cpMin != row.end || (blockOf(row) && blockOf(row)->kind == MarkdownBlock::Kind::code))
+        return false;
+    const auto line = text_.substr(row.start, row.end-row.start);
+    const auto prefix = listPrefix(line);
+    if (!prefix) return false;
+    const auto& parsed = preview_->lines();
+    const auto it = std::ranges::lower_bound(parsed, row.start, {}, &MarkdownPreview::Line::start);
+    if (it == parsed.end() || !it->blockAvailable) return false;
+    if (line.size() == prefix->length) {
+        const Selection removed{row.start, row.end};
+        if (buffer_.replace(removed, L"")) edited(removed);
+        return true;
+    }
+    std::wstring next(line.substr(0, prefix->length));
+    if (prefix->checkbox >= 0) next[prefix->checkbox] = L' ';
+    if (prefix->numbered) {
+        const auto count = next.find_first_not_of(L"0123456789", prefix->indent) - prefix->indent;
+        next.replace(prefix->indent, count, std::to_wstring(std::stoul(next.substr(prefix->indent,count))+1));
+    }
+    replace(L"\r" + next);
+    return true;
 }
 
 bool EditorView::shortcut(const MSG& message) {
@@ -558,9 +731,6 @@ bool EditorView::shortcut(const MSG& message) {
             else if (shift) action = WM_PASTE;
             break;
         case VK_DELETE: if (shift) action = WM_CUT; break;
-        case 'B':
-        case 'I':
-        case 'U': return control && !shift;
     }
     if (!action) return false;
     SendMessageW(window_, action, 0, 0);
@@ -769,7 +939,9 @@ void EditorView::pointer(LPARAM position, bool extend, bool word) {
         const auto range = buffer_.wordAt(next);
         select(range.anchor, range.caret);
     } else {
-        select(extend ? saveSelection().anchor : next, next);
+        const auto previous = saveSelection();
+        if (extend && previous.caret == next) return;
+        select(extend ? previous.anchor : next, next);
     }
     preferredX_ = -1;
 }
@@ -853,21 +1025,7 @@ bool EditorView::commitComposition() {
 LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
     switch (event) {
         case WM_SIZE: {
-            const auto dpi = GetDpiForWindow(window_);
-            if (dpi != dpi_) {
-                dpi_ = dpi;
-                brush_.Reset();
-                target_.Reset();
-            }
-            RECT area{};
-            GetClientRect(window_, &area);
-            const auto width = area.right / scale();
-            width_ = width;
-            height_ = area.bottom / scale();
-            if (target_ && FAILED(target_->Resize(D2D1::SizeU(area.right, area.bottom)))) {
-                brush_.Reset();
-                target_.Reset();
-            }
+            syncViewport();
             if (IsWindowVisible(window_) && !viewportPixels_) {
                 ensureLayout();
                 setOffset(offset_);
@@ -984,7 +1142,7 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             } else if (ch == L'\b') {
                 if (GetKeyState(VK_CONTROL) >= 0) erase(false, false);
             } else if (ch == L'\r' || ch == L'\t') {
-                replace({&ch, 1});
+                if (ch != L'\r' || !continueList()) replace({&ch, 1});
             } else if (ch >= L' ' && ch != 127 && !(ch == L'`' && typeBacktick())) {
                 replace({&ch, 1}, TextBuffer::Action::typing);
             }
@@ -1017,12 +1175,12 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             if (wParam & MK_CONTROL) {
                 if (follow_(hit(x, y))) return 0;
             }
-            pointer(lParam, (wParam & MK_SHIFT) != 0, event == WM_LBUTTONDBLCLK);
             if (event == WM_LBUTTONDOWN) {
-                dragging_ = true;
                 SetCapture(window_);
-                SetTimer(window_, dragTimer, 25, nullptr);
+                dragging_ = GetCapture() == window_;
+                if (dragging_) SetTimer(window_, dragTimer, 25, nullptr);
             }
+            pointer(lParam, (wParam & MK_SHIFT) != 0, event == WM_LBUTTONDBLCLK);
             return 0;
         }
         case WM_MOUSEMOVE:
@@ -1031,7 +1189,14 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONUP:
             if (dragging_ && GetCapture() == window_) ReleaseCapture();
             return 0;
-        case WM_CAPTURECHANGED: dragging_ = false; KillTimer(window_, dragTimer); return 0;
+        case WM_CAPTURECHANGED:
+            // ReleaseCapture and interrupted drags share the same completion.
+            if (dragging_) {
+                dragging_ = false;
+                KillTimer(window_, dragTimer);
+                selectionChanged();
+            }
+            return 0;
         case WM_CONTEXTMENU: interrupt_(); contextMenu(lParam); return 0;
         case WM_MOUSEWHEEL: {
             ensureLayout();
@@ -1088,15 +1253,37 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(window_, event, wParam, lParam);
 }
 
-LRESULT CALLBACK EditorView::windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+LRESULT CALLBACK EditorSurface::windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_NCCREATE) {
-        auto* view = static_cast<EditorView*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
-        view->window_ = window;
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(view));
+        auto* surface = static_cast<EditorSurface*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        surface->window_ = window;
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(surface));
     }
-    auto* view = reinterpret_cast<EditorView*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    if (!view) return DefWindowProcW(window, message, wParam, lParam);
-    const auto result = view->message(message, wParam, lParam);
-    if (message == WM_NCDESTROY) view->window_ = nullptr;
-    return result;
+    auto* surface = reinterpret_cast<EditorSurface*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (!surface) return DefWindowProcW(window, message, wParam, lParam);
+    if (message == WM_NCDESTROY) {
+        if (auto* view = surface->active_) {
+            view->window_ = nullptr;
+            view->surface_ = nullptr;
+            surface->active_ = nullptr;
+        }
+        surface->window_ = nullptr;
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+    }
+    if (message == EditorImages::ready) {
+        surface->images_.finish();
+        if (surface->active_) {
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        return 0;
+    }
+    if (message == WM_SIZE && surface->target_) {
+        RECT area{};
+        GetClientRect(window, &area);
+        if (surface->dpi_ != GetDpiForWindow(window) ||
+            FAILED(surface->target_->Resize(D2D1::SizeU(area.right, area.bottom))))
+            surface->discardTarget();
+    }
+    if (surface->active_) return surface->active_->message(message, wParam, lParam);
+    return DefWindowProcW(window, message, wParam, lParam);
 }

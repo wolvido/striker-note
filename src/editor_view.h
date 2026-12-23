@@ -16,13 +16,49 @@
 #include <vector>
 
 #include "preview.h"
+#include "editor_images.h"
 
 #include "text_buffer.h"
+
+class EditorView;
+
+// One native child and one graphics device context per pane. The document
+// view keeps the buffer, layout measurements, selection and scroll anchor.
+class EditorSurface {
+public:
+    EditorSurface() = default;
+    EditorSurface(const EditorSurface&) = delete;
+    EditorSurface& operator=(const EditorSurface&) = delete;
+    ~EditorSurface();
+    bool create(HWND parent, HINSTANCE instance);
+    void present(EditorView* view);
+
+private:
+    friend class EditorView;
+    static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    bool createTarget();
+    void discardTarget();
+    HWND window_{};
+    EditorView* active_{};
+    EditorImages images_;
+    unsigned dpi_ = 96;
+    Microsoft::WRL::ComPtr<IDWriteFactory> write_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> codeLabelFormat_;
+    Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis_;
+    Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
+    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> linkBrush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> codeBrush_;
+    std::array<Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>,
+               static_cast<std::size_t>(CodeColor::count)> syntaxBrushes_;
+};
 
 class EditorView {
 public:
     static constexpr int sideInset = 32;
-    bool attach(HWND parent, HINSTANCE instance, MarkdownPreview& preview,
+    void bind(MarkdownPreview& preview,
                 std::function<bool(WPARAM)> wheel, std::function<void()> interrupt,
                 std::function<bool(long)> follow, std::function<void()> rail,
                 std::function<void()> edited = {}, std::function<bool()> dirty = {});
@@ -42,11 +78,19 @@ public:
     Selection saveSelection() const;
     void restoreSelection(Selection saved);
     bool composing() const { return composing_; }
+    void imageLocation(std::filesystem::path root, std::filesystem::path folder) {
+        root_ = std::move(root);
+        folder_ = std::move(folder);
+    }
+    void insertLink();
+    void toggleMarkup(std::wstring_view marker);
     bool shortcut(const MSG& message);
 
 private:
     friend struct EditorLayoutTest;
-    static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    friend class EditorSurface;
+    void syncViewport();
+    void refreshImages();
     LRESULT message(UINT message, WPARAM wParam, LPARAM lParam);
     using TextLayout = Microsoft::WRL::ComPtr<IDWriteTextLayout>;
     // Only wrapped blocks need a separate copy of display inputs. Regular
@@ -84,7 +128,6 @@ private:
     };
 
     void paint();
-    bool createTarget();
     TextLayout makeLayout(const Line& line) const;
     bool fitsOneLine(std::wstring_view content) const;
     bool rowNeedsMeasurement(const Line& line) const;
@@ -105,7 +148,7 @@ private:
                     ColumnAlignment align, bool wrap, bool monospace = false) const;
     void rebuildPreview();
     void drawDecoration(const Line& line, const std::vector<Cell>& cells, float y);
-    void drawInlineCode(const Cell& cell, float y);
+    void drawInlineBackgrounds(const Cell& cell, float y);
     void updateCodeColors();
     void drawCell(const Cell& cell, float y, COLORREF tint);
     COLORREF textColor(const Line& line) const;
@@ -115,6 +158,7 @@ private:
     bool toggleAt(float x, float y);
     bool copyCodeAt(float x, float y);
     bool typeBacktick();
+    bool continueList();
     std::size_t lineAt(float y) const;
     std::size_t lineFor(long position) const;
     long hit(float x, float y);
@@ -146,6 +190,8 @@ private:
     static constexpr float lineHeight = 24.0f;
     static constexpr float topInset = 7.0f;
     static constexpr float bottomInset = 12.0f;
+    std::filesystem::path root_, folder_;
+    EditorSurface* surface_{};
     HWND window_{};
     TextBuffer buffer_;
     std::function<void()> edited_;
@@ -161,17 +207,6 @@ private:
     std::unordered_map<std::size_t, std::vector<Cell>> layouts_;
     MarkdownPreview* preview_{};
     MarkdownPreview::Reveal revealed_;
-    Microsoft::WRL::ComPtr<IDWriteFactory> write_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> format_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> codeLabelFormat_;
-    Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis_;
-    Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
-    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> linkBrush_;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> codeBrush_;
-    std::array<Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>,
-               static_cast<std::size_t>(CodeColor::count)> syntaxBrushes_;
     float width_ = 0;
     std::optional<int> viewportPixels_;
     float height_ = 0;
