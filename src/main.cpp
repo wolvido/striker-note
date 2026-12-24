@@ -1926,7 +1926,7 @@ public:
                 documents.remember(previous, true);
                 return true;
             }
-            auto target = current()->preview.wikiLinkAt(raw, position);
+            auto target = current()->preview.noteLinkAt(raw, position);
             if (!target) return false;
             if (target->file.empty()) {
                 visit(note(), target->heading);
@@ -1939,7 +1939,7 @@ public:
             }
             return true;
         } catch (const std::runtime_error&) {
-            update(L"Could not read the wikilink.", true);
+            update(L"Could not read the note link.", true);
             return false;
         }
     }

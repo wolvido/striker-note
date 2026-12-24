@@ -27,10 +27,11 @@ public:
     // decline if the edit may change the structure of adjacent Markdown.
     std::optional<std::size_t> updateLine(std::shared_ptr<const std::wstring> text, long start, long end);
     std::optional<long> footnoteAt(std::wstring_view source, long position) const;
-    std::optional<WikiTarget> wikiLinkAt(std::wstring_view source, long position) const;
+    std::optional<WikiTarget> noteLinkAt(std::wstring_view source, long position) const;
     std::optional<long> headingPosition(std::wstring_view source, std::wstring_view heading) const;
     const std::vector<MarkdownBlock>& blocks() const { return blocks_; }
-    bool toggleCallout(std::size_t index);
+    const MarkdownBlock* blockAt(long position) const;
+    bool toggleCallout(const MarkdownBlock& block);
 
     struct Reveal {
         long line = -1;
@@ -79,6 +80,8 @@ private:
                                 const std::vector<Span>& spans, bool unescapePipe);
     static std::size_t activeLine(const std::vector<Line>& lines, long start, long end);
 
+    void parseChildren(MarkdownBlock& block, std::wstring_view source);
+    unsigned nesting_ = 0;
     bool syntaxHighlighting_;
     std::shared_ptr<const std::wstring> text_ = std::make_shared<const std::wstring>();
     std::vector<Line> lines_;

@@ -88,7 +88,7 @@ std::size_t frontmatterEnd(std::wstring_view text) {
 std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text) const {
     std::vector<Line> lines;
     lines.reserve(lines_.size());
-    const auto yamlEnd = frontmatterEnd(text);
+    const auto yamlEnd = nesting_ ? 0 : frontmatterEnd(text);
     wchar_t fence = 0;
     std::size_t fenceWidth = 0;
     for (std::size_t start = 0;;) {
@@ -100,7 +100,9 @@ std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text
         if (fence) line.fence = Line::Fence::body;
         const auto source = text.substr(start, end - start);
         const auto first = source.find_first_not_of(L' ');
-        if (start >= yamlEnd && first != source.npos && first < 4) {
+        const bool indentedList = !fence && first != source.npos &&
+            (first >= 4 || source[first] == L'\t') && listPrefix(source).has_value();
+        if (start >= yamlEnd && first != source.npos && (first < 4 || indentedList)) {
             const wchar_t ch = source[first];
             const auto width = runLength(source, first);
             if ((ch == L'~' || ch == L'`') && width >= 3) {
@@ -125,7 +127,7 @@ std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text
                 start = newline + 1;
                 continue;
             }
-            if (!fence && ch != L'\t') {
+            if (!fence && (ch != L'\t' || indentedList)) {
                 // Both parses reached this line outside front matter and
                 // fences. Inline spans and wiki links are line-relative, so
                 // they survive edits before this paragraph without rebasing.
@@ -187,6 +189,20 @@ void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_
     };
     for (std::size_t i = start; i < text.size();) {
         const auto ch = text[i];
+        if (ch == L'\\' && i+1 < text.size() && text[i+1] < 128 && std::iswpunct(text[i+1])) {
+            span(i, i+1, Style::marker);
+            i += 2;
+            continue;
+        }
+        if (ch == L'%' && text.substr(i,2) == L"%%") {
+            auto close = text.find(L"%%", i+2);
+            while (close != text.npos && escaped(text, close)) close = text.find(L"%%", close+2);
+            if (close != text.npos) {
+                span(i, close+2, Style::marker);
+                i = close+2;
+                continue;
+            }
+        }
         if (ch == L'[' && i + 1 < text.size() && text[i + 1] == L'[' && !escaped(text, i)) {
             const auto close = text.find_first_of(L"[]", i + 2);
             if (close != text.npos && text.substr(close, 2) == L"]]" && close > i + 2) {
@@ -212,8 +228,15 @@ void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_
         if (ch == L'[' && !escaped(text, i) && (i == 0 || text[i-1] != L'!')) {
             const auto label = text.find_first_of(L"[]", i + 1);
             if (label != text.npos && label > i + 1 && text.substr(label, 2) == L"](") {
-                const auto end = text.find_first_of(L"()", label+2);
-                if (end != text.npos && text[end] == L')') {
+                auto end = label+2;
+                int depth = 1;
+                for (; end < text.size(); ++end) {
+                    if (text[end] == L'\\' && end+1 < text.size()) { ++end; continue; }
+                    if (text[end] == L'(') ++depth;
+                    if (text[end] == L')' && --depth == 0) break;
+                }
+                if (end < text.size()) {
+                    line.links.emplace_back(static_cast<long>(i), static_cast<long>(end+1));
                     span(i, i+1, Style::marker);
                     span(i+1, label, Style::link);
                     span(label, end+1, Style::marker);
@@ -276,18 +299,23 @@ void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_
             const bool insideWord = ch == L'_' && beforeWord && afterWord;
             const bool opens = !insideWord && end < text.size() && !isSpace(text[end]);
             const bool closes = !insideWord && i > start && !isSpace(text[i - 1]);
-            if (closes && !emphasis.empty() && emphasis.back().ch == ch &&
-                emphasis.back().width == width && emphasis.back().start + width < i) {
-                const auto open = emphasis.back().start;
-                emphasis.pop_back();
-                span(open, open + width, Style::marker);
-                span(open + width, i, ch == L'~' ? Style::strike : ch == L'=' ? Style::highlight :
-                                      width == 1 ? Style::italic :
-                                      width == 2 ? Style::bold : Style::boldItalic);
-                span(i, end, Style::marker);
-            } else if (opens) {
-                emphasis.push_back({i, width, ch});
+            // Closing runs can span multiple openers, e.g. **bold *both***.
+            auto cursor = i;
+            while (closes && cursor < end && !emphasis.empty() && emphasis.back().ch == ch) {
+                auto& open = emphasis.back();
+                const auto content = open.start + open.width;
+                if (content >= i) break;
+                const auto matched = std::min(open.width, end - cursor);
+                span(content - matched, content, Style::marker);
+                span(content, cursor, ch == L'~' ? Style::strike : ch == L'=' ? Style::highlight :
+                                      matched == 1 ? Style::italic :
+                                      matched == 2 ? Style::bold : Style::boldItalic);
+                span(cursor, cursor + matched, Style::marker);
+                cursor += matched;
+                open.width -= matched;
+                if (!open.width) emphasis.pop_back();
             }
+            if (opens && cursor < end) emphasis.push_back({cursor, end - cursor, ch});
         }
         i = end;
     }
@@ -377,6 +405,7 @@ BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
     }
     BlockText formatted;
     formatted.sourceStart = sourceStart;
+    formatted.sourceLength = static_cast<long>(text.size());
     std::vector<std::uint32_t> displayPosition(text.size() + 1);
     for (std::size_t i = 0; i < text.size(); ++i) {
         displayPosition[i] = static_cast<std::uint32_t>(formatted.text.size());
@@ -410,10 +439,28 @@ BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
     return formatted;
 }
 
+const MarkdownBlock* MarkdownPreview::blockAt(long position) const {
+    const MarkdownBlock* match = nullptr;
+    auto* level = &blocks_;
+    while (!level->empty()) {
+        const auto next = std::ranges::upper_bound(*level, position, {}, &MarkdownBlock::start);
+        if (next == level->begin() || position > std::prev(next)->lastText) break;
+        match = &*std::prev(next);
+        level = &match->children;
+    }
+    return match;
+}
+
 std::optional<long> MarkdownPreview::footnoteAt(std::wstring_view source, long position) const {
     const bool cached = source == *text_ && !lines_.empty();
-    const auto parsed = cached ? std::vector<Line>{} : parse(source);
-    const auto& rows = cached ? lines_ : parsed;
+    if (!cached && source.find(L"[^") == source.npos) return {};
+    if (!cached) {
+        MarkdownPreview fresh(false);
+        fresh.update(source);
+        return fresh.footnoteAt(source, position);
+    }
+    if (const auto* block = blockAt(position); block && block->kind == MarkdownBlock::Kind::code) return {};
+    const auto& rows = lines_;
     const auto index = activeLine(rows, position, position);
     if (index == std::wstring::npos) return {};
     const auto& row = rows[index];
@@ -425,6 +472,7 @@ std::optional<long> MarkdownPreview::footnoteAt(std::wstring_view source, long p
         const bool reverse = source.substr(row.start).starts_with(definition);
         for (const auto& candidate : rows) {
             if (candidate.fence != Line::Fence::none) continue;
+            if (const auto* block = blockAt(candidate.start); block && block->kind == MarkdownBlock::Kind::code) continue;
             if (!reverse && source.substr(candidate.start).starts_with(definition))
                 return candidate.start + static_cast<long>(definition.size());
             if (!reverse || source.substr(candidate.start).starts_with(definition)) continue;
@@ -437,10 +485,14 @@ std::optional<long> MarkdownPreview::footnoteAt(std::wstring_view source, long p
     return {};
 }
 
-std::optional<WikiTarget> MarkdownPreview::wikiLinkAt(std::wstring_view source, long position) const {
-    const bool cached = source == *text_ && !lines_.empty();
-    const auto parsed = cached ? std::vector<Line>{} : parse(source);
-    const auto& lines = cached ? lines_ : parsed;
+std::optional<WikiTarget> MarkdownPreview::noteLinkAt(std::wstring_view source, long position) const {
+    if (source != *text_ || lines_.empty()) {
+        MarkdownPreview fresh(false);
+        fresh.update(source);
+        return fresh.noteLinkAt(source, position);
+    }
+    if (const auto* block = blockAt(position); block && block->kind == MarkdownBlock::Kind::code) return {};
+    const auto& lines = lines_;
     const auto index = activeLine(lines, position, position);
     if (index == std::wstring::npos) return std::nullopt;
     const auto& line = lines[index];
@@ -448,14 +500,22 @@ std::optional<WikiTarget> MarkdownPreview::wikiLinkAt(std::wstring_view source, 
         return position >= line.start + range.first && position < line.start + range.second;
     });
     if (found == line.links.end()) return std::nullopt;
-    const auto content = std::wstring_view(source).substr(line.start + found->first + 2,
-                                                           found->second - found->first - 4);
-    const auto target = linkDestination(content);
+    const auto raw = source.substr(line.start + found->first, found->second - found->first);
+    const bool wiki = raw.starts_with(L"[[");
+    auto target = wiki ? linkDestination(raw.substr(2, raw.size()-4)) :
+                         trimmed(raw.substr(0, raw.size()-1).substr(raw.find(L"](")+2));
+    if (!wiki && target.starts_with(L"<") && target.ends_with(L">"))
+        target = target.substr(1,target.size()-2);
     const auto anchor = target.find(L'#');
     const auto heading = anchor == target.npos ? std::wstring_view{} : trimmed(target.substr(anchor + 1));
     const auto file = trimmed(target.substr(0, anchor));
     if (file.empty() && heading.empty()) return std::nullopt;
-    return WikiTarget{std::wstring(file), std::wstring(heading)};
+    WikiTarget result{wiki ? std::wstring(file) : decodeMarkdownPath(file),
+                      wiki ? std::wstring(heading) : decodeMarkdownPath(heading)};
+    if (result.file.find_first_of(L":\r\n") != result.file.npos ||
+        result.file.find(L'\0') != result.file.npos || result.heading.find(L'\0') != result.heading.npos)
+        return std::nullopt;
+    return result;
 }
 
 int MarkdownPreview::headingLevel(const std::vector<Line>& lines, std::size_t index) {
@@ -466,8 +526,33 @@ int MarkdownPreview::headingLevel(const std::vector<Line>& lines, std::size_t in
 
 std::optional<long> MarkdownPreview::headingPosition(std::wstring_view source, std::wstring_view heading) const {
     const bool cached = source == *text_ && !lines_.empty();
+    if (!cached && heading.starts_with(L"^")) {
+        MarkdownPreview fresh(false);
+        fresh.update(source);
+        return fresh.headingPosition(source, heading);
+    }
     const auto parsed = cached ? std::vector<Line>{} : parse(source);
     const auto& lines = cached ? lines_ : parsed;
+    if (heading.starts_with(L"^") && heading.size() > 1) {
+        for (const auto& row : lines) {
+            if (!row.blockAvailable) continue;
+            const auto value = trimmed(source.substr(row.start, row.end-row.start));
+            if (!value.ends_with(heading)) continue;
+            if (const auto* block = blockAt(row.start); block && block->kind == MarkdownBlock::Kind::code) continue;
+            const auto id = value.size() - heading.size();
+            if (id && !isSpace(value[id-1])) continue;
+            if (id) return row.start;
+            auto start = row.start;
+            while (start > 0 && isSpace(source[start-1])) --start;
+            if (start) {
+                const auto block = std::ranges::lower_bound(blocks_, start, {}, &MarkdownBlock::lastText);
+                if (block != blocks_.end() && block->start < start) return block->start;
+            }
+            const auto newline = start ? source.rfind(L'\r', start-1) : source.npos;
+            return newline == source.npos ? 0L : static_cast<long>(newline+1);
+        }
+        return std::nullopt;
+    }
     std::vector<std::wstring> expected;
     while (!heading.empty()) {
         const auto separator = heading.find(L'#');
@@ -515,6 +600,80 @@ void MarkdownPreview::reset() {
 
 void MarkdownPreview::update(std::wstring_view source) {
     updateSnapshot(std::make_shared<const std::wstring>(source));
+}
+
+namespace {
+// Rows use physical line starts, while cells refer to the first content
+// character. Keep those two coordinates separate when removing prefixes.
+struct SourceRow {
+    long local, physical, content;
+};
+
+template<class Map>
+void mapBlock(MarkdownBlock& block, const Map& map) {
+    block.start = map(block.start, true);
+    // The exclusive end may be the next line, before its stripped prefix.
+    block.end = block.end > block.lastText ? map(block.end - 1, false) + 1 : map(block.end, false);
+    block.lastText = map(block.lastText, false);
+    for (auto& row : block.rows) {
+        const auto start = map(row.start, true);
+        if (row.checkbox >= 0) row.checkbox = map(row.start + row.checkbox, false) - start;
+        row.start = start;
+        for (auto& cell : row.cells) cell.sourceStart = map(cell.sourceStart, false);
+    }
+    for (auto& child : block.children) mapBlock(child, map);
+}
+}
+
+void MarkdownPreview::parseChildren(MarkdownBlock& block, std::wstring_view source) {
+    using Kind = MarkdownBlock::Kind;
+    if (nesting_ >= 16 || block.rows.empty()) return;
+    const bool list = block.kind == Kind::bullets;
+    if (!list && block.kind != Kind::quote && block.kind != Kind::callout) return;
+    const auto body = block.kind == Kind::callout ? 1u : 0u;
+    if (body >= block.rows.size()) return;
+    const auto raw = [&](std::size_t i) {
+        const auto start = block.rows[i].start;
+        const auto end = i + 1 < block.rows.size() ? block.rows[i+1].start - 1 : block.lastText;
+        return source.substr(start, end-start);
+    };
+    const auto indent = [&](std::size_t i) { return raw(i).find_first_not_of(L" \t"); };
+    std::size_t base = 0;
+    if (list) {
+        base = indent(0);
+        for (std::size_t i = 1; base && i < block.rows.size(); ++i)
+            base = std::min(base, indent(i));
+    }
+    for (std::size_t i = body; i < block.rows.size();) {
+        if (list && indent(i) <= base) { ++i; continue; }
+        std::wstring text;
+        std::vector<SourceRow> rows;
+        auto strip = list ? indent(i) : 0;
+        if (list) {
+            for (auto j = i + 1; j < block.rows.size() && indent(j) > base; ++j)
+                strip = std::min(strip, indent(j));
+        }
+        do {
+            const auto& row = block.rows[i];
+            const auto offset = list ? strip :
+                static_cast<std::size_t>(row.cells.front().sourceStart - row.start);
+            if (!rows.empty()) text += L'\r';
+            rows.push_back({static_cast<long>(text.size()),row.start,row.start+static_cast<long>(offset)});
+            text += raw(i).substr(offset);
+            ++i;
+        } while (i < block.rows.size() && (!list || indent(i) > base));
+        if (text.empty() || text.find_first_of(L">|-+*#~\x60!$0123456789_") == text.npos) continue;
+        MarkdownPreview inner(syntaxHighlighting_);
+        inner.nesting_ = nesting_ + 1;
+        inner.updateSnapshot(std::make_shared<const std::wstring>(std::move(text)));
+        for (auto& child : inner.blocks_) {
+            mapBlock(child, [&](long pos, bool physical) {
+                const auto& row = *std::prev(std::ranges::upper_bound(rows, pos, {}, &SourceRow::local));
+                return physical ? row.physical : row.content + (pos-row.local);
+            });
+            block.children.push_back(std::move(child));
+        }
+    }
 }
 
 void MarkdownPreview::updateSnapshot(std::shared_ptr<const std::wstring> text) {
@@ -620,10 +779,23 @@ void MarkdownPreview::updateSnapshot(std::shared_ptr<const std::wstring> text) {
         blocks.push_back(std::move(block));
     }
     std::ranges::sort(blocks, {}, &MarkdownBlock::start);
-    for (auto& block : blocks) {
-        if (const auto saved = foldOverrides_.find(block.key); saved != foldOverrides_.end())
-            block.collapsed = saved->second;
-    }
+    for (auto& block : blocks) parseChildren(block, source);
+    // Link parents only after sorting and moving the completed tree.
+    std::unordered_map<std::wstring, std::size_t> occurrences;
+    const auto link = [&](auto&& self, MarkdownBlock& block, const MarkdownBlock* parent) -> void {
+        block.parent = parent;
+        block.depth = parent ? parent->depth + 1 : 0;
+        if (block.foldable) {
+            if (parent) {
+                const auto occurrence = ++occurrences[block.key];
+                block.key = L"nested/" + std::to_wstring(occurrence) + L"/" + block.key;
+            }
+            if (const auto saved = foldOverrides_.find(block.key); saved != foldOverrides_.end())
+                block.collapsed = saved->second;
+        }
+        for (auto& child : block.children) self(self, child, &block);
+    };
+    if (!nesting_) for (auto& block : blocks) link(link, block, nullptr);
     text_ = std::move(text);
     lines_ = std::move(parsed);
     blocks_ = std::move(blocks);
@@ -662,15 +834,8 @@ std::optional<std::size_t> MarkdownPreview::updateLine(
             lines_[i].start += delta;
             lines_[i].end += delta;
         }
-        for (auto it = block; it != blocks_.end(); ++it) {
-            it->start += delta;
-            it->end += delta;
-            it->lastText += delta;
-            for (auto& row : it->rows) {
-                row.start += delta;
-                for (auto& cell : row.cells) cell.sourceStart += delta;
-            }
-        }
+        for (auto it = block; it != blocks_.end(); ++it)
+            mapBlock(*it, [delta](long pos, bool) { return pos + delta; });
     }
     text_ = std::move(text);
     return index;
@@ -698,10 +863,19 @@ BlockText MarkdownPreview::formatLine(const Line& line, bool editing) const {
     return formatText(source, line.start, code, false);
 }
 
-bool MarkdownPreview::toggleCallout(std::size_t index) {
-    if (index >= blocks_.size() || !blocks_[index].foldable) return false;
-    auto& block = blocks_[index];
-    block.collapsed = !block.collapsed;
-    foldOverrides_[block.key] = block.collapsed;
-    return true;
+bool MarkdownPreview::toggleCallout(const MarkdownBlock& selected) {
+    if (!selected.foldable) return false;
+    auto* blocks = &blocks_;
+    while (!blocks->empty()) {
+        auto next = std::ranges::upper_bound(*blocks, selected.start, {}, &MarkdownBlock::start);
+        if (next == blocks->begin()) break;
+        auto& block = *std::prev(next);
+        if (&block == &selected) {
+            block.collapsed = !block.collapsed;
+            foldOverrides_[block.key] = block.collapsed;
+            return true;
+        }
+        blocks = &block.children;
+    }
+    return false;
 }

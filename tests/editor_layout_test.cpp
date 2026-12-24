@@ -205,6 +205,66 @@ struct EditorLayoutTest {
         check(view.snapshot() == L"one\rtwo", "Undo link");
     }
 
+    void tableKeys() {
+        view.setLivePreview(true);
+        const std::wstring source = L"intro\r> | A | B |\r> | --- | --- |\r> | **x** | y |\rend";
+        load(source);
+        const auto b = static_cast<long>(source.find(L"B"));
+        const auto x = static_cast<long>(source.find(L"**x**"));
+        view.restoreSelection({b,b});
+        check(view.moveTableCell(false) && view.selection().cpMin == x && view.selection().cpMax == x+5,
+              "Tab skips divider and selects source");
+        check(view.moveTableCell(true) && view.selection().cpMin == b, "Reverse table navigation");
+        const auto y = static_cast<long>(source.find(L"y"));
+        view.restoreSelection({y,y});
+        check(view.moveTableCell(false) && view.snapshot().ends_with(L"y |\r> |  |  |\rend"),
+              "Append quoted table row");
+        check(view.moveTableCell(false) && view.caretPosition() > y+9, "Move through empty row");
+    }
+
+    void nestedBlocks() {
+        view.setLivePreview(true);
+        load(L"> [!note]\r> 3. [x] done");
+        const auto end = static_cast<long>(view.snapshot().size());
+        view.restoreSelection({end,end});
+        check(view.continueList() && view.snapshot().ends_with(L"\r> 4. [ ] "), "Continue quoted task");
+        load(L"> ~~~\r> - literal\r> ~~~");
+        const auto literal = static_cast<long>(view.snapshot().rfind(L'\r'));
+        view.restoreSelection({literal,literal});
+        check(!view.continueList(), "Code sample interpreted as a list");
+        const std::wstring body = L"intro\r> [!tip] Title\r> - parent\r>   - [ ] child\r"
+            L"> > [!note]- Details\r> > nested body\r> A | B\r> --- | ---\r> one | two\r"
+            L"> ~~~css\r> body { color: red; }\r> ~~~\rend";
+        load(body);
+        using Kind = MarkdownBlock::Kind;
+        const auto& root = preview.blocks().at(0);
+        check(root.children.size() == 4 && root.children[0].kind == Kind::bullets &&
+              root.children[1].kind == Kind::callout && root.children[2].kind == Kind::table &&
+              root.children[3].kind == Kind::code, "Mixed callout contents");
+        const auto& task = root.children[0].children.at(0);
+        const auto mark = body.find(L"[ ]")+1;
+        check(task.depth == 2 && task.parent == &root.children[0] &&
+              task.rows[0].start + task.rows[0].checkbox == mark, "Nested task source position");
+        const auto& code = root.children[3].rows.at(1).cells[0];
+        check(code.sourceStart == body.find(L"body {") && !code.syntax.empty(), "Quoted code syntax");
+        const auto y = [&](std::wstring_view target) {
+            return view.lines_.at(view.lineFor(static_cast<long>(view.snapshot().find(target)))).top + 8;
+        };
+        const auto count = view.lines_.size();
+        check(view.toggleAt(30, y(L"Details")) && view.lines_.size() == count+1, "Open nested callout");
+        check(view.toggleAt(48, y(L"child")), "Toggle nested checkbox");
+        view.ensureLayout();
+        auto expected = body;
+        expected[mark] = L'x';
+        check(view.snapshot() == expected, "Checkbox changed unrelated text");
+        view.restoreSelection({0,0});
+        view.replace(L"extra ");
+        view.ensureLayout();
+        check(!preview.blocks().at(0).children.at(1).collapsed, "Nested fold lost after edit");
+        check(view.toggleAt(48, y(L"child")) && view.snapshot() == L"extra " + body,
+              "Checkbox after source shift");
+    }
+
     void blockEdits() {
         view.setLivePreview(true);
         load(L"intro\rA | B\r--- | ---\r1 | 2\r\r~~~css\rbody { color: red; }\r~~~\rend");
@@ -300,6 +360,8 @@ int main(int argc, char** argv) try {
     EditorLayoutTest{}.editSequence(true);
     EditorLayoutTest{}.editSequence(false);
     EditorLayoutTest{}.markupEdits();
+    EditorLayoutTest{}.nestedBlocks();
+    EditorLayoutTest{}.tableKeys();
     EditorLayoutTest{}.blockEdits();
     EditorLayoutTest{}.run(true);
     EditorLayoutTest{}.run(false);

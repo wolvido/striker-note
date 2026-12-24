@@ -7,6 +7,8 @@
 #include <vector>
 #include "code_syntax.h"
 
+std::wstring decodeMarkdownPath(std::wstring_view path);
+
 enum class BlockStyle { bold, italic, boldItalic, code, link, strike, highlight, footnote, math };
 enum class ColumnAlignment { left, center, right };
 
@@ -21,6 +23,7 @@ struct BlockText {
     std::vector<long> sourcePositions; // offsets relative to sourceStart
     long sourceStart = 0;
     std::vector<CodeToken> syntax;
+    long sourceLength = -1; // No source for a synthesized cell in a short table row.
 };
 
 struct ListPrefix {
@@ -37,6 +40,11 @@ struct BlockRow {
     bool numbered = false;
 };
 
+struct ImageSize {
+    float width = 0, height = 0;
+    ImageSize fit(float available, float nativeWidth, float nativeHeight) const;
+};
+
 struct MarkdownBlock {
     enum class Kind { callout, table, rule, quote, bullets, tags, code, image, equation };
     Kind kind = Kind::callout;
@@ -51,6 +59,10 @@ struct MarkdownBlock {
     std::vector<BlockRow> rows;
     BlockText codeLabel;
     bool closingFence = false;
+    ImageSize imageSize;
+    std::vector<MarkdownBlock> children;
+    const MarkdownBlock* parent = nullptr;
+    unsigned depth = 0;
 };
 
 struct BlockSourceLine {

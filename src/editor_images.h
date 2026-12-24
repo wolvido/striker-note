@@ -7,6 +7,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "blocks.h"
 
 // Only the displayed pane decodes images. One bounded worker at a time,
 // and only for references encountered during painting.
@@ -19,9 +20,9 @@ public:
     void discardDevice();
     void draw(HWND window, ID2D1RenderTarget& target, const std::filesystem::path& root,
               const std::filesystem::path& folder, const std::wstring& name,
-              D2D1_RECT_F area, IDWriteTextFormat* font, ID2D1Brush* brush);
+              ImageSize size, D2D1_RECT_F area, IDWriteTextFormat* font, ID2D1Brush* brush);
     void finish();
-    float height(const std::wstring& name, float width) const;
+    float height(const std::wstring& name, ImageSize size, float width) const;
 private:
     struct Image {
         std::wstring name;

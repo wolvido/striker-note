@@ -220,7 +220,10 @@ bool EditorView::canReuse(const Line& line, const Line& old, std::wstring_view o
     if (old.pending) return false;
     if (const auto* block = blockOf(line)) {
         const auto& key = old.metrics;
-        if (!key || key->kind != block->kind || key->title != (line.row == 0) ||
+        const auto& row = block->rows[line.row];
+        if (!key || key->kind != block->kind || key->depth != block->depth ||
+            key->numberedWithoutCheckbox != (row.numbered && row.checkbox < 0) ||
+            key->title != (line.row == 0) ||
             key->foldable != block->foldable) return false;
         const auto& cell = block->rows[line.row].cells.front();
         return key->text == cell.text && key->runs == cell.runs;
@@ -243,7 +246,7 @@ void EditorView::prepareRows(std::vector<Line> previous, std::wstring_view oldTe
         line.pending = rowNeedsMeasurement(line);
         if (!line.pending) {
             if (const auto* block = blockOf(line); block && block->kind == MarkdownBlock::Kind::image) {
-                line.height = surface_->images_.height(block->type, layoutWidth_);
+                line.height = surface_->images_.height(block->type, block->imageSize, layoutWidth_ - nestingInset(line));
                 continue;
             }
             const float compact = compactFenceHeight(line);
@@ -285,9 +288,11 @@ void EditorView::measure(std::size_t index) {
     if (!line.pending) return;
     line.height = measureRow(layoutCells(line));
     if (const auto* block = blockOf(line)) {
-        const auto& cell = block->rows[line.row].cells.front();
+        const auto& row = block->rows[line.row];
+        const auto& cell = row.cells.front();
         line.metrics = std::make_unique<BlockMetrics>(BlockMetrics{
-            block->kind, line.row == 0, block->foldable, cell.text, cell.runs});
+            block->kind, block->depth, line.row == 0, block->foldable,
+            row.numbered && row.checkbox < 0, cell.text, cell.runs});
     }
     line.pending = false;
     while (nextPending_ < lines_.size() && !lines_[nextPending_].pending)
@@ -524,7 +529,7 @@ void EditorView::refreshImages() {
     for (auto i = anchor; i < lines_.size() && lines_[i].top < y + page(); ++i) {
         const auto* block = blockOf(lines_[i]);
         if (!block || block->kind != MarkdownBlock::Kind::image) continue;
-        const auto height = surface_->images_.height(block->type, layoutWidth_);
+        const auto height = surface_->images_.height(block->type, block->imageSize, layoutWidth_ - nestingInset(lines_[i]));
         if (height == lines_[i].height) continue;
         lines_[i].height = height;
         first = std::min(first, i);
@@ -568,7 +573,7 @@ void EditorView::paint() {
                 const auto bottom = lines_[first + block->rows.size() - 1].bottom - viewTop + topInset;
                 surface_->brush_->SetColor(color(theme.dark ? RGB(13, 15, 16) : RGB(239, 243, 246)));
                 surface_->target_->FillRoundedRectangle(D2D1::RoundedRect(
-                    D2D1::RectF(inset_, top, inset_ + layoutWidth_, bottom), 8, 8), surface_->brush_.Get());
+                    D2D1::RectF(inset_ + nestingInset(line), top, inset_ + layoutWidth_, bottom), 8, 8), surface_->brush_.Get());
             }
             const auto& cells = lineLayout(i);
             drawDecoration(line, cells, y);
@@ -686,21 +691,69 @@ void EditorView::insertLink() {
     replace(L"[" + label + L"]()", TextBuffer::Action::single, cursor);
 }
 
+bool EditorView::moveTableCell(bool backwards) {
+    if (!live_ || composing_) return false;
+    ensureLayout();
+    const auto range = selection();
+    const auto* table = preview_->blockAt(range.cpMin);
+    if (!table || table->kind != MarkdownBlock::Kind::table || range.cpMax > table->lastText)
+        return false;
+    const auto& rows = table->rows;
+    auto row = std::ranges::upper_bound(rows, range.cpMin, {}, &BlockRow::start);
+    if (row == rows.begin()) return false;
+    --row;
+    const auto newline = text_.find(L'\r', row->start);
+    if (newline != text_.npos && range.cpMax > static_cast<long>(newline)) return false;
+    const auto& cells = row->cells;
+    auto col = std::size_t{0};
+    while (col+1 < cells.size() && cells[col+1].sourceLength >= 0 &&
+           cells[col+1].sourceStart <= range.cpMin) ++col;
+    if (backwards) {
+        if (!col && row == rows.begin()) return true;
+        if (!col) {
+            --row;
+            col = row->cells.size();
+        }
+        do { --col; } while (col && row->cells[col].sourceLength < 0);
+    } else if (++col == cells.size() || cells[col].sourceLength < 0) {
+        if (++row == rows.end()) {
+            // Preserve the quote prefix when extending a table in a callout.
+            const auto last = rows.back().start;
+            const auto raw = text_.substr(last, table->lastText-last);
+            const auto prefix = raw.find_first_not_of(L" \t>");
+            std::wstring extra = L"\r";
+            extra += raw.substr(0, prefix);
+            extra += L"|";
+            const auto cursor = table->lastText + static_cast<long>(extra.size()) + 1;
+            for (std::size_t i = 0; i < cells.size(); ++i) extra += L"  |";
+            select(table->lastText, table->lastText);
+            replace(extra, TextBuffer::Action::single, cursor);
+            return true;
+        }
+        col = 0;
+    }
+    const auto& cell = row->cells[col];
+    if (cell.sourceLength < 0) return false;
+    restoreSelection({cell.sourceStart, cell.sourceStart + cell.sourceLength});
+    return true;
+}
+
 bool EditorView::continueList() {
     const auto range = selection();
     if (!live_ || range.cpMin != range.cpMax || GetKeyState(VK_SHIFT) < 0) return false;
     ensureLayout();
     const auto& row = lines_[lineFor(range.cpMin)];
-    if (range.cpMin != row.end || (blockOf(row) && blockOf(row)->kind == MarkdownBlock::Kind::code))
-        return false;
-    const auto line = text_.substr(row.start, row.end-row.start);
+    const auto* block = preview_->blockAt(range.cpMin);
+    if (range.cpMin != row.end || !block || block->kind != MarkdownBlock::Kind::bullets) return false;
+    const auto raw = text_.substr(row.start, row.end-row.start);
+    const auto prefixEnd = raw.find_first_not_of(L" \t>");
+    const auto quote = raw.substr(0, prefixEnd).rfind(L'>');
+    const auto offset = quote == raw.npos ? 0 : quote+1;
+    const auto line = raw.substr(offset);
     const auto prefix = listPrefix(line);
     if (!prefix) return false;
-    const auto& parsed = preview_->lines();
-    const auto it = std::ranges::lower_bound(parsed, row.start, {}, &MarkdownPreview::Line::start);
-    if (it == parsed.end() || !it->blockAvailable) return false;
     if (line.size() == prefix->length) {
-        const Selection removed{row.start, row.end};
+        const Selection removed{row.start + static_cast<long>(offset), row.end};
         if (buffer_.replace(removed, L"")) edited(removed);
         return true;
     }
@@ -710,7 +763,7 @@ bool EditorView::continueList() {
         const auto count = next.find_first_not_of(L"0123456789", prefix->indent) - prefix->indent;
         next.replace(prefix->indent, count, std::to_wstring(std::stoul(next.substr(prefix->indent,count))+1));
     }
-    replace(L"\r" + next);
+    replace(L"\r" + std::wstring(raw.substr(0,offset)) + next);
     return true;
 }
 
@@ -1142,7 +1195,8 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             } else if (ch == L'\b') {
                 if (GetKeyState(VK_CONTROL) >= 0) erase(false, false);
             } else if (ch == L'\r' || ch == L'\t') {
-                if (ch != L'\r' || !continueList()) replace({&ch, 1});
+                if (ch == L'\r' ? !continueList() : !moveTableCell(GetKeyState(VK_SHIFT) < 0))
+                    replace({&ch, 1});
             } else if (ch >= L' ' && ch != 127 && !(ch == L'`' && typeBacktick())) {
                 replace({&ch, 1}, TextBuffer::Action::typing);
             }

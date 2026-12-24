@@ -1,9 +1,50 @@
 #include "blocks.h"
+#include <windows.h>
 
 #include <algorithm>
 #include <cwctype>
 #include <optional>
 #include <unordered_map>
+
+std::wstring decodeMarkdownPath(std::wstring_view path) {
+    const auto hex = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c-L'0';
+        if (c >= L'a' && c <= L'f') return c-L'a'+10;
+        if (c >= L'A' && c <= L'F') return c-L'A'+10;
+        return -1;
+    };
+    std::wstring result;
+    for (std::size_t i = 0; i < path.size();) {
+        const auto start = i;
+        std::string bytes;
+        while (i+2 < path.size() && path[i] == L'%') {
+            const auto hi = hex(path[i+1]), lo = hex(path[i+2]);
+            if (hi < 0 || lo < 0) break;
+            bytes.push_back(static_cast<char>(16*hi+lo));
+            i += 3;
+        }
+        if (bytes.empty()) {
+            result.push_back(path[i++]);
+            continue;
+        }
+        const auto offset = result.size();
+        result.resize(offset+bytes.size());
+        const auto length = static_cast<int>(bytes.size());
+        const auto written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            bytes.data(), length, result.data()+offset, length);
+        result.resize(offset+written);
+        if (!written) result += path.substr(start, i-start);
+    }
+    return result;
+}
+
+ImageSize ImageSize::fit(float available, float nativeWidth, float nativeHeight) const {
+    if (nativeWidth <= 0 || nativeHeight <= 0 || available <= 0) return {};
+    const auto w = width ? width : nativeWidth;
+    const auto h = height ? height : w * nativeHeight / nativeWidth;
+    const auto scale = std::min({1.f, available / w, 520.f / h});
+    return {w * scale, h * scale};
+}
 
 namespace {
 std::wstring_view trim(std::wstring_view text) {
@@ -20,15 +61,36 @@ std::optional<std::wstring_view> quote(std::wstring_view line) {
     return line;
 }
 
-std::wstring imageName(std::wstring_view line) {
+ImageSize imageDimensions(std::wstring_view label) {
+    const auto pipe = label.rfind(L'|');
+    if (pipe == label.npos) return {};
+    const auto size = trim(label.substr(pipe+1));
+    const auto x = size.find_first_of(L"xX");
+    const auto number = [](std::wstring_view digits) {
+        if (digits.empty() || digits.size() > 5) return 0.f;
+        float result = 0;
+        for (auto c : digits) {
+            if (c < L'0' || c > L'9') return 0.f;
+            result = result * 10 + (c-L'0');
+        }
+        return result;
+    };
+    const auto w = number(size.substr(0,x));
+    const auto h = x == size.npos ? 0.f : number(size.substr(x+1));
+    return w && (x == size.npos || h) ? ImageSize{w,h} : ImageSize{};
+}
+
+std::wstring imageName(std::wstring_view line, ImageSize& size) {
     line = trim(line);
     std::wstring_view path;
     if (line.starts_with(L"![[") && line.ends_with(L"]]")) {
         path = line.substr(3, line.size()-5);
+        size = imageDimensions(path);
         path = path.substr(0, path.find(L'|'));
     } else if (line.starts_with(L"![") && line.ends_with(L")")) {
         const auto open = line.find(L"](");
         if (open == line.npos) return {};
+        size = imageDimensions(line.substr(2,open-2));
         path = line.substr(open+2, line.size()-open-3);
         if (path.starts_with(L"<") && path.ends_with(L">")) path = path.substr(1, path.size()-2);
     } else return {};
@@ -39,10 +101,7 @@ std::wstring imageName(std::wstring_view line) {
     for (auto& c : ext) c = static_cast<wchar_t>(std::towlower(c));
     if (ext != L".png" && ext != L".jpg" && ext != L".jpeg" && ext != L".gif" &&
         ext != L".bmp" && ext != L".webp") return {};
-    std::wstring name(path);
-    for (auto i = name.find(L"%20"); i != name.npos; i = name.find(L"%20",i+1))
-        name.replace(i, 3, L" ");
-    return name;
+    return line.starts_with(L"![[") ? std::wstring(path) : decodeMarkdownPath(path);
 }
 
 std::vector<std::wstring_view> standaloneTags(std::wstring_view line) {
@@ -176,7 +235,7 @@ std::vector<MarkdownBlock> parseBlocks(std::wstring_view source,
         if (lines[first].rule && !underlinesHeading) {
             block.kind = MarkdownBlock::Kind::rule;
             block.rows.push_back({block.start, {}});
-        } else if (auto image = imageName(line); !image.empty()) {
+        } else if (auto image = imageName(line, block.imageSize); !image.empty()) {
             block.kind = MarkdownBlock::Kind::image;
             block.type = std::move(image);
             block.rows.push_back({block.start, {}});

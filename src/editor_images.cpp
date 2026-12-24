@@ -73,14 +73,14 @@ void EditorImages::finish() {
     pending_ = {};
 }
 
-float EditorImages::height(const std::wstring& name, float width) const {
+float EditorImages::height(const std::wstring& name, ImageSize size, float width) const {
     const auto it = std::ranges::find(images_, name, &Image::name);
     if (it == images_.end() || !it->width) return 32;
-    return 8 + std::min({float(it->height), 520.f, width * it->height / it->width});
+    return 8 + size.fit(width, float(it->width), float(it->height)).height;
 }
 
 void EditorImages::draw(HWND window, ID2D1RenderTarget& target, const fs::path& root,
-        const fs::path& folder, const std::wstring& name, D2D1_RECT_F area,
+        const fs::path& folder, const std::wstring& name, ImageSize size, D2D1_RECT_F area,
         IDWriteTextFormat* font, ID2D1Brush* brush) {
     auto it = std::ranges::find(images_, name, &Image::name);
     if (it == images_.end() && !worker_.joinable() && !folder.empty()) {
@@ -104,7 +104,7 @@ void EditorImages::draw(HWND window, ID2D1RenderTarget& target, const fs::path& 
         if (it->bitmap) {
             area.top += 4;
             area.bottom -= 4;
-            area.right = area.left + (area.bottom - area.top)*it->width/it->height;
+            area.right = area.left + size.fit(area.right-area.left, float(it->width), float(it->height)).width;
             target.DrawBitmap(it->bitmap.Get(), area);
             return;
         }

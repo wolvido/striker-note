@@ -97,7 +97,8 @@ private:
     // paragraphs can compare their source slices directly across revisions.
     struct BlockMetrics {
         MarkdownBlock::Kind kind;
-        bool title, foldable;
+        unsigned depth;
+        bool title, foldable, numberedWithoutCheckbox;
         std::wstring text;
         std::vector<BlockText::Run> runs;
     };
@@ -114,6 +115,7 @@ private:
         float height = lineHeight;
         bool pending = false;
         std::unique_ptr<BlockMetrics> metrics{};
+        const MarkdownBlock* nested = nullptr;
     };
     struct Cell {
         TextLayout layout;
@@ -144,6 +146,8 @@ private:
     bool atBottom() const;
     const std::vector<Cell>& lineLayout(std::size_t index);
     std::vector<Cell> layoutCells(Line& line) const;
+    std::vector<Cell> layoutContent(Line& line, float width) const;
+    float nestingInset(const Line& line) const;
     Cell layoutCell(const BlockText& text, float left, float width, int heading,
                     ColumnAlignment align, bool wrap, bool monospace = false) const;
     void rebuildPreview();
@@ -159,6 +163,7 @@ private:
     bool copyCodeAt(float x, float y);
     bool typeBacktick();
     bool continueList();
+    bool moveTableCell(bool backwards);
     std::size_t lineAt(float y) const;
     std::size_t lineFor(long position) const;
     long hit(float x, float y);
