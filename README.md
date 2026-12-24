@@ -40,7 +40,11 @@ The sidebar, search and wikilinks use one catalog of Markdown files. Striker wat
 
 Search builds a local SQLite index in `%LOCALAPPDATA%\Striker Note\Search` on first use of a vault. The cache contains **unencrypted copies of saved note text**, headings and paths. Unsaved drafts are searched in memory. On later launches Striker checks names, modification times and sizes and reindexes changes in the background. Edits that preserve both size and modification time can go undetected. To clear all search data or force a rebuild, close Striker and remove that Search folder. The original Markdown files stay in the vault. If local storage is unavailable, search runs without a persistent index.
 
+Type `[[` to suggest notes from the current vault. Type part of a title or folder path, then use **↑** and **↓** to choose a note. Press **Enter** or **Tab** to insert it, click a suggestion, or press **Esc** to dismiss. The menu shows up to seven paths. Suggestions complete note names only.
+
 Wikilinks support display aliases, folder paths, and headings, including a heading in the current note. A bare filename checks the current note’s folder first. Use a folder path if multiple notes elsewhere share the name. Lookup runs on demand in the background. Missing links leave the current note open.
+
+Renaming a title in Striker automatically updates matching wikilinks, note embeds and local Markdown links in the vault. Striker keeps aliases and heading or block references. It leaves ambiguous targets alone and adds a vault path if the new title would point to the wrong file. Open drafts use normal undo and autosave. Closed files are checked and saved individually in the background. A warning reports skipped files if a write fails or a file changes during the scan. Renames made in other apps do not trigger this operation.
 
 Markdown inside fenced code blocks stays literal. Long table cells can be truncated in the grid and show their full text in Markdown when edited. Rendered note embeds and Reading view are future work.
 

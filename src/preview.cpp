@@ -219,8 +219,9 @@ void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_
                     span(i, labelStart, Style::marker);
                     span(labelStart, labelEnd, Style::link);
                     span(labelEnd, close + 2, Style::marker);
-                    line.links.emplace_back(static_cast<long>(i), static_cast<long>(close + 2));
                 }
+                if (!target.empty())
+                    line.links.emplace_back(static_cast<long>(i), static_cast<long>(close + 2));
                 i = close + 2;
                 continue;
             }
@@ -485,6 +486,15 @@ std::optional<long> MarkdownPreview::footnoteAt(std::wstring_view source, long p
     return {};
 }
 
+std::wstring_view MarkdownPreview::destination(std::wstring_view raw) {
+    if (raw.starts_with(L"[[")) return linkDestination(raw.substr(2, raw.size()-4));
+    const auto open = raw.find(L"](");
+    if (open == raw.npos || !raw.ends_with(L")")) return {};
+    auto path = trimmed(raw.substr(open+2, raw.size()-open-3));
+    if (path.starts_with(L"<") && path.ends_with(L">")) path = path.substr(1,path.size()-2);
+    return path;
+}
+
 std::optional<WikiTarget> MarkdownPreview::noteLinkAt(std::wstring_view source, long position) const {
     if (source != *text_ || lines_.empty()) {
         MarkdownPreview fresh(false);
@@ -501,11 +511,10 @@ std::optional<WikiTarget> MarkdownPreview::noteLinkAt(std::wstring_view source, 
     });
     if (found == line.links.end()) return std::nullopt;
     const auto raw = source.substr(line.start + found->first, found->second - found->first);
+    if (found->first && source[line.start+found->first-1] == L'!' &&
+        !escaped(source,line.start+found->first-1)) return {};
     const bool wiki = raw.starts_with(L"[[");
-    auto target = wiki ? linkDestination(raw.substr(2, raw.size()-4)) :
-                         trimmed(raw.substr(0, raw.size()-1).substr(raw.find(L"](")+2));
-    if (!wiki && target.starts_with(L"<") && target.ends_with(L">"))
-        target = target.substr(1,target.size()-2);
+    const auto target = destination(raw);
     const auto anchor = target.find(L'#');
     const auto heading = anchor == target.npos ? std::wstring_view{} : trimmed(target.substr(anchor + 1));
     const auto file = trimmed(target.substr(0, anchor));

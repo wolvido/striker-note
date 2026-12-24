@@ -83,6 +83,9 @@ public:
         folder_ = std::move(folder);
     }
     void insertLink();
+    POINT completionAnchor();
+    void completeLink(long from, long to, std::wstring_view text);
+    bool applyLinks(const std::vector<struct LinkChange>& changes);
     void toggleMarkup(std::wstring_view marker);
     bool shortcut(const MSG& message);
 

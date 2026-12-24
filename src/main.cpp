@@ -10,6 +10,7 @@
 #include "navigation.h"
 #include "vault_tree.h"
 #include "vault_links.h"
+#include "link_edit.h"
 #include "workspace.h"
 #include "vault_paths.h"
 #include "note_io.h"
@@ -129,6 +130,8 @@ constexpr UINT searchMessage = WM_APP + 6;
 constexpr UINT updateMessage = WM_APP + 7;
 constexpr UINT directoryMessage = WM_APP + 8;
 constexpr UINT savedMessage = WM_APP + 9;
+constexpr UINT renameMessage = WM_APP + 10;
+constexpr UINT suggestMessage = WM_APP + 11;
 constexpr ULONG_PTR openPathRequest = 1;
 constexpr DWORD launchPathLimit = 32768;
 
@@ -467,6 +470,14 @@ public:
     SidebarLayout::Clock::duration framePeriod{};
     bool frameTimerArmed = false;
     VaultLinks links;
+    RenameAccess* activeRename() const { return renameJob.valid() ? renameAccess.get() : nullptr; }
+    std::shared_ptr<RenameAccess> renameAccess;
+    std::future<RenameLinks> renameJob;
+    HWND suggestions{};
+    std::vector<LinkSuggestion> matches;
+    int highlighted = 0, matchHeight = 0;
+    long linkFrom = 0, linkCaret = 0;
+    bool suggestionQueued = false;
     SearchPanel searchPanel;
     Updater updater;
     bool automaticUpdates = !ephemeral && getSetting(L"AutomaticUpdates") != L"off";
@@ -562,6 +573,8 @@ public:
         SendMessageW(findInput, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Find in this note…"));
         SendMessageW(findInput, EM_SETLIMITTEXT, 512, 0);
         title = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, titleId);
+        suggestions = control(L"STATIC", L"Link suggestions", SS_OWNERDRAW | SS_NOTIFY, 150);
+        ShowWindow(suggestions, SW_HIDE);
         feedback = control(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, feedbackId);
         ShowWindow(feedback, SW_HIDE);
         previewButton = control(L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW, previewId);
@@ -627,6 +640,9 @@ public:
                 doc.session.edited(GetTickCount64());
                 scheduleAutosave();
                 if (current() == &doc) refreshFind(false);
+                if (current() == &doc && !suggestionQueued && GetFocus() == editorView()) {
+                    suggestionQueued = PostMessageW(window, suggestMessage, 0, 0) != 0;
+                }
                 update();
             }, [&doc] { return doc.dirty(); });
     }
@@ -1418,6 +1434,7 @@ public:
     }
 
     bool loadDocument(Document& doc, bool preserveSelection = false) {
+        if (auto* access = activeRename()) access->claim(doc.path());
         if (current() == &doc) stopWheel();
         const auto& path = doc.path();
         try {
@@ -1505,6 +1522,7 @@ public:
     }
 
     bool confirmClose(Document& doc) {
+        finishRename();
         if (saveBeforeTransition(doc)) return true;
         const auto question = doc.path().filename().wstring() + L"\n\n" + doc.session.error() +
                               L"\n\nDiscard the unsaved edits?";
@@ -1518,6 +1536,7 @@ public:
     }
 
     bool confirmCloseAll() {
+        finishRename();
         for (const auto& doc : tabs()) {
             if (!confirmClose(*doc)) return false;
         }
@@ -1717,7 +1736,119 @@ public:
         updateFindStatus();
     }
 
+    void hideMatches() {
+        if (!matches.empty()) {
+            matches.clear();
+            ShowWindow(suggestions,SW_HIDE);
+        }
+    }
+
+    void showMatches() {
+        suggestionQueued = false;
+        if (!current() || !snapshot || settingsSelected() || GetFocus() != editorView() ||
+            current()->view.composing()) return hideMatches();
+        auto& view = current()->view;
+        const auto selection = view.saveSelection();
+        const auto raw = view.content();
+        const auto caret = selection.caret;
+        if (selection.anchor != caret || caret < 2) return hideMatches();
+        const auto begin = std::max(0L, caret-262);
+        const auto prefix = std::wstring_view(*raw).substr(begin,caret-begin);
+        const auto open = prefix.rfind(L"[[");
+        if (open == prefix.npos || prefix.find_first_of(L"]#|\r",open+2) != prefix.npos) return hideMatches();
+        view.ensureLayout();
+        if (!livePreview) current()->preview.updateSnapshot(raw);
+        const auto from = linkStart(*raw,caret,current()->preview);
+        if (!from) return hideMatches();
+        auto items = suggestLinks(*snapshot,note(),std::wstring_view(*raw).substr(*from+2,caret-*from-2));
+        if (items.empty()) return hideMatches();
+        const auto dpi = GetDpiForWindow(window);
+        matchHeight = MulDiv(32,dpi,96);
+        RECT bounds{};
+        GetClientRect(editorView(),&bounds);
+        const auto width = std::min<int>(bounds.right,MulDiv(350,dpi,96));
+        auto pt = view.completionAnchor();
+        const int room = std::max<int>(bounds.bottom-pt.y, pt.y-matchHeight);
+        if (room < matchHeight+2) return hideMatches();
+        items.resize(std::min(items.size(),static_cast<std::size_t>((room-2)/matchHeight)));
+        const auto height = static_cast<int>(items.size())*matchHeight+2;
+        pt.x = std::clamp(pt.x,0L,bounds.right-width);
+        if (pt.y+height > bounds.bottom) pt.y -= height+matchHeight;
+        MapWindowPoints(editorView(),window,&pt,1);
+        linkFrom = *from;
+        linkCaret = caret;
+        highlighted = 0;
+        matches = std::move(items);
+        SetWindowPos(suggestions,HWND_TOP,pt.x,pt.y,width,height,SWP_SHOWWINDOW|SWP_NOACTIVATE);
+        InvalidateRect(suggestions,nullptr,FALSE);
+    }
+
+    void drawMatches(const DRAWITEMSTRUCT& item) {
+        const auto& colors = ui::colors();
+        const auto dc = item.hDC;
+        const auto saved = SaveDC(dc);
+        ui::fill(dc,item.rcItem,colors.rule);
+        SelectObject(dc,uiFont);
+        SetBkMode(dc,TRANSPARENT);
+        for (int i=0; i<static_cast<int>(matches.size()); ++i) {
+            RECT row{1,1+i*matchHeight,item.rcItem.right-1,1+(i+1)*matchHeight};
+            ui::fill(dc,row,i==highlighted ? colors.selection : colors.sidebar);
+            SetTextColor(dc,i==highlighted ? colors.text : colors.secondary);
+            row.left += matchHeight/3;
+            row.right -= matchHeight/3;
+            DrawTextW(dc,matches[i].label.c_str(),-1,&row,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_PATH_ELLIPSIS);
+        }
+        RestoreDC(dc,saved);
+    }
+
+    void acceptMatch(int index) {
+        if (!current() || index < 0 || index >= static_cast<int>(matches.size())) return hideMatches();
+        auto& view = current()->view;
+        const auto raw = view.content();
+        if (view.saveSelection().caret != linkCaret ||
+            linkStart(*raw,linkCaret,current()->preview) != linkFrom) return hideMatches();
+        auto end = linkCaret;
+        auto insertion = L"[[" + matches[index].target;
+        auto suffix = std::wstring_view(*raw).substr(end);
+        const auto boundary = suffix.find_first_of(L"[]#|\r");
+        if (boundary != suffix.npos && suffix.substr(boundary,2) == L"]]") {
+            end += static_cast<long>(boundary);
+            suffix.remove_prefix(boundary);
+        }
+        if (!suffix.starts_with(L"|") && !suffix.starts_with(L"#")) {
+            if (suffix.starts_with(L"]]")) end += 2;
+            else if (suffix.starts_with(L"]")) ++end;
+            insertion += L"]]";
+        }
+        hideMatches();
+        view.completeLink(linkFrom,end,insertion);
+    }
+
+    bool matchKeys(const MSG& message) {
+        if (matches.empty()) return false;
+        if (message.message == WM_LBUTTONDOWN && message.hwnd == suggestions) {
+            acceptMatch((GET_Y_LPARAM(message.lParam)-1)/matchHeight);
+            return true;
+        }
+        if (message.message == WM_LBUTTONDOWN || message.message == WM_RBUTTONDOWN ||
+            message.message == WM_MOUSEWHEEL || GetFocus() != editorView()) hideMatches();
+        if (matches.empty() || message.message != WM_KEYDOWN) return false;
+        if (GetKeyState(VK_CONTROL)<0 || GetKeyState(VK_MENU)<0) { hideMatches(); return false; }
+        const auto count = static_cast<int>(matches.size());
+        switch (message.wParam) {
+            case VK_ESCAPE: hideMatches(); return true;
+            case VK_RETURN: case VK_TAB: acceptMatch(highlighted); return true;
+            case VK_UP: case VK_DOWN:
+                highlighted = (highlighted+count+(message.wParam==VK_UP ? -1 : 1))%count;
+                InvalidateRect(suggestions,nullptr,FALSE);
+                return true;
+            case VK_LEFT: case VK_RIGHT: case VK_HOME: case VK_END: hideMatches(); break;
+        }
+        return false;
+    }
+
     bool searchKeys(const MSG& message) {
+        if (matchKeys(message)) return true;
         if (editShortcut(message) || searchPanel.keyboard(message)) return true;
         if (searchPanel.visible() && message.message == WM_LBUTTONDOWN &&
             message.hwnd != searchButton && !searchPanel.contains(message.hwnd))
@@ -1755,6 +1886,30 @@ public:
         SetWindowTextW(title, current() ? note().stem().c_str() : L"");
     }
 
+    void finishRename() {
+        if (!renameJob.valid()) return;
+        try {
+            auto plan = renameJob.get();
+            auto count = plan.written.size();
+            for (const auto& file : plan.written) searchIndex.changed(file);
+            for (const auto& doc : tabs()) {
+                if (!plan.after.notes.contains(doc->path())) continue;
+                try {
+                    const auto changes = plan.edits(doc->path(),*doc->view.content());
+                    if (changes.empty()) continue;
+                    if (doc->view.applyLinks(changes)) ++count;
+                    else ++plan.skipped;
+                } catch (const std::exception&) { ++plan.skipped; }
+            }
+            if (plan.skipped)
+                update(L"Renamed. Could not check or update " + std::to_wstring(plan.skipped) + L" notes.", true);
+            else if (count) update(L"Updated links in " + std::to_wstring(count) + L" notes.");
+            else update();
+        } catch (const std::exception&) {
+            update(L"Note renamed. Could not verify the vault to update links.",true);
+        }
+    }
+
     bool commitTitle(bool retainDraft) {
         if (!current()) return true;
         std::wstring value(static_cast<std::size_t>(GetWindowTextLengthW(title)) + 1, L'\0');
@@ -1772,21 +1927,42 @@ public:
             update();
             return false;
         };
+        finishRename();
         if (current()->dirty() && !saveBeforeTransition(*current())) {
             if (!retainDraft) resetTitle();
             return false;
         }
+        const auto old = note();
         if (auto error = documents.rename(*current(), value); !error.empty()) return reject(std::move(error));
         cancelLink();
         const auto& renamed = note();
         catalog.refresh();
-        if (!pathInVault(renamed, root).empty()) setSetting(L"LastNote", renamed.native());
         resetTitle();
-        update();
+        if (!pathInVault(renamed, root).empty()) {
+            setSetting(L"LastNote", renamed.native());
+            update(L"Checking links…");
+            try {
+                renameAccess = std::make_shared<RenameAccess>();
+                for (const auto& doc : tabs()) renameAccess->claim(doc->path());
+                renameJob = std::async(std::launch::async,[vault=root,old,renamed,hwnd=window,access=renameAccess] {
+                    try {
+                        auto result = RenameLinks::run(vault,old,renamed,*access);
+                        PostMessageW(hwnd,renameMessage,0,0);
+                        return result;
+                    } catch (...) {
+                        PostMessageW(hwnd,renameMessage,0,0);
+                        throw;
+                    }
+                });
+            } catch (const std::exception&) {
+                update(L"Note renamed. Could not start the link check.",true);
+            }
+        } else update();
         return true;
     }
 
     void activate(Document* doc, bool selectNote = true) {
+        hideMatches();
         if (documents.selected() == doc) {
             if (selectNote) leaveSettings();
             return;
@@ -2276,6 +2452,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case WM_CREATE:
             return app->createControls() ? 0 : -1;
         case WM_SIZE:
+            app->hideMatches();
             app->layout();
             return 0;
         case WM_ERASEBKGND:
@@ -2307,6 +2484,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         case WM_DRAWITEM: {
             const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (item->hwndItem == app->suggestions) {
+                app->drawMatches(*item);
+                return TRUE;
+            }
             if (app->loading && item->hwndItem == app->loading) {
                 const auto& theme = ui::colors();
                 const auto dc = item->hDC;
@@ -2450,6 +2631,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case directoryMessage:
             app->acceptCatalog();
             return 0;
+        case suggestMessage: app->showMatches(); return 0;
+        case renameMessage: app->finishRename(); return 0;
         case linkMessage:
             app->finishLink();
             return 0;

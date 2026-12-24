@@ -18,6 +18,10 @@ struct ResolvedLink {
     std::wstring heading;
 };
 
+// Resolve against a specific vault revision, even after the file has moved.
+ResolvedLink resolveNote(const VaultSnapshot& catalog, const std::filesystem::path& source,
+                         const WikiTarget& link, std::stop_token stop = {});
+
 class VaultLinks {
 public:
     ~VaultLinks();

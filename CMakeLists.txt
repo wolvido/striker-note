@@ -29,7 +29,7 @@ configure_file(src/version.h.in generated/version.h @ONLY)
 configure_file(src/striker.manifest.in generated/striker.manifest @ONLY)
 
 add_library(StrikerCore STATIC src/text_buffer.cpp src/preview.cpp src/blocks.cpp src/note_io.cpp src/document_session.cpp src/vault_paths.cpp
-  src/sidebar_layout.cpp src/vault_catalog.cpp src/code_syntax.cpp src/lexilla_syntax.cpp
+  src/sidebar_layout.cpp src/vault_catalog.cpp src/vault_links.cpp src/link_edit.cpp src/code_syntax.cpp src/lexilla_syntax.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/generated/lexer_catalog.h")
 target_compile_features(StrikerCore PUBLIC cxx_std_20)
 target_compile_definitions(StrikerCore PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
@@ -37,7 +37,7 @@ target_include_directories(StrikerCore PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/g
 target_link_libraries(StrikerCore PRIVATE StrikerLexilla ole32)
 
 add_executable(StrikerNote WIN32 src/main.cpp src/workspace.cpp src/navigation.cpp src/editor_view.cpp
-  src/editor_images.cpp src/editor_preview.cpp src/tabs.cpp src/ui.cpp src/vault_links.cpp src/vault_search.cpp src/search_store.cpp
+  src/editor_images.cpp src/editor_preview.cpp src/tabs.cpp src/ui.cpp src/vault_search.cpp src/search_store.cpp
   src/search_panel.cpp src/updater.cpp src/vault_tree.cpp src/vault_tree_view.cpp src/windows.rc)
 set_source_files_properties(src/windows.rc PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/striker.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/striker.ico")
@@ -70,6 +70,7 @@ if(BUILD_TESTING)
   striker_test(SidebarLayout tests/sidebar_layout_test.cpp)
   striker_test(TextBuffer tests/text_buffer_test.cpp)
   striker_test(Preview tests/preview_test.cpp)
+  striker_test(Links tests/link_test.cpp)
   striker_test(Document tests/document_test.cpp)
   striker_test(EditorLayout tests/editor_layout_test.cpp)
   target_sources(EditorLayoutTests PRIVATE src/editor_view.cpp src/editor_images.cpp src/editor_preview.cpp src/ui.cpp)

@@ -231,7 +231,7 @@ class Workspace(unittest.TestCase):
                         # ReplaceFileW can briefly deny a read during the swap.
                         try:
                             return self.a.read_bytes() == expected
-                        except PermissionError:
+                        except (PermissionError, FileNotFoundError):
                             return False
                     wait_for("pending retry was lost", saved, 3)
                     self.assertEqual(self.a.read_bytes(), expected)
@@ -239,6 +239,63 @@ class Workspace(unittest.TestCase):
                     self.command(109)
                     self.assertEqual(text(self.editor()).encode(), expected)
                     self.command(102)
+
+    def test_link_suggestions(self):
+        self.two_tabs()
+        editor = self.editor()
+        menu = user.GetDlgItem(self.main, 150)
+        send(editor, 177, 0, 0)
+        for ch in "[[b":
+            send(editor, 258, ord(ch), 1)
+        wait_for("filtered link suggestions", lambda: visible(menu))
+        user.PostMessageW(editor, 256, 9, 1)
+        wait_for("complete link", lambda: text(editor) == "[[B]]alpha")
+        self.assertFalse(visible(menu))
+        send(editor, 0x304, 0, 0)
+        self.assertEqual(text(editor), "[[balpha")
+
+    def test_update_links_on_title_edit(self):
+        closed = self.root / "C.md"
+        closed.write_bytes(b"\xef\xbb\xbf[[A#Heading|read]]\r\n[go](A.md)\n~~~\n[[A]]\n~~~")
+        self.launch(3)
+        self.click(1)
+        set_text(self.editor(), "draft [[A]]")
+        self.click(0)
+        set_text(self.title, "New title")
+        send(self.title, 256, 13, 0)
+        wait_for("link update", lambda: "Updated links" in text(self.feedback))
+        self.assertEqual(closed.read_bytes(),
+                         b"\xef\xbb\xbf[[New title#Heading|read]]\r\n[go](New%20title.md)\n~~~\n[[A]]\n~~~")
+        self.click(0)
+        wait_for("open draft selected", lambda: text(self.title) == "B")
+        self.assertEqual(text(self.editor()), "draft [[New title]]")
+        wait_for("saved draft", lambda: not send(self.editor(), 0xB8, 0, 0))
+        self.assertEqual(self.b.read_bytes(), b"draft [[New title]]")
+
+    def test_rename_skips_locked_note(self):
+        self.b.write_bytes(b"[[A]]")
+        self.launch()
+        handle = kernel.CreateFileW(str(self.b), 0x80000000, 1, None, 3, 128, None)
+        self.assertNotEqual(handle, c.c_void_p(-1).value)
+        try:
+            set_text(self.title, "Awesome")
+            send(self.title, 256, 13, 0)
+            wait_for("locked note warning", lambda: "Could not check or update" in text(self.feedback))
+            self.assertEqual(self.b.read_bytes(), b"[[A]]")
+            self.assertTrue((self.root / "Awesome.md").exists())
+        finally:
+            kernel.CloseHandle(handle)
+
+    def test_open_linked_file_during_rename(self):
+        self.b.write_bytes(b"[[A]]")
+        self.launch()
+        set_text(self.title, "Awesome")
+        send(self.title, 256, 13, 0)
+        self.click(1)
+        wait_for("opened linked note", lambda: text(self.title) == "B")
+        wait_for("linked note updated", lambda: text(self.editor()) == "[[Awesome]]")
+        wait_for("linked note saved", lambda: not send(self.editor(), 0xB8, 0, 0))
+        self.assertEqual(self.b.read_bytes(), b"[[Awesome]]")
 
     def test_save_during_edit_rename_and_close(self):
         original = b"large text for background saving\n" * 30000

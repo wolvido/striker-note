@@ -28,6 +28,7 @@ public:
     std::optional<std::size_t> updateLine(std::shared_ptr<const std::wstring> text, long start, long end);
     std::optional<long> footnoteAt(std::wstring_view source, long position) const;
     std::optional<WikiTarget> noteLinkAt(std::wstring_view source, long position) const;
+    static std::wstring_view destination(std::wstring_view raw);
     std::optional<long> headingPosition(std::wstring_view source, std::wstring_view heading) const;
     const std::vector<MarkdownBlock>& blocks() const { return blocks_; }
     const MarkdownBlock* blockAt(long position) const;

@@ -39,7 +39,9 @@ std::optional<fs::path> safeFile(const fs::path& vault, const fs::path& canonica
     return candidate;
 }
 
-ResolvedLink resolve(const VaultSnapshot& catalog, const fs::path& source,
+} // namespace
+
+ResolvedLink resolveNote(const VaultSnapshot& catalog, const fs::path& source,
                      const WikiTarget& link, std::stop_token stop) {
     const auto& root = catalog.root;
     const auto found = [&link](fs::path path) {
@@ -63,12 +65,11 @@ ResolvedLink resolve(const VaultSnapshot& catalog, const fs::path& source,
     target = target.lexically_normal();
     if (!relative && target.begin()->native() == L"..") return {LinkStatus::invalid, {}, {}};
 
-    std::error_code error;
-    const auto canonicalVault = fs::canonical(root, error);
-    if (error || stop.stop_requested()) return {};
-    const auto tryPath = [&](const fs::path& base) {
+    if (stop.stop_requested()) return {};
+    const auto tryPath = [&](const fs::path& base) -> std::optional<fs::path> {
         const auto path = catalog.notes.find((base / target).lexically_normal());
-        return path == catalog.notes.end() ? std::nullopt : safeFile(root, canonicalVault, path->first);
+        if (path == catalog.notes.end()) return {};
+        return path->first;
     };
 
     // An explicitly relative link is anchored to the current note's folder.
@@ -90,10 +91,9 @@ ResolvedLink resolve(const VaultSnapshot& catalog, const fs::path& source,
         if (match) return {LinkStatus::ambiguous, {}, {}};
         match = path;
     }
-    if (match && !stop.stop_requested() && safeFile(root, canonicalVault, *match)) return found(*match);
+    if (match && !stop.stop_requested()) return found(*match);
     return {};
 }
-} // namespace
 
 VaultLinks::~VaultLinks() {
     cancel();
@@ -137,7 +137,13 @@ void VaultLinks::run(std::stop_token stop) {
         lock.unlock();
         ResolvedLink result;
         try {
-            result = resolve(*request.catalog, request.source, request.target, lookup);
+            result = resolveNote(*request.catalog, request.source, request.target, lookup);
+            if (result.status == LinkStatus::found) {
+                std::error_code error;
+                const auto& root = request.catalog->root;
+                const auto canonical = fs::canonical(root, error);
+                if (error || !safeFile(root, canonical, result.file)) result = {};
+            }
         } catch (const fs::filesystem_error&) {
             result.status = LinkStatus::invalid;
         }

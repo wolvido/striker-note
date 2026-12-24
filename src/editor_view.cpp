@@ -1,4 +1,5 @@
 #include "editor_view.h"
+#include "link_edit.h"
 
 #include "preview.h"
 #include "ui.h"
@@ -680,6 +681,44 @@ void EditorView::toggleMarkup(std::wstring_view marker) {
     if (!buffer_.replace({from, to}, out)) return;
     buffer_.select(original.anchor > original.caret ? Selection{last, first} : Selection{first, last});
     edited({from, to});
+}
+
+POINT EditorView::completionAnchor() {
+    ensureLayout();
+    const auto caret = caretAt(caretPosition());
+    return {static_cast<LONG>((caret.x + inset_) * scale()),
+            static_cast<LONG>((caret.y + topInset + caret.height) * scale() - offset_)};
+}
+
+void EditorView::completeLink(long from, long to, std::wstring_view text) {
+    select(from,to);
+    replace(text);
+}
+
+bool EditorView::applyLinks(const std::vector<LinkChange>& changes) {
+    if (changes.empty()) return true;
+    if (composing_ || dragging_) return false;
+    const auto original = content();
+    const auto first = changes.front().start, last = changes.back().end;
+    auto selection = saveSelection();
+    std::wstring replacement;
+    long cursor = first;
+    for (const auto& change : changes) {
+        replacement.append(*original,cursor,change.start-cursor);
+        replacement += change.replacement;
+        cursor = change.end;
+    }
+    for (auto it = changes.rbegin(); it != changes.rend(); ++it) {
+        for (auto* pos : {&selection.anchor, &selection.caret})
+            if (*pos > it->start)
+                *pos = std::max(0L,*pos-it->end) + it->start + static_cast<long>(it->replacement.size());
+    }
+    if (!buffer_.replace({first,last},replacement)) return false;
+    buffer_.select(selection);
+    needsText_ = true;
+    selectionChanged();
+    edited_();
+    return true;
 }
 
 void EditorView::insertLink() {
