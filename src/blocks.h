@@ -10,7 +10,7 @@
 std::wstring decodeMarkdownPath(std::wstring_view path);
 std::vector<std::wstring_view> tableFields(std::wstring_view line);
 
-enum class BlockStyle { bold, italic, boldItalic, code, link, strike, highlight, footnote, math };
+enum class BlockStyle { bold, italic, boldItalic, code, link, strike, highlight, footnote, math, tag };
 enum class ColumnAlignment { left, center, right };
 
 struct BlockText {
@@ -47,7 +47,7 @@ struct ImageSize {
 };
 
 struct MarkdownBlock {
-    enum class Kind { callout, table, rule, quote, bullets, tags, code, image, equation };
+    enum class Kind { callout, table, rule, quote, bullets, tags, code, image, equation, properties };
     Kind kind = Kind::callout;
     long start = 0;
     long end = 0;

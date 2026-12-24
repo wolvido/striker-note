@@ -49,6 +49,14 @@ Renaming a title in Striker automatically updates matching wikilinks, note embed
 
 Markdown inside fenced code blocks stays literal. Rendered note embeds and Reading view are future work.
 
+## Properties and tags
+
+Right-click in a note and choose **Add property**, or use the command palette with **Ctrl+P**. Enter the key, press **Tab**, then type the value. The panel edits YAML frontmatter at the top of the Markdown file. Click a checkbox to toggle a plain `true` or `false` value. Dates and other scalar values are editable text. Use Source for complex YAML, including nested objects and multiline strings.
+
+In **Ctrl+O**, search for `[status]` to find notes with that field or `[status:in progress]` to match a value. Property search supports top-level fields and simple lists. Inline tags like `#projects/striker` and tags in a YAML `tags` list are searchable together. Type `#` in a note for suggestions. **Ctrl+click** a tag to search for it.
+
+Choose **Explore tags** in the command palette, or enter `#` in search. Parent counts include notes with nested tags. Select a tag and press **Enter** to browse matching notes. Press **F2** to rename the selected tag, type the replacement after the arrow, then press **Enter** and review the confirmation. This also renames descendants. Closed notes are saved individually, so a vault-wide rename has no single undo.
+
 ## Build
 
 On Windows, use CMake with a C++20 compiler, a Windows resource compiler, and Python 3 to generate lexer settings. The first configuration downloads a pinned SciTE source archive for its native Lexilla library and language settings. The installed editor highlights code offline. [Third-party license](licenses/Scintilla.txt)

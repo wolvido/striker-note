@@ -11,6 +11,7 @@
 #include "vault_tree.h"
 #include "vault_links.h"
 #include "link_edit.h"
+#include "metadata.h"
 #include "workspace.h"
 #include "vault_paths.h"
 #include "note_io.h"
@@ -98,7 +99,9 @@ struct Command {
         }
     }
 };
+constexpr UINT tagExplorerId=151, addPropertyId=152;
 constexpr Command defaultCommands[]{
+    {tagExplorerId,L"Explore tags"}, {addPropertyId,L"Add property"},
     {searchId, L"Go to file", 'O'}, {newNoteId, L"New note", 'N'}, {newTabId, L"New tab", 'T'},
     {findId, L"Find in note", 'F'}, {openVaultId, L"Open vault"},
     {openNoteId, L"Open file from disk", 'O', FCONTROL | FSHIFT},
@@ -478,6 +481,9 @@ public:
     int highlighted = 0, matchHeight = 0;
     long linkFrom = 0, linkCaret = 0;
     bool suggestionQueued = false;
+    unsigned tagGeneration = 0;
+    bool completingTag = false;
+    bool insertingTag = false;
     SearchPanel searchPanel;
     Updater updater;
     bool automaticUpdates = !ephemeral && getSetting(L"AutomaticUpdates") != L"off";
@@ -640,7 +646,7 @@ public:
                 doc.session.edited(GetTickCount64());
                 scheduleAutosave();
                 if (current() == &doc) refreshFind(false);
-                if (current() == &doc && !suggestionQueued && GetFocus() == editorView()) {
+                if (current() == &doc && !insertingTag && !suggestionQueued && GetFocus() == editorView()) {
                     suggestionQueued = PostMessageW(window, suggestMessage, 0, 0) != 0;
                 }
                 update();
@@ -1454,6 +1460,10 @@ public:
                              EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
             }
             doc.view.load(text);
+            if (livePreview && !preserveSelection && text.starts_with(L"---")) {
+                const auto body=static_cast<long>(frontmatterEnd(*doc.view.content()));
+                doc.view.restoreSelection({body,body});
+            }
             if (preserveSelection) {
                 doc.view.restoreSelection(selection);
                 SendMessageW(doc.view.window(),
@@ -1616,6 +1626,20 @@ public:
             searchPanel.setHits(std::move(hits), L"Type a title or words from a note.");
             return;
         }
+        if (query.starts_with(L"#") && query.find(L" -> #")!=query.npos) {
+            const auto split=query.find(L" -> #");
+            const auto old=query.substr(1,split-1), next=query.substr(split+5);
+            if (!validTag(old) || !validTag(next) || old==next) {
+                searchPanel.setHits({},L"Enter a new tag name after the arrow.");
+            } else {
+                SearchHit hit;
+                hit.title=query;
+                hit.snippet=L"Rename across this vault…";
+                hit.excerpt=L"Includes nested tags and tags in properties.";
+                searchPanel.setHits({hit},L"");
+            }
+            return;
+        }
         if (catalog.waiting()) return;
         std::vector<SearchDraft> drafts;
         try {
@@ -1630,6 +1654,17 @@ public:
 
     void finishSearch() {
         auto result = searchIndex.takeResults();
+        if (result && tagGeneration && result->generation==tagGeneration) {
+            tagGeneration=0;
+            if (!current() || GetFocus()!=editorView() || current()->view.saveSelection().caret!=linkCaret) return;
+            std::vector<LinkSuggestion> items;
+            for (const auto& hit : result->hits) {
+                items.push_back({hit.title+L"    "+hit.folder,hit.title});
+                if (items.size()==7) break;
+            }
+            presentMatches(std::move(items),linkFrom,linkCaret,true);
+            return;
+        }
         if (result && searchPanel.visible() && !searchPanel.commands() && result->generation == searchGeneration &&
             sentSearch == searchPanel.queryText())
             searchPanel.setHits(std::move(result->hits), L"No matching notes.");
@@ -1641,6 +1676,21 @@ public:
     }
 
     void openSearchHit(const SearchHit& hit) {
+        if (hit.path.empty() && hit.title.starts_with(L"#") && !hit.command) {
+            const auto query=hit.title;
+            const auto split=query.find(L" -> #");
+            if (split==query.npos) { searchPanel.filter(query); return; }
+            if (query!=searchPanel.queryText()) return;
+            const auto old=query.substr(1,split-1), next=query.substr(split+5);
+            if (!validTag(old) || !validTag(next)) return;
+            if (MessageBoxW(window,(L"Rename #"+old+L" to #"+next+
+                L" throughout this vault?\n\nThis also updates nested tags and properties. Closed files are saved individually and cannot be undone together.").c_str(),
+                L"Rename tag",MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON2)!=IDYES) return;
+            closeSearch();
+            finishRename();
+            startRename(old,next,true);
+            return;
+        }
         if (const auto action = hit.command) {
             closeSearch();
             SendMessageW(window, WM_COMMAND, action, 0);
@@ -1737,6 +1787,7 @@ public:
     }
 
     void hideMatches() {
+        tagGeneration=0;
         if (!matches.empty()) {
             matches.clear();
             ShowWindow(suggestions,SW_HIDE);
@@ -1751,9 +1802,23 @@ public:
         const auto selection = view.saveSelection();
         const auto raw = view.content();
         const auto caret = selection.caret;
-        if (selection.anchor != caret || caret < 2) return hideMatches();
+        if (selection.anchor != caret || caret < 1) return hideMatches();
         const auto begin = std::max(0L, caret-262);
         const auto prefix = std::wstring_view(*raw).substr(begin,caret-begin);
+        if (prefix.find(L'#')!=prefix.npos) {
+            view.ensureLayout();
+            if (!livePreview) current()->preview.updateSnapshot(raw);
+            if (auto start=tagPrefix(*raw,caret,current()->preview)) {
+                hideMatches();
+                linkFrom=*start;
+                linkCaret=caret;
+                std::vector<SearchDraft> drafts;
+                for (const auto& doc : tabs())
+                    if (doc->dirty()) drafts.push_back({doc->path(),doc->view.content()});
+                tagGeneration=searchIndex.query(L"##"+raw->substr(*start+1,caret-*start-1),std::move(drafts));
+                return;
+            }
+        }
         const auto open = prefix.rfind(L"[[");
         if (open == prefix.npos || prefix.find_first_of(L"]#|\r",open+2) != prefix.npos) return hideMatches();
         view.ensureLayout();
@@ -1761,6 +1826,13 @@ public:
         const auto from = linkStart(*raw,caret,current()->preview);
         if (!from) return hideMatches();
         auto items = suggestLinks(*snapshot,note(),std::wstring_view(*raw).substr(*from+2,caret-*from-2));
+        presentMatches(std::move(items),*from,caret,false);
+    }
+
+    void presentMatches(std::vector<LinkSuggestion> items, long from, long caret, bool tag) {
+        auto& view=current()->view;
+        completingTag=tag;
+        tagGeneration=0;
         if (items.empty()) return hideMatches();
         const auto dpi = GetDpiForWindow(window);
         matchHeight = MulDiv(32,dpi,96);
@@ -1775,7 +1847,7 @@ public:
         pt.x = std::clamp(pt.x,0L,bounds.right-width);
         if (pt.y+height > bounds.bottom) pt.y -= height+matchHeight;
         MapWindowPoints(editorView(),window,&pt,1);
-        linkFrom = *from;
+        linkFrom = from;
         linkCaret = caret;
         highlighted = 0;
         matches = std::move(items);
@@ -1805,6 +1877,18 @@ public:
         if (!current() || index < 0 || index >= static_cast<int>(matches.size())) return hideMatches();
         auto& view = current()->view;
         const auto raw = view.content();
+        if (completingTag) {
+            if (view.saveSelection().caret!=linkCaret || tagPrefix(*raw,linkCaret,current()->preview)!=linkFrom)
+                return hideMatches();
+            auto insertion=matches[index].target;
+            auto end=linkCaret;
+            while (end<static_cast<long>(raw->size()) && tagChar((*raw)[end])) ++end;
+            hideMatches();
+            insertingTag=true;
+            view.completeLink(linkFrom,end,insertion);
+            insertingTag=false;
+            return;
+        }
         if (view.saveSelection().caret != linkCaret ||
             linkStart(*raw,linkCaret,current()->preview) != linkFrom) return hideMatches();
         auto end = linkCaret;
@@ -1825,6 +1909,8 @@ public:
     }
 
     bool matchKeys(const MSG& message) {
+        if (tagGeneration && (message.message==WM_LBUTTONDOWN || message.message==WM_MOUSEWHEEL ||
+            (message.message==WM_KEYDOWN && message.wParam==VK_ESCAPE))) tagGeneration=0;
         if (matches.empty()) return false;
         if (message.message == WM_LBUTTONDOWN && message.hwnd == suggestions) {
             acceptMatch((GET_Y_LPARAM(message.lParam)-1)/matchHeight);
@@ -1886,6 +1972,26 @@ public:
         SetWindowTextW(title, current() ? note().stem().c_str() : L"");
     }
 
+    void startRename(fs::path old,fs::path renamed,bool tags) {
+        update(tags ? L"Updating tags…" : L"Checking links…");
+        try {
+            renameAccess = std::make_shared<RenameAccess>();
+            for (const auto& doc : tabs()) renameAccess->claim(doc->path());
+            renameJob = std::async(std::launch::async,[vault=root,old,renamed,hwnd=window,access=renameAccess,tags] {
+                try {
+                    auto result = RenameLinks::run(vault,old,renamed,*access,tags);
+                    PostMessageW(hwnd,renameMessage,0,0);
+                    return result;
+                } catch (...) {
+                    PostMessageW(hwnd,renameMessage,0,0);
+                    throw;
+                }
+            });
+        } catch (const std::exception&) {
+            update(L"Could not start the vault update.",true);
+        }
+    }
+
     void finishRename() {
         if (!renameJob.valid()) return;
         try {
@@ -1902,11 +2008,12 @@ public:
                 } catch (const std::exception&) { ++plan.skipped; }
             }
             if (plan.skipped)
-                update(L"Renamed. Could not check or update " + std::to_wstring(plan.skipped) + L" notes.", true);
-            else if (count) update(L"Updated links in " + std::to_wstring(count) + L" notes.");
+                update(L"Could not check or update " + std::to_wstring(plan.skipped) + L" notes.", true);
+            else if (count) update((plan.tags ? L"Updated tags in " : L"Updated links in ") + std::to_wstring(count) + L" notes.");
+            else if (plan.tags) update(L"No matching tags found.");
             else update();
         } catch (const std::exception&) {
-            update(L"Note renamed. Could not verify the vault to update links.",true);
+            update(L"Could not verify the vault to update references.",true);
         }
     }
 
@@ -1940,23 +2047,7 @@ public:
         resetTitle();
         if (!pathInVault(renamed, root).empty()) {
             setSetting(L"LastNote", renamed.native());
-            update(L"Checking links…");
-            try {
-                renameAccess = std::make_shared<RenameAccess>();
-                for (const auto& doc : tabs()) renameAccess->claim(doc->path());
-                renameJob = std::async(std::launch::async,[vault=root,old,renamed,hwnd=window,access=renameAccess] {
-                    try {
-                        auto result = RenameLinks::run(vault,old,renamed,*access);
-                        PostMessageW(hwnd,renameMessage,0,0);
-                        return result;
-                    } catch (...) {
-                        PostMessageW(hwnd,renameMessage,0,0);
-                        throw;
-                    }
-                });
-            } catch (const std::exception&) {
-                update(L"Note renamed. Could not start the link check.",true);
-            }
+            startRename(old,renamed,false);
         } else update();
         return true;
     }
@@ -2096,6 +2187,13 @@ public:
         if (position < 0 || !current()) return false;
         try {
             const auto raw = current()->view.snapshot();
+            if (!livePreview) current()->preview.updateSnapshot(current()->view.content());
+            for (const auto& field : metadata(raw,current()->preview)) {
+                if (field.tag && position>=field.start-1 && position<field.start+static_cast<long>(field.value.size())) {
+                    searchPanel.filter(L"#"+field.value);
+                    return true;
+                }
+            }
             if (const auto dest = current()->preview.footnoteAt(raw, position)) {
                 const auto previous = location();
                 selectText(*dest, *dest);
@@ -2549,6 +2647,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             else if (LOWORD(wParam) == bindingsId && HIWORD(wParam) == LBN_DBLCLK) app->startRecording();
             else if (LOWORD(wParam) == changeKeyId) app->startRecording();
             else if (LOWORD(wParam) == resetKeyId) app->applyBinding(VK_BACK);
+            else if (LOWORD(wParam) == tagExplorerId) app->searchPanel.filter(L"#");
+            else if (LOWORD(wParam) == addPropertyId && app->current()) app->current()->view.addProperty();
             else if (LOWORD(wParam) == paletteId) app->toggleSearch(true);
             else if (LOWORD(wParam) == insertLinkId && app->current() && GetFocus() == app->editorView())
                 app->current()->view.insertLink();

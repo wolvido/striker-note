@@ -26,6 +26,9 @@ CalloutColors calloutColors(std::wstring_view type) {
 }
 
 using Kind = MarkdownBlock::Kind;
+bool booleanField(const BlockRow& row) {
+    return row.cells.size()==2 && (row.cells.back().text==L"true" || row.cells.back().text==L"false");
+}
 }
 
 void EditorView::setLivePreview(bool enabled) {
@@ -116,7 +119,14 @@ std::vector<EditorView::Cell> EditorView::layoutContent(Line& line, float availa
     }
     std::vector<Cell> cells;
     cells.reserve(data.size());
-    if (block->kind == Kind::equation) {
+    if (block->kind == Kind::properties) {
+        if (data.size()==2) {
+            const float split = std::min(185.f,available*.39f);
+            cells.push_back(layoutCell(data.front(),12,split-18,6,ColumnAlignment::left,true));
+            const auto left = split+(booleanField(block->rows[line.row]) ? 23.f : 0.f);
+            cells.push_back(layoutCell(data.back(),left,available-left-12,0,ColumnAlignment::left,true));
+        } else cells.push_back(layoutCell(data.front(),12,available-24,line.row?0:5,ColumnAlignment::left,true));
+    } else if (block->kind == Kind::equation) {
         cells.push_back(layoutCell(data.front(), 0, available, 0, ColumnAlignment::center, true));
     } else if (block->kind == Kind::table) {
         const auto width = available / block->columns.size();
@@ -159,7 +169,7 @@ std::vector<EditorView::Cell> EditorView::layoutContent(Line& line, float availa
 
 bool EditorView::rowNeedsMeasurement(const Line& line) const {
     if (const auto* block = blockOf(line)) {
-        if (block->kind == Kind::table) return true;
+        if (block->kind == Kind::table || block->kind == Kind::properties) return true;
         if (block->kind == Kind::code) {
             if (compactFenceHeight(line)) return false;
             const auto& text = block->rows[line.row].cells.front().text;
@@ -277,6 +287,26 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
     }
     const auto mid = y + height / 2;
     switch (block->kind) {
+        case Kind::properties: {
+            const bool active = line.row && line.row+1<block->rows.size() && revealed_.line==line.start;
+            fill(origin,y,right,y+height,active ? theme.hover : theme.sidebar);
+            if (active) fill(origin,y,origin+2,y+height,theme.accent);
+            const auto& row=block->rows[line.row];
+            if (booleanField(row)) {
+                const auto x = origin+std::min(185.f,layoutWidth_*.39f);
+                auto* brush=surface_->brush_.Get();
+                brush->SetColor(color(theme.accent));
+                surface_->target_->DrawRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(x,y+5,x+14,y+19),3,3),brush,1.5f);
+                if (row.cells.back().text==L"true") {
+                    surface_->target_->DrawLine({x+3,y+12},{x+6,y+15},brush,2);
+                    surface_->target_->DrawLine({x+6,y+15},{x+11,y+9},brush,2);
+                }
+            }
+            if (!line.row || line.row+1==block->rows.size())
+                fill(origin,y+height-1,right,y+height,theme.rule);
+            break;
+        }
         case Kind::code: {
             const bool first = line.row == 0;
             const bool last = line.row + 1 == block->rows.size();
@@ -396,6 +426,7 @@ COLORREF EditorView::textColor(const Line& line) const {
     const auto* block = blockOf(line);
     if (block && block->kind == Kind::quote) return ui::colors().secondary;
     if (block && block->kind == Kind::tags) return ui::colors().accent;
+    if (block && block->kind == Kind::properties && line.row+1==block->rows.size()) return ui::colors().accent;
     if (block && block->kind == Kind::callout && line.row == 0)
         return calloutColors(block->type).accent;
     if (block && block->kind == Kind::code &&
@@ -441,7 +472,7 @@ void EditorView::drawCell(const Cell& cell, float y, COLORREF tint) {
     if (!cell.layout) return;
     if (cell.content) {
         for (const auto& run : cell.content->runs) {
-            if (run.style == BlockStyle::link || run.style == BlockStyle::footnote || run.style == BlockStyle::code)
+            if (run.style == BlockStyle::link || run.style == BlockStyle::tag || run.style == BlockStyle::footnote || run.style == BlockStyle::code)
                 cell.layout->SetDrawingEffect(run.style != BlockStyle::code ? surface_->linkBrush_.Get() :
                     surface_->codeBrush_.Get(), {run.start, run.length});
         }
@@ -472,6 +503,18 @@ bool EditorView::toggleAt(float x, float y) {
         return false;
     const auto& line = lines_[lineAt(y)];
     const auto* block = blockOf(line);
+    if (block && block->kind==Kind::properties && edited_ && x<layoutWidth_) {
+        if (!line.row) return true;
+        if (line.row+1==block->rows.size()) { addProperty(); return true; }
+        const auto& row=block->rows[line.row];
+        const float split=std::min(185.f,layoutWidth_*.39f);
+        if (booleanField(row) && x>=split && x<split+21 && y-line.top<=24) {
+            const auto& value=row.cells.back();
+            const Selection range{value.sourceStart,value.sourceStart+value.sourceLength};
+            if (buffer_.replace(range,value.text==L"true" ? L"false" : L"true")) edited(range);
+            return true;
+        }
+    }
     x -= nestingInset(line);
     if (x < 0 || x >= 25) return false;
     if (block && block->kind == Kind::bullets && edited_ && x <= 18 && y - line.top <= 22) {

@@ -11,6 +11,7 @@ public:
                 std::function<void(SearchHit)> open,
                 std::function<void()> close);
     void show(bool commands = false);
+    void filter(std::wstring query);
     UINT selectedCommand() const;
     void shortcutPrompt(const std::wstring& hint);
     bool commands() const { return commands_; }

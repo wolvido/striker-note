@@ -67,11 +67,21 @@ void SearchPanel::shortcutPrompt(const std::wstring& hint) {
     SendMessageW(input_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(hint.c_str()));
 }
 
+void SearchPanel::filter(std::wstring query) {
+    if (!visible() || commands_) show(false);
+    changeSuppressed_=true;
+    SetWindowTextW(input_,query.c_str());
+    SendMessageW(input_,EM_SETSEL,query.size(),query.size());
+    changeSuppressed_=false;
+    SetFocus(input_);
+    search_(query);
+}
+
 void SearchPanel::show(bool commands) {
     if (!panel_) return;
     commands_ = commands;
     KillTimer(panel_, queryTimer);
-    shortcutPrompt(commands ? L"Run a command…    F2 to change shortcut" : L"Find a note…");
+    shortcutPrompt(commands ? L"Run a command…    F2 to change shortcut" : L"Find a note, #tag or [property:value]…");
     changeSuppressed_ = true;
     SetWindowTextW(input_, L"");
     changeSuppressed_ = false;
@@ -184,6 +194,12 @@ void SearchPanel::openSelection() {
 
 bool SearchPanel::keyboard(const MSG& msg) {
     if (!visible() || msg.message != WM_KEYDOWN || !IsChild(panel_,msg.hwnd)) return false;
+    if (!commands_ && msg.wParam==VK_F2) {
+        const auto i=static_cast<std::size_t>(SendMessageW(list_,LB_GETCURSEL,0,0));
+        if (i<hits_.size() && hits_[i].path.empty() && hits_[i].title.starts_with(L"#"))
+            filter(hits_[i].title+L" -> #");
+        return true;
+    }
     switch (msg.wParam) {
         case VK_ESCAPE: close_(); return true;
         case VK_RETURN: openSelection(); return true;

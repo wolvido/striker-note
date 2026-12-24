@@ -1,4 +1,5 @@
 #include "preview.h"
+#include "metadata.h"
 
 #include <richedit.h>
 
@@ -71,18 +72,7 @@ bool sameHeading(std::wstring_view actual, const std::wstring& expected) {
     return CompareStringOrdinal(normalized.c_str(), -1, expected.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
-std::size_t frontmatterEnd(std::wstring_view text) {
-    const auto first = text.find(L'\r');
-    if (first == text.npos || trimmed(text.substr(0, first)) != L"---") return 0;
-    for (auto start = first + 1; start < text.size();) {
-        const auto end = text.find(L'\r', start);
-        const auto line = trimmed(text.substr(start, end - start));
-        if (line == L"---" || line == L"...") return end == text.npos ? text.size() : end + 1;
-        if (end == text.npos) break;
-        start = end + 1;
-    }
-    return 0;
-}
+
 } // namespace
 
 std::vector<MarkdownPreview::Line> MarkdownPreview::parse(std::wstring_view text) const {
@@ -200,6 +190,15 @@ void MarkdownPreview::parseInline(std::wstring_view text, Line& line, std::size_
             if (close != text.npos) {
                 span(i, close+2, Style::marker);
                 i = close+2;
+                continue;
+            }
+        }
+        if (ch == L'#' && (i==start || isSpace(text[i-1]) || std::wstring_view(L"([{").find(text[i-1])!=text.npos)) {
+            auto end = i+1;
+            while (end<text.size() && tagChar(text[end])) ++end;
+            if (validTag(text.substr(i+1,end-i-1))) {
+                span(i,end,Style::tag);
+                i=end;
                 continue;
             }
         }
@@ -427,6 +426,7 @@ BlockText MarkdownPreview::formatText(std::wstring_view text, long sourceStart,
             case Style::boldItalic: style = BlockStyle::boldItalic; break;
             case Style::code: style = BlockStyle::code; break;
             case Style::link: style = BlockStyle::link; break;
+            case Style::tag: style = BlockStyle::tag; break;
             case Style::strike: style = BlockStyle::strike; break;
             case Style::highlight: style = BlockStyle::highlight; break;
             case Style::footnote: style = BlockStyle::footnote; break;
@@ -721,6 +721,9 @@ void MarkdownPreview::updateSnapshot(std::shared_ptr<const std::wstring> text) {
         i = end;
     }
     auto blocks = parseBlocks(source, blockLines, formatBlockText);
+    if (!nesting_) {
+        if (auto end=frontmatterEnd(source)) blocks.push_back(propertiesBlock(source,end));
+    }
     for (auto& equation : equations) blocks.push_back(std::move(equation));
     std::unordered_map<std::wstring_view, const MarkdownBlock*> previousCode;
     if (syntaxHighlighting_) {
@@ -852,6 +855,11 @@ std::optional<std::size_t> MarkdownPreview::updateLine(
 
 MarkdownPreview::Reveal MarkdownPreview::reveal(CHARRANGE selection) const {
     Reveal result;
+    if (!blocks_.empty() && blocks_.front().kind==MarkdownBlock::Kind::properties &&
+        selection.cpMax <= blocks_.front().lastText && activeLine(lines_,selection.cpMin,selection.cpMax)!=std::wstring::npos) {
+        result.line = lines_[activeLine(lines_,selection.cpMin,selection.cpMax)].start;
+        return result;
+    }
     if (const auto* block = blockAt(selection.cpMin); block && block->kind == MarkdownBlock::Kind::table) {
         result.cell = tableCellAt(*block,*text_,selection.cpMin,selection.cpMax);
         if (result.cell) {
@@ -877,7 +885,7 @@ BlockText MarkdownPreview::formatLine(const Line& line, bool editing) const {
     const auto source = std::wstring_view(*text_).substr(line.start, line.end - line.start);
     if (!editing) return formatText(source, line.start, line.spans, false);
     std::vector<Span> code;
-    for (const auto& span : line.spans) if (span.style == Style::code) code.push_back(span);
+    for (const auto& span : line.spans) if (span.style == Style::code || span.style == Style::tag) code.push_back(span);
     return formatText(source, line.start, code, false);
 }
 

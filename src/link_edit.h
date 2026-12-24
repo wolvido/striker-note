@@ -23,13 +23,14 @@ public:
 };
 
 struct RenameLinks {
+    bool tags = false;
     std::filesystem::path from, to;
     VaultSnapshot before, after;
     std::vector<std::filesystem::path> written;
     unsigned skipped = 0;
 
     static RenameLinks run(const std::filesystem::path& root, const std::filesystem::path& from,
-                           const std::filesystem::path& to, RenameAccess& access);
+                           const std::filesystem::path& to, RenameAccess& access, bool tags = false);
     std::vector<LinkChange> edits(const std::filesystem::path& source, std::wstring_view text) const;
 };
 

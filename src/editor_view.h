@@ -83,6 +83,7 @@ public:
         folder_ = std::move(folder);
     }
     void insertLink();
+    void addProperty();
     POINT completionAnchor();
     void completeLink(long from, long to, std::wstring_view text);
     bool applyLinks(const std::vector<struct LinkChange>& changes);
@@ -169,6 +170,7 @@ private:
     bool moveTableCell(bool backwards);
     bool editGrid(TableAction action);
     bool enterTableRow();
+    bool moveProperty(bool backwards);
     bool clearEdgeCell(Selection range);
     std::size_t lineAt(float y) const;
     std::size_t lineFor(long position) const;

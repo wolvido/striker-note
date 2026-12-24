@@ -1,5 +1,6 @@
 #include "editor_view.h"
 #include "link_edit.h"
+#include "metadata.h"
 
 #include "preview.h"
 #include "ui.h"
@@ -220,7 +221,7 @@ bool EditorView::canReuse(const Line& line, const Line& old, std::wstring_view o
                           long oldReveal) const {
     if (old.pending) return false;
     if (const auto* block = blockOf(line)) {
-        if (block->kind == MarkdownBlock::Kind::table) return false;
+        if (block->kind == MarkdownBlock::Kind::table || block->kind == MarkdownBlock::Kind::properties) return false;
         const auto& key = old.metrics;
         const auto& row = block->rows[line.row];
         if (!key || key->kind != block->kind || key->depth != block->depth ||
@@ -731,6 +732,47 @@ bool EditorView::applyLinks(const std::vector<LinkChange>& changes) {
     return true;
 }
 
+void EditorView::addProperty() {
+    if (!edited_ || composing_) return;
+    const auto raw = content();
+    const auto end = frontmatterEnd(*raw);
+    const auto at = end ? static_cast<long>(raw->rfind(L'\r',end-2)+1) : 0L;
+    std::wstring key=L"property";
+    for (int n=2; end && raw->find(L"\r"+key+L":")<end; ++n) key=L"property"+std::to_wstring(n);
+    const auto value = end ? key+L": \r" : L"---\r"+key+L": \r---\r";
+    const auto first = at+(end ? 0 : 4);
+    interrupt_();
+    if (buffer_.replace({at,at},value)) {
+        buffer_.select({first,first+static_cast<long>(key.size())});
+        edited({at,at});
+    }
+}
+
+bool EditorView::moveProperty(bool backwards) {
+    if (!live_ || composing_) return false;
+    ensureLayout();
+    const auto range=selection();
+    const auto* block=preview_->blockAt(range.cpMin);
+    if (!block || block->kind!=MarkdownBlock::Kind::properties || revealed_.line<0) return false;
+    const auto i=lineFor(range.cpMin);
+    if (i>=block->rows.size()) return false;
+    const auto& row=block->rows[i];
+    const BlockText* target=nullptr;
+    if (row.cells.size()==2 && (range.cpMin<row.cells.back().sourceStart)!=backwards)
+        target=&row.cells[backwards ? 0 : 1];
+    else if (backwards && i>1) target=&block->rows[i-1].cells.back();
+    else if (!backwards && i+2<block->rows.size()) target=&block->rows[i+1].cells.front();
+    if (target) select(target->sourceStart,target->sourceStart+target->sourceLength);
+    else if (!backwards) {
+        const auto end=block->end;
+        if (end==block->lastText) {
+            if (buffer_.replace({end,end},L"\r")) edited({end,end});
+        } else select(end,end);
+    }
+    revealCaret();
+    return true;
+}
+
 void EditorView::insertLink() {
     if (!edited_ || composing_) return;
     const auto range = selection();
@@ -952,6 +994,14 @@ void EditorView::replace(std::wstring_view text, TextBuffer::Action action, long
     interrupt_();
     const auto range = saveSelection();
     if (text.empty() && clearEdgeCell(range)) return;
+    if (live_ && range.start()==range.end() && range.start()==buffer_.size() && !text.empty() &&
+        text.front()!=L'\r' && !needsText_ && !preview_->blocks().empty()) {
+        const auto& first=preview_->blocks().front();
+        if (first.kind==MarkdownBlock::Kind::properties && first.lastText==range.start()) {
+            if (buffer_.replace(range,L"\r"+std::wstring(text))) edited(range);
+            return;
+        }
+    }
     if (buffer_.replace(range, text, action, caretAfter)) edited(range);
 }
 
@@ -981,6 +1031,11 @@ void EditorView::erase(bool forward, bool word) {
     auto action = TextBuffer::Action::single;
     if (range.anchor == range.caret) {
         range.caret = buffer_.adjacent(range.anchor, forward, word);
+        if (live_ && !preview_->blocks().empty()) {
+            const auto& first=preview_->blocks().front();
+            if (first.kind==MarkdownBlock::Kind::properties && range.anchor>=first.end &&
+                range.caret<first.end) return;
+        }
         if (revealed_.cell)
             range.caret = std::clamp(range.caret,revealed_.cell->start,revealed_.cell->end);
         if (!word) action = forward ? TextBuffer::Action::forwardDelete : TextBuffer::Action::backspace;
@@ -1156,7 +1211,7 @@ void EditorView::contextMenu(LPARAM position) {
     const bool editable = static_cast<bool>(edited_);
     const auto menu = CreatePopupMenu();
     if (!menu) return;
-    constexpr UINT insertTable = 4100, command = 4101;
+    constexpr UINT property = 4099, insertTable = 4100, command = 4101;
     if (editable && live_ && revealed_.cell) {
         const auto& table = *preview_->blockAt(revealed_.line);
         const auto add = [&](TableAction action, const wchar_t* label) {
@@ -1185,6 +1240,7 @@ void EditorView::contextMenu(LPARAM position) {
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     } else if (editable && !selected) {
         AppendMenuW(menu,MF_STRING,insertTable,L"Insert table");
+        AppendMenuW(menu,MF_STRING,property,L"Add property");
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     }
     AppendMenuW(menu, MF_STRING | (buffer_.canUndo() ? 0 : MF_GRAYED), EM_UNDO, L"Undo\tCtrl+Z");
@@ -1198,6 +1254,7 @@ void EditorView::contextMenu(LPARAM position) {
                                        0, window_, nullptr);
     DestroyMenu(menu);
     if (action >= command) editGrid(static_cast<TableAction>(action-command));
+    else if (action == property) addProperty();
     else if (action == insertTable) {
         const auto pos = caretPosition();
         std::wstring value = pos && text_[pos-1] != L'\r' ? L"\r\r" : L"";
@@ -1382,6 +1439,7 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             } else if (ch == L'\b') {
                 if (GetKeyState(VK_CONTROL) >= 0) erase(false, false);
             } else if (ch == L'\r' || ch == L'\t') {
+                if (moveProperty(GetKeyState(VK_SHIFT)<0)) return 0;
                 if (ch == L'\r' ? !enterTableRow() && !continueList() : !moveTableCell(GetKeyState(VK_SHIFT) < 0))
                     replace({&ch, 1});
             } else if (ch == L'|') {

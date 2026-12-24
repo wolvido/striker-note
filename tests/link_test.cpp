@@ -41,6 +41,13 @@ int main() try {
     check(linkStart(L"text [[ol",9,preview)==5,"Completion trigger");
     preview.update(L"~~~\r[[ol");
     check(!linkStart(L"~~~\r[[ol",8,preview),"No completion in code");
+    plan.tags=true;
+    plan.from=L"work";
+    plan.to=L"project";
+    check(rewrite(L"---\r\ntags: [work, 'work/dev']\r\n---\n#work #workshop \x60#work\x60\r~~~\r#work\r~~~") ==
+                  L"---\r\ntags: [project, 'project/dev']\r\n---\n#project #workshop \x60#work\x60\r~~~\r#work\r~~~","Rename tags");
+    check(rewrite(L"---\ntags:\n  - work\n  - other\n---\n#WORK") ==
+                  L"---\ntags:\n  - project\n  - other\n---\n#project","YAML list tags");
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

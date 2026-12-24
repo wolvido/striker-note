@@ -1,6 +1,8 @@
 #include "vault_search.h"
 #include "note_io.h"
 #include "preview.h"
+#include "metadata.h"
+#include <set>
 #include "search_store.h"
 
 #include <algorithm>
@@ -161,11 +163,13 @@ SearchHit passage(const fs::path& path, const fs::path& root, std::wstring_view 
 // The catalog owns live membership. The persistent cache is only a projection
 // of that catalog, never an authority for which files can be opened.
 class Index {
+    std::map<fs::path,std::vector<MetadataField>> fields;
     SearchStore store;
     SearchStore::Files files;
     VaultRevision catalog;
 
     void erase(SearchStore::Files::iterator it) {
+        fields.erase(it->first);
         store.remove(it->second);
         files.erase(it);
     }
@@ -196,6 +200,7 @@ class Index {
     }
 
     void discard() {
+        fields.clear();
         store.close();
         files.clear();
     }
@@ -254,8 +259,78 @@ public:
     }
 
 private:
+    std::vector<SearchHit> filter(const std::wstring& query, const std::vector<SearchDraft>& drafts,
+                                  const auto& cancelled) {
+        const bool tags = query.starts_with(L"#");
+        const bool list = query==L"#" || query.starts_with(L"##");
+        const auto spec = query.substr(list && query.size()>1 ? 2 : 1);
+        const auto colon = spec.find(L':');
+        const auto key = tags ? spec : compact(spec.substr(0,std::min(colon,spec.size()-1)));
+        const auto expected = !tags && colon!=spec.npos ? compact(spec.substr(colon+1,spec.size()-colon-2)) : L"";
+        std::map<std::wstring,unsigned> counts;
+        std::vector<SearchHit> hits;
+        for (const auto& [path,stamp] : catalog->notes) {
+            if (cancelled()) return {};
+            const auto draft = std::ranges::find(drafts,path,&SearchDraft::path);
+            std::vector<MetadataField> temporary;
+            auto cached = fields.find(path);
+            if (draft!=drafts.end() || cached==fields.end()) {
+                try {
+                    auto raw = draft!=drafts.end() ? draft->text : std::make_shared<const std::wstring>(body(path));
+                    if (raw->starts_with(L"---") || raw->find(L'#')!=raw->npos) {
+                        MarkdownPreview preview(false);
+                        preview.updateSnapshot(raw);
+                        temporary = metadata(*raw,preview);
+                    }
+                    if (draft==drafts.end() && store)
+                        cached = fields.emplace(path,std::move(temporary)).first;
+                } catch (const std::runtime_error&) { continue; }
+            }
+            const auto& data = draft!=drafts.end() || cached==fields.end() ? temporary : cached->second;
+            std::set<std::wstring> seen;
+            for (const auto& field : data) {
+                if (tags && !field.tag) continue;
+                const auto value = fold(field.value);
+                if (list) {
+                    // Opening a parent includes its descendants. Count each
+                    // note once even if it declares several sibling tags.
+                    for (auto slash=query==L"#" ? value.find(L'/') : value.npos;;slash=value.find(L'/',slash+1)) {
+                        const auto name=value.substr(0,slash);
+                        if (name!=key && name.find(key)!=name.npos && seen.insert(name).second) ++counts[name];
+                        if (slash==value.npos) break;
+                    }
+                    continue;
+                }
+                if (tags ? (value!=key && !value.starts_with(key+L"/")) :
+                    (fold(field.key)!=key || (!expected.empty() && value!=expected))) continue;
+                SearchHit hit;
+                hit.path=path;
+                hit.title=path.stem().wstring();
+                hit.folder=path.parent_path().lexically_relative(catalog->root).wstring();
+                hit.snippet=field.key+L" = "+field.value;
+                hit.excerpt=hit.snippet;
+                hit.matched=field.value;
+                hit.position=field.start;
+                hit.excerptStart=field.start-static_cast<long>(field.key.size()+3);
+                hits.push_back(std::move(hit));
+                break;
+            }
+        }
+        for (const auto& [name,count] : counts) {
+            SearchHit hit;
+            hit.title=L"#"+name;
+            hit.folder=std::to_wstring(count)+(count==1 ? L" note" : L" notes");
+            hit.snippet=L"Enter to explore   ·   F2 to rename";
+            hit.excerpt=hit.folder+L"\r\r"+hit.snippet;
+            hits.push_back(std::move(hit));
+        }
+        return hits;
+    }
+
     std::vector<SearchHit> rank(const std::wstring& input, const std::vector<SearchDraft>& drafts,
                                const auto& cancelled) {
+        if (input.starts_with(L"#") || (input.starts_with(L"[") && input.ends_with(L"]") && input.size()>2))
+            return filter(input,drafts,cancelled);
         const auto words = terms(input);
         const bool scanContent = !store || words.empty() || std::ranges::any_of(input, [](wchar_t ch) {
             return ch >= 0x3000;

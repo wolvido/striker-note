@@ -268,6 +268,71 @@ class Workspace(unittest.TestCase):
         wait_for("table autosave", lambda: not send(editor, 0xB8, 0, 0))
         self.assertEqual(self.a.read_text(), expected.replace("\r","\n"))
 
+    def test_properties_and_tags(self):
+        self.b.write_bytes(b"---\nstatus: In progress\ntags: [project/alpha, blue]\n---\n#blue and #test")
+        self.launch()
+        self.command(152)
+        editor = self.editor()
+        self.assertEqual(text(editor), "---\rproperty: \r---\ralpha")
+        for ch in "priority":
+            send(editor,258,ord(ch),1)
+        self.assertEqual(text(editor), "---\rpriority: \r---\ralpha")
+        send(editor,258,9,1)
+        for ch in "High":
+            send(editor,258,ord(ch),1)
+        self.assertEqual(text(editor), "---\rpriority: High\r---\ralpha")
+        self.command(151)
+        panel = child(self.main, None, "StrikerNote.Search", None)
+        field = child(panel, None, "Edit", None)
+        results = child(panel, None, "ListBox", None)
+        wait_for("tags including parent", lambda: visible(results) and send(results,0x18B,0,0)==4)
+        set_text(field,"[status:in progress]")
+        wait_for("property match", lambda: send(results,0x18B,0,0)==1)
+        user.PostMessageW(field,256,13,0)
+        wait_for("property navigation",lambda: text(self.title)=="B")
+
+    def test_typing_after_metadata(self):
+        self.a.write_bytes(b"---\nflag: true\n---\nbody")
+        self.launch()
+        editor = self.editor()
+        send(editor,258,8,1)
+        send(editor,258,ord("!"),1)
+        self.assertEqual(text(editor),"---\rflag: true\r---\r!body")
+
+    def test_tag_rename(self):
+        self.a.write_bytes(b"---\ntags: [work, other]\n---\n#work/dev")
+        self.b.write_bytes(b"#work #workshop " + bytes([96]) + b"#work" + bytes([96]))
+        self.launch()
+        self.command(151)
+        panel = child(self.main, None, "StrikerNote.Search", None)
+        field = child(panel, None, "Edit", None)
+        results = child(panel, None, "ListBox", None)
+        wait_for("tags loaded", lambda: send(results,0x18B,0,0)==4)
+        user.PostMessageW(field,256,40,1)
+        user.PostMessageW(field,256,113,1)
+        wait_for("rename prompt",lambda: text(field)=="#work -> #")
+        set_text(field,"#work -> #project")
+        wait_for("rename action",lambda: send(results,0x18B,0,0)==1)
+        user.PostMessageW(field,256,13,1)
+        dialog=wait_for("tag confirmation",lambda:self.window("#32770"))
+        send(dialog,0x111,6,0)
+        wait_for("tag updated",lambda: "#project/dev" in text(self.editor()))
+        self.assertEqual(self.b.read_bytes(),b"#project #workshop "+bytes([96])+b"#work"+bytes([96]))
+        wait_for("open tags saved",lambda: not send(self.editor(),0xB8,0,0))
+        self.assertEqual(self.a.read_bytes(),b"---\ntags: [project, other]\n---\n#project/dev")
+
+    def test_tag_completion(self):
+        self.b.write_bytes(b"example #project/alpha")
+        self.two_tabs()
+        editor = self.editor()
+        menu = user.GetDlgItem(self.main, 150)
+        send(editor,177,5,5)
+        for ch in " #pro":
+            send(editor,258,ord(ch),1)
+        wait_for("tag menu",lambda: visible(menu))
+        user.PostMessageW(editor,256,9,1)
+        wait_for("tag completed",lambda: text(editor)=="alpha #project/alpha")
+
     def test_link_suggestions(self):
         self.two_tabs()
         editor = self.editor()

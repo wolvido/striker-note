@@ -1,5 +1,6 @@
 #include "link_edit.h"
 #include "note_io.h"
+#include "metadata.h"
 #include "vault_paths.h"
 
 #include <algorithm>
@@ -93,7 +94,7 @@ std::vector<LinkSuggestion> suggestLinks(const VaultSnapshot& vault, const fs::p
 
 std::vector<LinkChange> RenameLinks::edits(const fs::path& source, std::wstring_view text) const {
     std::vector<LinkChange> changes;
-    if (text.find(L'[') == text.npos) return changes;
+    if (!tags && text.find(L'[') == text.npos) return changes;
     // Map normalized preview rows back to original offsets, including mixed CRLF/LF.
     std::wstring normalized;
     normalized.reserve(text.size());
@@ -105,7 +106,22 @@ std::vector<LinkChange> RenameLinks::edits(const fs::path& source, std::wstring_
         starts.push_back(static_cast<long>(i+1));
     }
     MarkdownPreview preview(false);
-    preview.updateSnapshot(std::make_shared<const std::wstring>(std::move(normalized)));
+    const auto raw=std::make_shared<const std::wstring>(std::move(normalized));
+    preview.updateSnapshot(raw);
+    if (tags) {
+        const auto& old = from.native();
+        for (const auto& field : metadata(*raw,preview)) {
+            if (!field.tag || field.value.size()<old.size() ||
+                (field.value.size()>old.size() && field.value[old.size()]!=L'/') ||
+                CompareStringOrdinal(field.value.c_str(),static_cast<int>(old.size()),old.c_str(),
+                                     static_cast<int>(old.size()),TRUE)!=CSTR_EQUAL) continue;
+            const auto& lines = preview.lines();
+            const auto row = std::prev(std::ranges::upper_bound(lines,field.start,{},&MarkdownPreview::Line::start));
+            const auto offset = starts[row-lines.begin()] + field.start-row->start;
+            changes.push_back({offset,offset+static_cast<long>(old.size()),to.native()});
+        }
+        return changes;
+    }
     std::size_t row = 0;
     for (const auto& line : preview.lines()) {
         const auto start = starts[row++];
@@ -140,18 +156,21 @@ std::vector<LinkChange> RenameLinks::edits(const fs::path& source, std::wstring_
 }
 
 RenameLinks RenameLinks::run(const fs::path& root, const fs::path& from, const fs::path& to,
-                             RenameAccess& access) {
+                             RenameAccess& access, bool tags) {
     RenameLinks plan;
+    plan.tags=tags;
     plan.from = from;
     plan.to = to;
     const auto vault = VaultCatalog::scan(root,{},[]{ return false; });
-    if (vault->partial || !vault->notes.contains(to) || (!samePath(from,to) && vault->notes.contains(from)))
+    if (vault->partial || (!tags && (!vault->notes.contains(to) || (!samePath(from,to) && vault->notes.contains(from)))))
         throw std::runtime_error("Cannot reconstruct previous names");
     plan.after.root = plan.before.root = root;
     plan.after.notes = plan.before.notes = vault->notes;
-    auto moved = plan.before.notes.extract(to);
-    moved.key() = from;
-    plan.before.notes.insert(std::move(moved));
+    if (!tags) {
+        auto moved = plan.before.notes.extract(to);
+        moved.key() = from;
+        plan.before.notes.insert(std::move(moved));
+    }
     const auto canonicalRoot = fs::canonical(root);
     for (const auto& [file,stamp] : vault->notes) {
         try {
@@ -160,7 +179,8 @@ RenameLinks RenameLinks::run(const fs::path& root, const fs::path& from, const f
                 if (access.claimed_.contains(file)) continue;
             }
             const auto bytes = readBytes(file);
-            if (bytes.find('[') == bytes.npos) continue;
+            if (tags ? bytes.find('#')==bytes.npos && bytes.find("---")==bytes.npos :
+                       bytes.find('[')==bytes.npos) continue;
             auto text = decode(bytes);
             const auto changes = plan.edits(file,text);
             if (changes.empty()) continue;

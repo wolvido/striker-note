@@ -45,7 +45,7 @@ public:
     };
     Reveal reveal(CHARRANGE selection) const;
 
-    enum class Style { plain, marker, bold, italic, boldItalic, code, link, strike, highlight, footnote, math };
+    enum class Style { plain, marker, bold, italic, boldItalic, code, link, strike, highlight, footnote, math, tag };
 
     struct Span {
         long start;

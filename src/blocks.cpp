@@ -1,4 +1,5 @@
 #include "blocks.h"
+#include "metadata.h"
 #include <windows.h>
 
 #include <algorithm>
@@ -111,10 +112,7 @@ std::vector<std::wstring_view> standaloneTags(std::wstring_view line) {
     while (!remaining.empty()) {
         const auto end = remaining.find_first_of(L" \t");
         const auto tag = remaining.substr(0, end);
-        if (tag.size() < 2 || tag.front() != L'#' ||
-            !std::ranges::all_of(tag.substr(1), [](wchar_t ch) {
-                return std::iswalnum(ch) || ch == L'_' || ch == L'-' || ch == L'/';
-            }) || std::ranges::all_of(tag.substr(1), [](wchar_t ch) { return std::iswdigit(ch); }))
+        if (tag.size() < 2 || tag.front() != L'#' || !validTag(tag.substr(1)))
             return {};
         tags.push_back(tag);
         if (end == remaining.npos) break;
