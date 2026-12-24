@@ -207,6 +207,11 @@ struct EditorLayoutTest {
 
     void tableKeys() {
         view.setLivePreview(true);
+        load(L"---\rflag: true\r---\rbody");
+        check(view.toggleAt(std::min(185.f,view.layoutWidth_*.39f)+6,view.lines_[1].top+8) &&
+              view.snapshot()==L"---\rflag: false\r---\rbody","Property checkbox");
+        check(view.toggleAt(14,view.lines_[2].top+8) &&
+              view.snapshot()==L"---\rflag: false\rproperty: \r---\rbody","Add property button");
         load(L"| A | B |\r| --- | --- |\r| 1 | 2 |");
         check(view.lines_.size()==2 && view.moveTableCell(false) && view.selection().cpMin==2,
               "Table at beginning of note");
