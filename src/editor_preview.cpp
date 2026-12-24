@@ -112,6 +112,11 @@ std::vector<EditorView::Cell> EditorView::layoutContent(Line& line, float availa
             Cell{makeLayout(line), nullptr, 0, available}};
     }
     if (block->kind == Kind::rule || block->kind == Kind::image) return {};
+    if (block->kind==Kind::embed) {
+        if (const auto* body=line.embedded)
+            return {layoutCell(body->text,16,available-28,body->heading,ColumnAlignment::left,true,body->code)};
+        return {layoutCell(block->rows.front().cells.front(),16,available-28,6,ColumnAlignment::left,true)};
+    }
     const auto& data = block->rows[line.row].cells;
     if (block->kind == Kind::code) {
         if (compactFenceHeight(line)) return {};
@@ -169,7 +174,7 @@ std::vector<EditorView::Cell> EditorView::layoutContent(Line& line, float availa
 
 bool EditorView::rowNeedsMeasurement(const Line& line) const {
     if (const auto* block = blockOf(line)) {
-        if (block->kind == Kind::table || block->kind == Kind::properties) return true;
+        if (block->kind == Kind::table || block->kind == Kind::properties || block->kind==Kind::embed) return true;
         if (block->kind == Kind::code) {
             if (compactFenceHeight(line)) return false;
             const auto& text = block->rows[line.row].cells.front().text;
@@ -230,6 +235,19 @@ void EditorView::rebuildPreview() {
                     }
                     lines_.push_back({position, sourceEnd(position), 0, 0, nextBlock, row, 0, {}});
                     if (&node != &block) lines_.back().nested = &node;
+                    if (node.kind==Kind::embed) {
+                        // All read-only display rows belong to the one host
+                        // marker. Never expose target offsets to the buffer.
+                        const auto it=embeds_.find(node.type);
+                        if (it!=embeds_.end()) {
+                            const auto end=lines_.back().end;
+                            for (const auto& body:it->second->rows) {
+                                lines_.push_back({position,end,0,0,nextBlock,0,0,{}});
+                                if (&node!=&block) lines_.back().nested=&node;
+                                lines_.back().embedded=&body;
+                            }
+                        }
+                    }
                     ++row;
                 }
             };
@@ -287,6 +305,10 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
     }
     const auto mid = y + height / 2;
     switch (block->kind) {
+        case Kind::embed:
+            fill(origin,y,right,y+height,line.embedded ? theme.paper : theme.sidebar);
+            fill(origin,y,origin+3,y+height,theme.accent);
+            break;
         case Kind::properties: {
             const bool active = line.row && line.row+1<block->rows.size() && revealed_.line==line.start;
             fill(origin,y,right,y+height,active ? theme.hover : theme.sidebar);
@@ -424,6 +446,7 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
 
 COLORREF EditorView::textColor(const Line& line) const {
     const auto* block = blockOf(line);
+    if (block && block->kind==Kind::embed && !line.embedded) return ui::colors().accent;
     if (block && block->kind == Kind::quote) return ui::colors().secondary;
     if (block && block->kind == Kind::tags) return ui::colors().accent;
     if (block && block->kind == Kind::properties && line.row+1==block->rows.size()) return ui::colors().accent;
@@ -503,6 +526,8 @@ bool EditorView::toggleAt(float x, float y) {
         return false;
     const auto& line = lines_[lineAt(y)];
     const auto* block = blockOf(line);
+    if (block && block->kind==Kind::embed && !line.embedded && follow_ && x<layoutWidth_)
+        return follow_(hit(x,y));
     if (block && block->kind==Kind::properties && edited_ && x<layoutWidth_) {
         if (!line.row) return true;
         if (line.row+1==block->rows.size()) { addProperty(); return true; }

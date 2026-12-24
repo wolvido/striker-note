@@ -95,6 +95,17 @@ ResolvedLink resolveNote(const VaultSnapshot& catalog, const fs::path& source,
     return {};
 }
 
+ResolvedLink resolveExistingNote(const VaultSnapshot& catalog, const fs::path& source,
+                                 const WikiTarget& target, std::stop_token stop) {
+    auto result = resolveNote(catalog,source,target,stop);
+    if (result.status == LinkStatus::found) {
+        std::error_code error;
+        const auto canonical = fs::canonical(catalog.root,error);
+        if (error || !safeFile(catalog.root,canonical,result.file)) return {};
+    }
+    return result;
+}
+
 VaultLinks::~VaultLinks() {
     cancel();
 }
@@ -137,13 +148,7 @@ void VaultLinks::run(std::stop_token stop) {
         lock.unlock();
         ResolvedLink result;
         try {
-            result = resolveNote(*request.catalog, request.source, request.target, lookup);
-            if (result.status == LinkStatus::found) {
-                std::error_code error;
-                const auto& root = request.catalog->root;
-                const auto canonical = fs::canonical(root, error);
-                if (error || !safeFile(root, canonical, result.file)) result = {};
-            }
+            result = resolveExistingNote(*request.catalog, request.source, request.target, lookup);
         } catch (const fs::filesystem_error&) {
             result.status = LinkStatus::invalid;
         }

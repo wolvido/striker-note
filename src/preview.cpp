@@ -512,7 +512,10 @@ std::optional<WikiTarget> MarkdownPreview::noteLinkAt(std::wstring_view source, 
     if (found == line.links.end()) return std::nullopt;
     const auto raw = source.substr(line.start + found->first, found->second - found->first);
     if (found->first && source[line.start+found->first-1] == L'!' &&
-        !escaped(source,line.start+found->first-1)) return {};
+        !escaped(source,line.start+found->first-1)) {
+        const auto* block=blockAt(position);
+        if (!block || block->kind!=MarkdownBlock::Kind::embed) return {};
+    }
     const bool wiki = raw.starts_with(L"[[");
     const auto target = destination(raw);
     const auto anchor = target.find(L'#');
@@ -604,6 +607,7 @@ void MarkdownPreview::reset() {
     text_ = std::make_shared<const std::wstring>();
     lines_.clear();
     blocks_.clear();
+    embeds_.clear();
     foldOverrides_.clear();
 }
 
@@ -793,9 +797,11 @@ void MarkdownPreview::updateSnapshot(std::shared_ptr<const std::wstring> text) {
     std::ranges::sort(blocks, {}, &MarkdownBlock::start);
     for (auto& block : blocks) parseChildren(block, source);
     // Link parents only after sorting and moving the completed tree.
+    embeds_.clear();
     std::unordered_map<std::wstring, std::size_t> occurrences;
     const auto link = [&](auto&& self, MarkdownBlock& block, const MarkdownBlock* parent) -> void {
         block.parent = parent;
+        if (block.kind==MarkdownBlock::Kind::embed) embeds_.push_back(block.type);
         block.depth = parent ? parent->depth + 1 : 0;
         if (block.foldable) {
             if (parent) {
@@ -855,6 +861,11 @@ std::optional<std::size_t> MarkdownPreview::updateLine(
 
 MarkdownPreview::Reveal MarkdownPreview::reveal(CHARRANGE selection) const {
     Reveal result;
+    if (selection.cpMin==selection.cpMax) {
+        const auto* node=blockAt(selection.cpMin);
+        if (node && node->kind==MarkdownBlock::Kind::embed &&
+            (selection.cpMin==node->start || selection.cpMin==node->lastText)) return result;
+    }
     if (!blocks_.empty() && blocks_.front().kind==MarkdownBlock::Kind::properties &&
         selection.cpMax <= blocks_.front().lastText && activeLine(lines_,selection.cpMin,selection.cpMax)!=std::wstring::npos) {
         result.line = lines_[activeLine(lines_,selection.cpMin,selection.cpMax)].start;

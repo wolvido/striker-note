@@ -135,6 +135,7 @@ constexpr UINT directoryMessage = WM_APP + 8;
 constexpr UINT savedMessage = WM_APP + 9;
 constexpr UINT renameMessage = WM_APP + 10;
 constexpr UINT suggestMessage = WM_APP + 11;
+constexpr UINT embedsMessage = WM_APP + 12;
 constexpr ULONG_PTR openPathRequest = 1;
 constexpr DWORD launchPathLimit = 32768;
 
@@ -473,6 +474,8 @@ public:
     SidebarLayout::Clock::duration framePeriod{};
     bool frameTimerArmed = false;
     VaultLinks links;
+    std::future<EmbedMap> embedJob;
+    NoteRef embedHost;
     RenameAccess* activeRename() const { return renameJob.valid() ? renameAccess.get() : nullptr; }
     std::shared_ptr<RenameAccess> renameAccess;
     std::future<RenameLinks> renameJob;
@@ -1434,6 +1437,7 @@ public:
         setSetting(L"EditorMode", livePreview ? L"live" : L"source");
         if (current()) {
             current()->view.setLivePreview(livePreview);
+            if (livePreview) refreshEmbeds();
             if (!settingsSelected()) SetFocus(editorView());
         }
         update();
@@ -1553,8 +1557,51 @@ public:
         return true;
     }
 
+    void refreshEmbeds() {
+        if (!livePreview || !current() || !snapshot || settingsSelected() ||
+            current()->view.composing() || embedJob.valid()) return;
+        auto& view=current()->view;
+        view.ensureLayout();
+        const auto& refs=current()->preview.embeds();
+        if (refs.empty()) {
+            view.setEmbeds({});
+            return;
+        }
+        EmbedDrafts drafts;
+        for (const auto& doc:tabs())
+            if (doc->dirty()) drafts.emplace(doc->path(),doc->view.content());
+        embedHost=current()->reference();
+        try {
+            embedJob=std::async(std::launch::async,
+                [hwnd=window,vault=snapshot,host=note(),refs,drafts=std::move(drafts),old=view.embeds()] {
+                    try {
+                        auto result=loadEmbeds(*vault,host,refs,drafts,old);
+                        PostMessageW(hwnd,embedsMessage,0,0);
+                        return result;
+                    } catch (...) {
+                        PostMessageW(hwnd,embedsMessage,0,0);
+                        throw;
+                    }
+                });
+        } catch (const std::exception&) { update(L"Could not start embedded note previews.",true); }
+    }
+
+    void finishEmbeds() {
+        if (!embedJob.valid()) return;
+        try {
+            auto result=embedJob.get();
+            if (!current() || current()->reference()!=embedHost) {
+                refreshEmbeds();
+                return;
+            }
+            if (livePreview && GetCapture()!=editorView() && !current()->view.composing())
+                current()->view.setEmbeds(std::move(result));
+        } catch (const std::exception&) { update(L"Could not load embedded notes.",true); }
+    }
+
     void refresh() {
         catalog.poll();
+        refreshEmbeds();
         if (!current() || current()->view.composing() || current()->session.saving()) return;
         const auto disk = fileStamp(note());
         if (disk == current()->session.stamp()) return;
@@ -2242,6 +2289,7 @@ public:
         if (next->rootOnly) return;
         if (snapshot != next || searchPanel.visible()) searchIndex.reconcile(next);
         snapshot = std::move(next);
+        refreshEmbeds();
         if (searchPanel.visible() && !searchPanel.commands() && sentSearch == searchPanel.queryText())
             requestSearch(sentSearch);
         if (waitingLink && current()) {
@@ -2732,6 +2780,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             app->acceptCatalog();
             return 0;
         case suggestMessage: app->showMatches(); return 0;
+        case embedsMessage: app->finishEmbeds(); return 0;
         case renameMessage: app->finishRename(); return 0;
         case linkMessage:
             app->finishLink();

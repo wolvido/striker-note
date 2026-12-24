@@ -47,7 +47,7 @@ struct ImageSize {
 };
 
 struct MarkdownBlock {
-    enum class Kind { callout, table, rule, quote, bullets, tags, code, image, equation, properties };
+    enum class Kind { callout, table, rule, quote, bullets, tags, code, image, equation, properties, embed };
     Kind kind = Kind::callout;
     long start = 0;
     long end = 0;

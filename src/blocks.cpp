@@ -244,6 +244,20 @@ std::vector<MarkdownBlock> parseBlocks(std::wstring_view source,
             block.kind = MarkdownBlock::Kind::image;
             block.type = std::move(image);
             block.rows.push_back({block.start, {}});
+        } else if (const auto ref = trim(line); ref.starts_with(L"![[") && ref.ends_with(L"]]") &&
+                   ref.size()>5 && ref.substr(3,ref.size()-5).find_first_of(L"[]")==ref.npos) {
+            const auto inside = ref.substr(3,ref.size()-5);
+            const auto pipe = inside.find(L'|');
+            const auto target = trim(inside.substr(0,pipe));
+            if (target.empty()) continue;
+            block.kind = MarkdownBlock::Kind::embed;
+            block.type = target;
+            BlockText label;
+            if (pipe!=inside.npos) label.text = trim(inside.substr(pipe+1));
+            if (label.text.empty()) label.text = target;
+            label.text += L"  ↗";
+            label.sourceStart = block.start;
+            block.rows.push_back({block.start,{std::move(label)}});
         } else if (const auto header = callout(line)) {
             block.type = header->type;
             block.foldable = header->foldable;

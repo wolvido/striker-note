@@ -32,6 +32,7 @@ public:
     static std::wstring_view destination(std::wstring_view raw);
     std::optional<long> headingPosition(std::wstring_view source, std::wstring_view heading) const;
     const std::vector<MarkdownBlock>& blocks() const { return blocks_; }
+    const auto& embeds() const { return embeds_; }
     const MarkdownBlock* blockAt(long position) const;
     bool toggleCallout(const MarkdownBlock& block);
 
@@ -89,5 +90,6 @@ private:
     std::shared_ptr<const std::wstring> text_ = std::make_shared<const std::wstring>();
     std::vector<Line> lines_;
     std::vector<MarkdownBlock> blocks_;
+    std::vector<std::wstring> embeds_;
     std::unordered_map<std::wstring, bool> foldOverrides_;
 };

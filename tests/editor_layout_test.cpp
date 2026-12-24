@@ -3,6 +3,7 @@
 #include <cmath>
 #include <chrono>
 #include <iostream>
+#include <fstream>
 #include <stdexcept>
 
 namespace {
@@ -203,6 +204,60 @@ struct EditorLayoutTest {
         check(view.snapshot() == L"[one]()\rtwo" && view.saveSelection().caret == 6, "Insert link");
         SendMessageW(view.window(), WM_UNDO, 0, 0);
         check(view.snapshot() == L"one\rtwo", "Undo link");
+    }
+
+    void noteEmbeds() {
+        namespace fs=std::filesystem;
+        const auto root=fs::temp_directory_path()/(L"striker-embed-"+std::to_wstring(GetCurrentProcessId()));
+        check(fs::create_directory(root),"Temporary vault");
+        const auto host=root/L"Host.md", target=root/L"Other.md";
+        struct Cleanup {
+            fs::path host,target;
+            ~Cleanup() {
+                std::error_code error;
+                fs::remove(host,error);
+                fs::remove(target,error);
+                fs::remove(host.parent_path(),error);
+            }
+        } cleanup{host,target};
+        std::ofstream(host) << "![[Other]]";
+        std::ofstream(target) << "---\nstatus: Ready\n---\n# Part\n**bold**\n## Child\n- Task\n# Next\n\nText ^id\n![[Host]]";
+        auto vault=VaultCatalog::scan(root,{},[]{return false;});
+        const std::wstring source=L"![[Other#Part|Title]]\rafter";
+        view.setLivePreview(true);
+        load(source);
+        check(preview.embeds().size()==1 && preview.embeds().front()==L"Other#Part","Embed marker");
+        auto result=loadEmbeds(*vault,host,{L"Other",L"Other#Part",L"Other#^id",L"Host",L"Missing",L"Other#Missing"}, {},{});
+        const auto& part=result.at(L"Other#Part")->rows;
+        check(part.size()==4 && part.front().heading==1 && part[1].text.text==L"bold" &&
+              !part[1].text.runs.empty() && part.back().text.text==L"•  Task","Heading scope and formatting");
+        check(result.at(L"Other")->rows.front().text.text==L"Part" &&
+              result.at(L"Other")->rows.back().text.text==L"![[Host]]","Exclude frontmatter and bound recursion");
+        check(result.at(L"Other#^id")->rows.size()==1 && result.at(L"Other#^id")->rows.front().text.text==L"Text",
+              "Block ID range");
+        for (auto key:{L"Host",L"Missing",L"Other#Missing"})
+            check(!result.at(key)->error.empty(),"Missing embed warning");
+        view.setEmbeds(result);
+        view.ensureLayout();
+        check(view.lines_.size()==6 && view.snapshot()==source && view.lineFor(0)==0,"Read-only display rows");
+        check(view.lineLayout(2).front().content->text==L"bold" &&
+              view.hit(55,view.lines_[2].top+4)==1,"Embedded hit maps to host");
+        const auto link=preview.noteLinkAt(source,1);
+        check(link && link->file==L"Other" && link->heading==L"Part","Open original");
+        view.restoreSelection({1,1});
+        view.ensureLayout();
+        check(view.lines_.size()==2 && view.snapshot()==source,"Reveal host marker");
+        view.restoreSelection({0,0});
+        auto cached=loadEmbeds(*vault,host,preview.embeds(),{},result);
+        check(cached.begin()->second==result.at(L"Other#Part"),"Unchanged preview reused");
+        EmbedDrafts drafts{{target,std::make_shared<const std::wstring>(L"# Part\rDraft")}};
+        view.setEmbeds(loadEmbeds(*vault,host,preview.embeds(),drafts,cached));
+        view.ensureLayout();
+        check(view.lineLayout(2).front().content->text==L"Draft","Open draft");
+        std::ofstream(target) << "# Part\nChanged";
+        view.setEmbeds(loadEmbeds(*vault,host,preview.embeds(),{},view.embeds()));
+        view.ensureLayout();
+        check(view.lineLayout(2).front().content->text==L"Changed","External change");
     }
 
     void tableKeys() {
@@ -411,6 +466,7 @@ int main(int argc, char** argv) try {
     EditorLayoutTest{}.markupEdits();
     EditorLayoutTest{}.nestedBlocks();
     EditorLayoutTest{}.tableKeys();
+    EditorLayoutTest{}.noteEmbeds();
     EditorLayoutTest{}.blockEdits();
     EditorLayoutTest{}.run(true);
     EditorLayoutTest{}.run(false);

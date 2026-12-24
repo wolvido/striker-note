@@ -163,6 +163,13 @@ bool EditorView::fitsOneLine(std::wstring_view content) const {
               [](wchar_t value) { return value >= L' ' && value <= L'~'; })));
 }
 
+void EditorView::setEmbeds(EmbedMap items) {
+    if (!pendingEmbeds_ && items==embeds_) return;
+    pendingEmbeds_=std::move(items);
+    needsLayout_=true;
+    if (window_) InvalidateRect(window_,nullptr,FALSE);
+}
+
 void EditorView::ensureLayout() {
     const float width = std::max(1.0f, viewportWidth() - 2 * inset_);
     const bool widthChanged = layoutWidth_ != width;
@@ -199,6 +206,10 @@ void EditorView::ensureLayout() {
     std::vector<Line> previous;
     if (rebuild) {
         previous.swap(lines_);
+        if (pendingEmbeds_) {
+            embeds_=std::move(*pendingEmbeds_);
+            pendingEmbeds_.reset();
+        }
         lines_.reserve(previous.size());
         if (live_) rebuildPreview();
         else {
@@ -221,7 +232,8 @@ bool EditorView::canReuse(const Line& line, const Line& old, std::wstring_view o
                           long oldReveal) const {
     if (old.pending) return false;
     if (const auto* block = blockOf(line)) {
-        if (block->kind == MarkdownBlock::Kind::table || block->kind == MarkdownBlock::Kind::properties) return false;
+        if (block->kind == MarkdownBlock::Kind::table || block->kind == MarkdownBlock::Kind::properties ||
+            block->kind == MarkdownBlock::Kind::embed) return false;
         const auto& key = old.metrics;
         const auto& row = block->rows[line.row];
         if (!key || key->kind != block->kind || key->depth != block->depth ||
@@ -290,7 +302,8 @@ void EditorView::measure(std::size_t index) {
     auto& line = lines_[index];
     if (!line.pending) return;
     line.height = measureRow(layoutCells(line));
-    if (const auto* block = blockOf(line); block && block->kind != MarkdownBlock::Kind::table) {
+    if (const auto* block = blockOf(line); block && block->kind != MarkdownBlock::Kind::table &&
+        block->kind != MarkdownBlock::Kind::embed) {
         const auto& row = block->rows[line.row];
         const auto& cell = row.cells.front();
         line.metrics = std::make_unique<BlockMetrics>(BlockMetrics{
@@ -380,6 +393,8 @@ std::size_t EditorView::lineAt(float y) const {
 
 std::size_t EditorView::lineFor(long position) const {
     const auto line = std::ranges::upper_bound(lines_, position, {}, &Line::start);
+    if (line!=lines_.begin() && std::prev(line)->embedded && std::prev(line)->start==position)
+        return std::ranges::lower_bound(lines_,position,{},&Line::start)-lines_.begin();
     return line == lines_.begin() ? 0 : static_cast<std::size_t>(line - lines_.begin() - 1);
 }
 
@@ -388,6 +403,10 @@ long EditorView::hit(float x, float y) {
     if (y >= lines_.back().bottom) return lines_.back().end;
     const auto index = lineAt(y);
     const auto& line = lines_[index];
+    if (const auto* block=blockOf(line); block && block->kind==MarkdownBlock::Kind::embed) {
+        const auto marker=text_.find(L"![[",line.start);
+        return marker<static_cast<std::size_t>(line.end) ? static_cast<long>(marker+1) : line.start;
+    }
     const auto& cells = lineLayout(index);
     if (cells.empty()) return line.start;
     auto cell = std::ranges::find_if(cells, [x](const auto& value) { return x < value.left + value.width; });

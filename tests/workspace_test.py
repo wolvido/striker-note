@@ -333,6 +333,21 @@ class Workspace(unittest.TestCase):
         user.PostMessageW(editor,256,9,1)
         wait_for("tag completed",lambda: text(editor)=="alpha #project/alpha")
 
+    def test_embed_navigation(self):
+        self.a.write_bytes(b"![[B#Part]]\nTail")
+        self.b.write_bytes(b"# Part\nHello from B")
+        self.launch()
+        editor=self.editor()
+        dpi=user.GetDpiForWindow(editor)
+        point=((17*dpi//96)<<16) | (68*dpi//96)
+        send(editor,0x201,1,point)
+        send(editor,0x202,0,point)
+        wait_for("open embedded note",lambda:text(self.title)=="B")
+        self.command(104)
+        wait_for("return to host",lambda:text(self.title)=="A")
+        self.assertEqual(text(self.editor()),"![[B#Part]]\rTail")
+        self.assertEqual(self.a.read_bytes(),b"![[B#Part]]\nTail")
+
     def test_link_suggestions(self):
         self.two_tabs()
         editor = self.editor()

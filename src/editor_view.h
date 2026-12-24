@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "preview.h"
+#include "embeds.h"
 #include "editor_images.h"
 
 #include "text_buffer.h"
@@ -67,6 +68,8 @@ public:
     void load(std::wstring_view source);
     TextBuffer::Snapshot content() const { return buffer_.snapshot(); }
     void setLivePreview(bool enabled);
+    void setEmbeds(EmbedMap items);
+    const EmbedMap& embeds() const { return embeds_; }
     void setViewportWidth(std::optional<int> pixels);
     void setOffset(double value);
     double offset() const { return offset_; }
@@ -120,6 +123,7 @@ private:
         bool pending = false;
         std::unique_ptr<BlockMetrics> metrics{};
         const MarkdownBlock* nested = nullptr;
+        const EmbedRow* embedded = nullptr;
     };
     struct Cell {
         TextLayout layout;
@@ -220,6 +224,8 @@ private:
     std::unordered_map<std::size_t, std::vector<Cell>> layouts_;
     MarkdownPreview* preview_{};
     MarkdownPreview::Reveal revealed_;
+    EmbedMap embeds_;
+    std::optional<EmbedMap> pendingEmbeds_;
     float width_ = 0;
     std::optional<int> viewportPixels_;
     float height_ = 0;

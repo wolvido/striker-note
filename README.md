@@ -47,7 +47,9 @@ Wikilinks support display aliases, folder paths, and headings, including a headi
 
 Renaming a title in Striker automatically updates matching wikilinks, note embeds and local Markdown links in the vault. Striker keeps aliases and heading or block references. It leaves ambiguous targets alone and adds a vault path if the new title would point to the wrong file. Open drafts use normal undo and autosave. Closed files are checked and saved individually in the background. A warning reports skipped files if a write fails or a file changes during the scan. Renames made in other apps do not trigger this operation.
 
-Markdown inside fenced code blocks stays literal. Rendered note embeds and Reading view are future work.
+In Live Preview, put `![[Note]]`, `![[Note#Heading]]` or `![[Note#^block-id]]` on its own line to display a whole note, section or block. Click the header to open the source, or click the preview body to edit the reference. The preview follows changes to the source, including unsaved edits in another tab. Only the reference is saved in the host note.
+
+Embedded content is read-only. Tables appear as text rows and nested embeds stay as references to prevent circular expansion. Markdown inside fenced code blocks stays literal. Reading view is future work.
 
 ## Properties and tags
 
