@@ -852,6 +852,15 @@ std::optional<std::size_t> MarkdownPreview::updateLine(
 
 MarkdownPreview::Reveal MarkdownPreview::reveal(CHARRANGE selection) const {
     Reveal result;
+    if (const auto* block = blockAt(selection.cpMin); block && block->kind == MarkdownBlock::Kind::table) {
+        result.cell = tableCellAt(*block,*text_,selection.cpMin,selection.cpMax);
+        if (result.cell) {
+            result.line = block->rows[result.cell->row].start;
+            return result;
+        }
+        // A note can open with its caret just before the first pipe.
+        if (selection.cpMin == block->start && selection.cpMax == block->start) return result;
+    }
     const auto line = activeLine(lines_, selection.cpMin, selection.cpMax);
     if (line != std::wstring::npos && !lines_[line].spans.empty()) result.line = lines_[line].start;
     const auto first = std::ranges::lower_bound(blocks_, selection.cpMin, {},

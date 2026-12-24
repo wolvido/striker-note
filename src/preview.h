@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "blocks.h"
+#include "table_edit.h"
 
 struct WikiTarget {
     std::wstring file;
@@ -36,6 +37,7 @@ public:
 
     struct Reveal {
         long line = -1;
+        std::optional<TableCell> cell;
         std::size_t firstBlock = std::wstring::npos;
         std::size_t endBlock = std::wstring::npos;
         bool operator==(const Reveal&) const = default;

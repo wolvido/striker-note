@@ -120,9 +120,20 @@ std::vector<EditorView::Cell> EditorView::layoutContent(Line& line, float availa
         cells.push_back(layoutCell(data.front(), 0, available, 0, ColumnAlignment::center, true));
     } else if (block->kind == Kind::table) {
         const auto width = available / block->columns.size();
-        for (std::size_t i = 0; i < data.size(); ++i)
-            cells.push_back(layoutCell(data[i], i * width + 7, width - 14, line.row == 0 ? 6 : 0,
-                                       block->columns[i], false));
+        const auto padding = std::min(7.f,width/5);
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            const auto& active = revealed_.cell;
+            const bool editing = active && revealed_.line == line.start && active->column == i;
+            if (editing && !line.formatted) {
+                auto& raw = line.formatted.emplace();
+                raw.sourceStart = active->start;
+                raw.sourceLength = active->end-active->start;
+                raw.text = text_.substr(raw.sourceStart,raw.sourceLength);
+                for (long n=0; n<raw.sourceLength; ++n) raw.sourcePositions.push_back(n);
+            }
+            cells.push_back(layoutCell(editing ? *line.formatted : data[i], i * width + padding,
+                                       width - 2*padding, line.row == 0 ? 6 : 0, block->columns[i], true));
+        }
     } else if (block->kind == Kind::tags) {
         float left = 0;
         for (const auto& tag : data) {
@@ -148,6 +159,7 @@ std::vector<EditorView::Cell> EditorView::layoutContent(Line& line, float availa
 
 bool EditorView::rowNeedsMeasurement(const Line& line) const {
     if (const auto* block = blockOf(line)) {
+        if (block->kind == Kind::table) return true;
         if (block->kind == Kind::code) {
             if (compactFenceHeight(line)) return false;
             const auto& text = block->rows[line.row].cells.front().text;
@@ -318,6 +330,12 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
             }
             fill(right-pixel, y, right, y + height, theme.rule);
             fill(origin, y + height - pixel, right, y + height, theme.rule);
+            if (revealed_.cell && revealed_.line == line.start && GetFocus() == window_) {
+                const auto left = origin + width * revealed_.cell->column;
+                surface_->brush_->SetColor(color(theme.accent));
+                surface_->target_->DrawRectangle(D2D1::RectF(left+pixel, y+pixel,
+                    left+width-pixel, y+height-pixel),surface_->brush_.Get(),1.5f);
+            }
             break;
         }
         case Kind::callout: {

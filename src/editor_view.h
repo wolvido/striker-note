@@ -167,6 +167,9 @@ private:
     bool typeBacktick();
     bool continueList();
     bool moveTableCell(bool backwards);
+    bool editGrid(TableAction action);
+    bool enterTableRow();
+    bool clearEdgeCell(Selection range);
     std::size_t lineAt(float y) const;
     std::size_t lineFor(long position) const;
     long hit(float x, float y);

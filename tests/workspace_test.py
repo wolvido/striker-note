@@ -240,6 +240,34 @@ class Workspace(unittest.TestCase):
                     self.assertEqual(text(self.editor()).encode(), expected)
                     self.command(102)
 
+    def test_table_commands(self):
+        self.launch()
+        editor = self.editor()
+        send(editor, 177, 5, 5)
+
+        def menu_item(*keys):
+            user.PostMessageW(editor, 0x7b, editor, -1)  # keyboard context menu
+            wait_for("table context menu", lambda: self.window("#32768"))
+            for key in (*keys, 13):
+                user.PostMessageW(editor, 256, key, 1)
+
+        menu_item(40)
+        wait_for("insert table", lambda: "Column 1" in text(editor))
+        send(editor, 258, ord("A"), 1)
+        send(editor, 258, 9, 1)
+        send(editor, 258, ord("B"), 1)
+        send(editor, 258, 13, 1)
+        send(editor, 258, ord("x"), 1)
+        expected = "alpha\r\r| A | B |\r| --- | --- |\r|  | x |\r"
+        self.assertEqual(text(editor), expected)
+        menu_item(40, 40)
+        wait_for("add row below", lambda: text(editor) == expected + "|  |  |\r")
+        send(editor, 0x304, 0, 0)
+        self.assertEqual(text(editor), expected)
+        self.command(102)
+        wait_for("table autosave", lambda: not send(editor, 0xB8, 0, 0))
+        self.assertEqual(self.a.read_text(), expected.replace("\r","\n"))
+
     def test_link_suggestions(self):
         self.two_tabs()
         editor = self.editor()

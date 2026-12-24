@@ -207,6 +207,9 @@ struct EditorLayoutTest {
 
     void tableKeys() {
         view.setLivePreview(true);
+        load(L"| A | B |\r| --- | --- |\r| 1 | 2 |");
+        check(view.lines_.size()==2 && view.moveTableCell(false) && view.selection().cpMin==2,
+              "Table at beginning of note");
         const std::wstring source = L"intro\r> | A | B |\r> | --- | --- |\r> | **x** | y |\rend";
         load(source);
         const auto b = static_cast<long>(source.find(L"B"));
@@ -220,6 +223,47 @@ struct EditorLayoutTest {
         check(view.moveTableCell(false) && view.snapshot().ends_with(L"y |\r> |  |  |\rend"),
               "Append quoted table row");
         check(view.moveTableCell(false) && view.caretPosition() > y+9, "Move through empty row");
+        const auto send = [&](UINT msg, WPARAM key) {
+            SendMessageW(view.window(),msg,key,0);
+            view.ensureLayout();
+        };
+        send(WM_CHAR,L'|');
+        check(view.snapshot().ends_with(L"> |  | \\| |\rend"),"Typed pipe changes column count");
+        send(WM_UNDO,0);
+        send(WM_UNDO,0);
+        check(view.snapshot() == source,"One undo removes the appended row");
+        view.restoreSelection({x,x});
+        check(view.editGrid(TableAction::right),"Move formatted column");
+        check(view.snapshot().find(L"> | y | **x** |") != source.npos,"Column did not move");
+        send(WM_UNDO,0);
+        check(view.snapshot() == source && view.caretPosition() == x,"Undo column edit");
+        send(WM_CHAR,L'\b');
+        check(view.snapshot() == source,"Backspace escaped cell boundary");
+        view.restoreSelection({b,b});
+        send(WM_CHAR,L'\r');
+        check(view.selection().cpMin == y && view.selection().cpMax == y+1,"Enter skips divider");
+        load(L"intro\rA | B\r--- | ---\rX | Y");
+        view.restoreSelection({6,7});
+        send(WM_CHAR,L'\b');
+        check(preview.blocks().at(0).columns.size()==2 && view.revealed_.cell,
+              "Clearing first header lost a column");
+        const auto last = static_cast<long>(view.snapshot().size());
+        view.restoreSelection({last,last});
+        send(WM_CHAR,L'\b');
+        check(view.revealed_.cell && view.revealed_.cell->column == 1,"Clearing final cell");
+        load(L"intro\r| A | B |\r| --- | --- |\r| **bold** | This is a long cell with several words to wrap |");
+        const auto row = view.lines_.size()-1;
+        const auto point = MAKELPARAM(static_cast<int>((view.inset_+15)*view.scale()),
+            static_cast<int>((view.topInset+view.lines_[row].top+7)*view.scale()));
+        SendMessageW(view.window(),WM_LBUTTONDOWN,MK_LBUTTON,point);
+        SendMessageW(view.window(),WM_LBUTTONUP,0,point);
+        view.ensureLayout();
+        check(view.revealed_.cell && view.lines_.size()==3 && view.lines_[row].height>view.lineHeight,
+              "Click should keep wrapped grid visible");
+        check(view.lineLayout(row).at(0).content->text == L"**bold**","Expose only active cell Markdown");
+        send(WM_CHAR,L'\t');
+        check(view.lineLayout(row).at(0).content->text == L"bold","Restore inactive cell formatting");
+        compare();
     }
 
     void nestedBlocks() {

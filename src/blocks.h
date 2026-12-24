@@ -8,6 +8,7 @@
 #include "code_syntax.h"
 
 std::wstring decodeMarkdownPath(std::wstring_view path);
+std::vector<std::wstring_view> tableFields(std::wstring_view line);
 
 enum class BlockStyle { bold, italic, boldItalic, code, link, strike, highlight, footnote, math };
 enum class ColumnAlignment { left, center, right };

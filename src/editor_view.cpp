@@ -220,6 +220,7 @@ bool EditorView::canReuse(const Line& line, const Line& old, std::wstring_view o
                           long oldReveal) const {
     if (old.pending) return false;
     if (const auto* block = blockOf(line)) {
+        if (block->kind == MarkdownBlock::Kind::table) return false;
         const auto& key = old.metrics;
         const auto& row = block->rows[line.row];
         if (!key || key->kind != block->kind || key->depth != block->depth ||
@@ -288,7 +289,7 @@ void EditorView::measure(std::size_t index) {
     auto& line = lines_[index];
     if (!line.pending) return;
     line.height = measureRow(layoutCells(line));
-    if (const auto* block = blockOf(line)) {
+    if (const auto* block = blockOf(line); block && block->kind != MarkdownBlock::Kind::table) {
         const auto& row = block->rows[line.row];
         const auto& cell = row.cells.front();
         line.metrics = std::make_unique<BlockMetrics>(BlockMetrics{
@@ -390,6 +391,13 @@ long EditorView::hit(float x, float y) {
     if (cells.empty()) return line.start;
     auto cell = std::ranges::find_if(cells, [x](const auto& value) { return x < value.left + value.width; });
     if (cell == cells.end()) --cell;
+    if (const auto* block = blockOf(line); block && block->kind == MarkdownBlock::Kind::table) {
+        const auto inset = nestingInset(line);
+        const auto width = (layoutWidth_-inset)/cells.size();
+        const auto col = static_cast<std::size_t>(std::clamp((x-inset)/width,0.f,float(cells.size()-1)));
+        cell = cells.begin()+col;
+        while (cell != cells.begin() && cell->content->sourceLength < 0) --cell;
+    }
     BOOL trailing = FALSE;
     BOOL inside = FALSE;
     DWRITE_HIT_TEST_METRICS metrics{};
@@ -412,12 +420,14 @@ EditorView::Caret EditorView::caretAt(long position) {
             return !value.content || (!value.content->sourcePositions.empty() &&
                    position <= value.content->sourceStart + value.content->sourcePositions.back() + 1);
         });
+        if (revealed_.cell && revealed_.line == line.start && revealed_.cell->column < cells.size())
+            cell = cells.begin()+revealed_.cell->column;
         if (cell == cells.end()) --cell;
         const auto length = cell->content ? cell->content->text.size() :
                             static_cast<std::size_t>(line.end - line.start);
         const auto relative = displayPosition(*cell, line, position);
         const bool atEnd = length && relative >= length;
-        if (cell->layout && length)
+        if (cell->layout)
             cell->layout->HitTestTextPosition(relative - (atEnd ? 1 : 0), atEnd, &x, &y, &metrics);
         x += cell->left;
     }
@@ -730,50 +740,93 @@ void EditorView::insertLink() {
     replace(L"[" + label + L"]()", TextBuffer::Action::single, cursor);
 }
 
+bool EditorView::editGrid(TableAction action) {
+    if (!live_ || composing_ || !edited_) return false;
+    ensureLayout();
+    if (!revealed_.cell) return false;
+    const auto* table = preview_->blockAt(revealed_.line);
+    if (!table) return false;
+    const auto change = editTable(*table,text_,*revealed_.cell,action);
+    if (!change) return false;
+    interrupt_();
+    // Retain unchanged rows in the text buffer and the undo history.
+    auto before = text_.substr(change->start,change->end-change->start);
+    std::wstring_view after(change->text);
+    long first = change->start;
+    while (!before.empty() && !after.empty() && before.front() == after.front()) {
+        before.remove_prefix(1);
+        after.remove_prefix(1);
+        ++first;
+    }
+    while (!before.empty() && !after.empty() && before.back() == after.back()) {
+        before.remove_suffix(1);
+        after.remove_suffix(1);
+    }
+    const Selection range{first,first+static_cast<long>(before.size())};
+    if (buffer_.replace(range,after,TextBuffer::Action::single,change->caret)) edited(range);
+    return true;
+}
+
 bool EditorView::moveTableCell(bool backwards) {
     if (!live_ || composing_) return false;
     ensureLayout();
-    const auto range = selection();
-    const auto* table = preview_->blockAt(range.cpMin);
-    if (!table || table->kind != MarkdownBlock::Kind::table || range.cpMax > table->lastText)
-        return false;
+    if (!revealed_.cell) {
+        const auto pos = selection();
+        const auto* first = preview_->blockAt(pos.cpMin);
+        if (!first || first->kind != MarkdownBlock::Kind::table || pos.cpMin != pos.cpMax ||
+            pos.cpMin != first->start) return false;
+        const auto& cell = first->rows.front().cells.front();
+        restoreSelection({cell.sourceStart,cell.sourceStart+cell.sourceLength});
+        revealCaret();
+        return true;
+    }
+    const auto* table = preview_->blockAt(revealed_.line);
     const auto& rows = table->rows;
-    auto row = std::ranges::upper_bound(rows, range.cpMin, {}, &BlockRow::start);
-    if (row == rows.begin()) return false;
-    --row;
-    const auto newline = text_.find(L'\r', row->start);
-    if (newline != text_.npos && range.cpMax > static_cast<long>(newline)) return false;
-    const auto& cells = row->cells;
-    auto col = std::size_t{0};
-    while (col+1 < cells.size() && cells[col+1].sourceLength >= 0 &&
-           cells[col+1].sourceStart <= range.cpMin) ++col;
+    auto row = revealed_.cell->row;
+    auto col = revealed_.cell->column;
     if (backwards) {
-        if (!col && row == rows.begin()) return true;
-        if (!col) {
-            --row;
-            col = row->cells.size();
-        }
-        do { --col; } while (col && row->cells[col].sourceLength < 0);
-    } else if (++col == cells.size() || cells[col].sourceLength < 0) {
-        if (++row == rows.end()) {
-            // Preserve the quote prefix when extending a table in a callout.
-            const auto last = rows.back().start;
-            const auto raw = text_.substr(last, table->lastText-last);
-            const auto prefix = raw.find_first_not_of(L" \t>");
-            std::wstring extra = L"\r";
-            extra += raw.substr(0, prefix);
-            extra += L"|";
-            const auto cursor = table->lastText + static_cast<long>(extra.size()) + 1;
-            for (std::size_t i = 0; i < cells.size(); ++i) extra += L"  |";
-            select(table->lastText, table->lastText);
-            replace(extra, TextBuffer::Action::single, cursor);
-            return true;
+        if (!col && !row) return true;
+        if (!col) col = rows[--row].cells.size();
+        do { --col; } while (col && rows[row].cells[col].sourceLength < 0);
+    } else if (++col == rows[row].cells.size() || rows[row].cells[col].sourceLength < 0) {
+        if (++row == rows.size()) {
+            if (!editGrid(TableAction::below)) return true;
+            ensureLayout();
+            table = preview_->blockAt(caretPosition());
+            if (!table || table->kind != MarkdownBlock::Kind::table) return true;
         }
         col = 0;
     }
-    const auto& cell = row->cells[col];
-    if (cell.sourceLength < 0) return false;
-    restoreSelection({cell.sourceStart, cell.sourceStart + cell.sourceLength});
+    const auto& cell = table->rows[row].cells[col];
+    restoreSelection({cell.sourceStart,cell.sourceStart+cell.sourceLength});
+    revealCaret();
+    return true;
+}
+
+bool EditorView::enterTableRow() {
+    if (!live_ || composing_) return false;
+    ensureLayout();
+    if (!revealed_.cell) return false;
+    const auto* table = preview_->blockAt(revealed_.line);
+    if (GetKeyState(VK_SHIFT) < 0) {
+        const auto end = table->end;
+        if (end == table->lastText) {
+            if (buffer_.replace({end,end},L"\r")) edited({end,end});
+        } else {
+            select(end,end);
+            revealCaret();
+        }
+        return true;
+    }
+    const auto& rows = table->rows;
+    const auto next = revealed_.cell->row+1;
+    if (next == rows.size()) return editGrid(TableAction::below);
+    const auto& cells = rows[next].cells;
+    auto col = revealed_.cell->column;
+    while (col && cells[col].sourceLength < 0) --col;
+    const auto& cell = cells[col];
+    restoreSelection({cell.sourceStart,cell.sourceStart+cell.sourceLength});
+    revealCaret();
     return true;
 }
 
@@ -898,19 +951,41 @@ void EditorView::replace(std::wstring_view text, TextBuffer::Action action, long
     if (!edited_) return;
     interrupt_();
     const auto range = saveSelection();
+    if (text.empty() && clearEdgeCell(range)) return;
     if (buffer_.replace(range, text, action, caretAfter)) edited(range);
+}
+
+bool EditorView::clearEdgeCell(Selection range) {
+    if (!live_ || range.start() == range.end()) return false;
+    ensureLayout();
+    if (!revealed_.cell || range.start() != revealed_.cell->start ||
+        range.end() != revealed_.cell->end) return false;
+    // For "A | B", deleting A or B would turn the remaining separator
+    // into an outer pipe and silently remove a column.
+    const auto& row = lines_[lineFor(range.start())];
+    const auto prefix = text_.substr(row.start,range.start()-row.start);
+    const auto suffix = text_.substr(range.end(),row.end-range.end());
+    const bool left = prefix.find_first_not_of(L" \t>") == prefix.npos;
+    const bool right = suffix.find_first_not_of(L" \t") == suffix.npos;
+    if (!left && !right) return false;
+    const auto caret = range.start() + (left ? 2 : 0);
+    if (buffer_.replace(range,left ? L"| " : L" |",TextBuffer::Action::single,caret)) edited(range);
+    return true;
 }
 
 void EditorView::erase(bool forward, bool word) {
     if (!edited_) return;
     interrupt_();
+    ensureLayout();
     auto range = saveSelection();
     auto action = TextBuffer::Action::single;
     if (range.anchor == range.caret) {
         range.caret = buffer_.adjacent(range.anchor, forward, word);
+        if (revealed_.cell)
+            range.caret = std::clamp(range.caret,revealed_.cell->start,revealed_.cell->end);
         if (!word) action = forward ? TextBuffer::Action::forwardDelete : TextBuffer::Action::backspace;
     }
-    if (buffer_.replace(range, {}, action)) edited(range);
+    if (!clearEdgeCell(range) && buffer_.replace(range, {}, action)) edited(range);
 }
 
 void EditorView::paste() {
@@ -925,7 +1000,13 @@ void EditorView::paste() {
         }
     }
     CloseClipboard();
-    if (!text.empty()) replace(text);
+    if (text.empty()) return;
+    ensureLayout();
+    if (revealed_.cell) {
+        const auto start = revealed_.cell->start;
+        text = tableInput(text,text_.substr(start,selection().cpMin-start));
+    }
+    replace(text);
 }
 
 bool EditorView::typeBacktick() {
@@ -984,6 +1065,9 @@ void EditorView::keyboard(WPARAM key, LPARAM) {
                 next = line + 1 < lines_.size() ? lines_[line + 1].start : lines_.back().end;
             }
             preferredX_ = -1;
+        } else if (revealed_.cell && (key == VK_HOME || key == VK_END)) {
+            next = key == VK_HOME ? revealed_.cell->start : revealed_.cell->end;
+            preferredX_ = -1;
         } else if (key == VK_HOME || key == VK_END) {
             next = hit(key == VK_HOME ? -1.0f : layoutWidth_ + 1, current.y + current.height / 2);
             preferredX_ = -1;
@@ -1014,6 +1098,16 @@ void EditorView::keyboard(WPARAM key, LPARAM) {
         if (!shift && !control && range.start() != range.end())
             next = forward ? range.end() : range.start();
         else next = buffer_.adjacent(range.caret, forward, control);
+        if (revealed_.cell && (next < revealed_.cell->start || next > revealed_.cell->end)) {
+            const auto& active = *revealed_.cell;
+            const auto& cells = preview_->blockAt(revealed_.line)->rows[active.row].cells;
+            if (!shift && forward && active.column+1 < cells.size() && cells[active.column+1].sourceLength >= 0)
+                next = cells[active.column+1].sourceStart;
+            else if (!shift && !forward && active.column) {
+                const auto& previous = cells[active.column-1];
+                next = previous.sourceStart + previous.sourceLength;
+            } else next = forward ? active.end : active.start;
+        }
     } else if (control && (key == VK_HOME || key == VK_END)) {
         next = key == VK_HOME ? 0 : buffer_.size();
     } else return;
@@ -1039,11 +1133,60 @@ void EditorView::pointer(LPARAM position, bool extend, bool word) {
 }
 
 void EditorView::contextMenu(LPARAM position) {
+    ensureLayout();
+    POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    if (point.x == -1 && point.y == -1) {
+        GetCaretPos(&point);
+        ClientToScreen(window_, &point);
+    } else if (live_) {
+        auto client = point;
+        ScreenToClient(window_,&client);
+        const auto x = client.x / scale() - inset_;
+        const auto y = client.y / scale() - topInset + static_cast<float>(offset_/scale());
+        const auto at = hit(x,y);
+        const auto* block = preview_->blockAt(at);
+        if (selection().cpMin == selection().cpMax ||
+            (block && block->kind == MarkdownBlock::Kind::table) || revealed_.cell) {
+            if (at < selection().cpMin || at > selection().cpMax) select(at,at);
+            ensureLayout();
+        }
+    }
     const auto range = selection();
     const bool selected = range.cpMin != range.cpMax;
     const bool editable = static_cast<bool>(edited_);
     const auto menu = CreatePopupMenu();
     if (!menu) return;
+    constexpr UINT insertTable = 4100, command = 4101;
+    if (editable && live_ && revealed_.cell) {
+        const auto& table = *preview_->blockAt(revealed_.line);
+        const auto add = [&](TableAction action, const wchar_t* label) {
+            const auto flags = canEditTable(table,*revealed_.cell,action) ? 0 : MF_GRAYED;
+            AppendMenuW(menu,MF_STRING|flags,command+static_cast<UINT>(action),label);
+        };
+        add(TableAction::above,L"Insert row above");
+        add(TableAction::below,L"Insert row below");
+        add(TableAction::up,L"Move row up");
+        add(TableAction::down,L"Move row down");
+        add(TableAction::removeRow,L"Delete row");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+        add(TableAction::before,L"Insert column left");
+        add(TableAction::after,L"Insert column right");
+        add(TableAction::left,L"Move column left");
+        add(TableAction::right,L"Move column right");
+        add(TableAction::removeColumn,L"Delete column");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+        add(TableAction::alignLeft,L"Align column left");
+        add(TableAction::alignCenter,L"Center column");
+        add(TableAction::alignRight,L"Align column right");
+        CheckMenuRadioItem(menu,command+static_cast<UINT>(TableAction::alignLeft),
+            command+static_cast<UINT>(TableAction::alignRight),
+            command+static_cast<UINT>(TableAction::alignLeft)+static_cast<UINT>(table.columns[revealed_.cell->column]),
+            MF_BYCOMMAND);
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    } else if (editable && !selected) {
+        AppendMenuW(menu,MF_STRING,insertTable,L"Insert table");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    }
     AppendMenuW(menu, MF_STRING | (buffer_.canUndo() ? 0 : MF_GRAYED), EM_UNDO, L"Undo\tCtrl+Z");
     AppendMenuW(menu, MF_STRING | (buffer_.canRedo() ? 0 : MF_GRAYED), EM_REDO, L"Redo\tCtrl+Y");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1051,15 +1194,20 @@ void EditorView::contextMenu(LPARAM position) {
     AppendMenuW(menu, MF_STRING | (selected ? 0 : MF_GRAYED), WM_COPY, L"Copy");
     AppendMenuW(menu, MF_STRING | (editable && IsClipboardFormatAvailable(CF_UNICODETEXT) ? 0 : MF_GRAYED), WM_PASTE, L"Paste");
     AppendMenuW(menu, MF_STRING, EM_SETSEL, L"Select all");
-    POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
-    if (point.x == -1 && point.y == -1) {
-        GetCaretPos(&point);
-        ClientToScreen(window_, &point);
-    }
-    const auto action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y,
+    const UINT action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y,
                                        0, window_, nullptr);
     DestroyMenu(menu);
-    if (action) SendMessageW(window_, action, 0, action == EM_SETSEL ? -1 : 0);
+    if (action >= command) editGrid(static_cast<TableAction>(action-command));
+    else if (action == insertTable) {
+        const auto pos = caretPosition();
+        std::wstring value = pos && text_[pos-1] != L'\r' ? L"\r\r" : L"";
+        const auto first = pos + static_cast<long>(value.size()) + 2;
+        value += L"| Column 1 | Column 2 |\r| --- | --- |\r|  |  |\r";
+        if (pos < buffer_.size() && text_[pos] != L'\r') value += L'\r';
+        replace(value);
+        restoreSelection({first,first+8});
+        revealCaret();
+    } else if (action) SendMessageW(window_, action, 0, action == EM_SETSEL ? -1 : 0);
 }
 
 bool EditorView::copyText(const std::wstring& text) const {
@@ -1234,8 +1382,14 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             } else if (ch == L'\b') {
                 if (GetKeyState(VK_CONTROL) >= 0) erase(false, false);
             } else if (ch == L'\r' || ch == L'\t') {
-                if (ch == L'\r' ? !continueList() : !moveTableCell(GetKeyState(VK_SHIFT) < 0))
+                if (ch == L'\r' ? !enterTableRow() && !continueList() : !moveTableCell(GetKeyState(VK_SHIFT) < 0))
                     replace({&ch, 1});
+            } else if (ch == L'|') {
+                ensureLayout();
+                if (revealed_.cell) {
+                    const auto start = revealed_.cell->start;
+                    replace(tableInput(L"|",text_.substr(start,selection().cpMin-start)));
+                } else replace(L"|",TextBuffer::Action::typing);
             } else if (ch >= L' ' && ch != 127 && !(ch == L'`' && typeBacktick())) {
                 replace({&ch, 1}, TextBuffer::Action::typing);
             }

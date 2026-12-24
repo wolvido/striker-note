@@ -21,7 +21,8 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 - Edit the title above the note and press **Enter** to rename its Markdown file. **Esc** cancels the title edit. An open tab reserves its filename even if another app moves the file. Striker Note remembers the last vault and note in your Windows user settings.
 - Use **Ctrl+E** to switch between Live Preview and Source. Live Preview formats ATX headings, basic emphasis, and inline code. Move the caret onto a line to reveal its Markdown. While you drag to select text, Live Preview keeps the formatting in place until you release the mouse button. Copy and save use the underlying Markdown.
 - In Live Preview, backticks display inline code. Use a fenced block with a language label such as `csharp`, `rust`, `go`, `sql`, `bash`, `yaml`, or `toml` for syntax highlighting. Common language names and file extensions work as labels. Unrecognized languages display as plain monospace code.
-- In Live Preview, click a table to edit its Markdown. **Tab** and **Shift+Tab** select the next or previous cell, skipping the alignment row. **Tab** at the last cell adds a row.
+- Right-click in the editor and choose **Insert table** to start with two columns. In Live Preview, click a cell to edit its Markdown in place. Long cells wrap. Right-click a cell to insert, move, delete or align columns, or to insert, move or delete body rows. **Ctrl+Z** undoes each operation.
+- **Tab** and **Shift+Tab** move between cells. **Enter** moves down the same column. Tab at the last cell or Enter on the last row adds a row. **Shift+Enter** moves below the table. Pasting into a cell escapes literal pipes and converts line breaks to HTML break tags. Switch to Source to paste raw Markdown rows.
 - Quotes and callouts can contain lists, tables, code fences, and other callouts. Click the chevron to toggle a foldable callout. The `+` and `-` in the source set its default state. Preview processes up to 16 nested levels.
 - You can combine emphasis as in `**bold *and italic***`, escape punctuation with a backslash, and hide a single-line comment with `%%comment%%`. The comment stays in the Markdown file.
 - Preview renders `~~strikethrough~~` and `==highlight==`. Use **Ctrl+click** or **Ctrl+Enter** on a named footnote such as `[^note]` to jump to its `[^note]:` definition. From the definition, the same action jumps to the first reference.
@@ -46,7 +47,7 @@ Wikilinks support display aliases, folder paths, and headings, including a headi
 
 Renaming a title in Striker automatically updates matching wikilinks, note embeds and local Markdown links in the vault. Striker keeps aliases and heading or block references. It leaves ambiguous targets alone and adds a vault path if the new title would point to the wrong file. Open drafts use normal undo and autosave. Closed files are checked and saved individually in the background. A warning reports skipped files if a write fails or a file changes during the scan. Renames made in other apps do not trigger this operation.
 
-Markdown inside fenced code blocks stays literal. Long table cells can be truncated in the grid and show their full text in Markdown when edited. Rendered note embeds and Reading view are future work.
+Markdown inside fenced code blocks stays literal. Rendered note embeds and Reading view are future work.
 
 ## Build
 

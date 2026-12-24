@@ -148,7 +148,9 @@ std::optional<CalloutHeader> callout(std::wstring_view text) {
     return CalloutHeader{std::move(name), trim(title), foldable, collapsed};
 }
 
-std::vector<std::wstring_view> cells(std::wstring_view line) {
+} // namespace
+
+std::vector<std::wstring_view> tableFields(std::wstring_view line) {
     line = trim(line);
     std::vector<std::wstring_view> result;
     std::size_t from = 0;
@@ -157,7 +159,11 @@ std::vector<std::wstring_view> cells(std::wstring_view line) {
     for (std::size_t i = 0; i < line.size(); ++i) {
         const auto ch = line[i];
         if (ch == L'|' && !escape) {
-            if (i) result.push_back(trim(line.substr(from, i - from)));
+            if (i) {
+                const auto raw = line.substr(from, i-from);
+                const auto value = trim(raw);
+                result.push_back(value.empty() ? raw.substr(raw.size()/2,0) : value);
+            }
             from = i + 1;
             sawPipe = true;
         }
@@ -168,6 +174,7 @@ std::vector<std::wstring_view> cells(std::wstring_view line) {
     return result;
 }
 
+namespace {
 std::optional<ColumnAlignment> alignment(std::wstring_view delimiter) {
     const bool left = delimiter.starts_with(L":");
     const bool right = delimiter.ends_with(L":");
@@ -288,8 +295,8 @@ std::vector<MarkdownBlock> parseBlocks(std::wstring_view source,
             block.rows.push_back(std::move(row));
         } else if (i < lines.size() && lines[i].available && line.find(L'|') != line.npos) {
             if (quote(line) || quote(text(i))) continue;
-            const auto headings = cells(line);
-            const auto dividers = cells(text(i));
+            const auto headings = tableFields(line);
+            const auto dividers = tableFields(text(i));
             if (headings.empty() || headings.size() != dividers.size()) continue;
             for (const auto delimiter : dividers) {
                 const auto align = alignment(delimiter);
@@ -301,7 +308,7 @@ std::vector<MarkdownBlock> parseBlocks(std::wstring_view source,
             addRow(block,first,headings);
             ++i;
             while (i < lines.size() && lines[i].available && !quote(text(i))) {
-                const auto row = cells(text(i));
+                const auto row = tableFields(text(i));
                 if (row.empty()) break;
                 addRow(block,i++,row);
             }
