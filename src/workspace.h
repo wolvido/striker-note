@@ -56,6 +56,9 @@ public:
     void closeSettings() { settings_ = Settings::closed; }
     std::wstring rename(Document& doc, const std::wstring& title);
 
+    static const wchar_t* invalidTitle(std::wstring_view title,std::size_t extensionLength);
+    std::wstring relocate(const std::filesystem::path& from,const std::filesystem::path& to);
+    void forget(const std::filesystem::path& path);
     void remember(const Location& from, bool jumped = false);
     std::optional<Location> previous(bool forward=false) const;
     void navigated(Location from,bool forward);

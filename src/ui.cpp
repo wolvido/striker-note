@@ -95,11 +95,6 @@ void drawIcon(HDC dc, RECT rect, UINT dpi, Icon icon, COLORREF tint) {
         Ellipse(dc, a.x, a.y, b.x + 1, b.y + 1);
     };
     switch (icon) {
-        case Icon::folder:
-            stroke({point(-7, 5), point(-7, -5), point(-2, -5), point(0, -3),
-                    point(7, -3), point(7, 5), point(-7, 5)});
-            stroke({point(-7, -1), point(7, -1)});
-            break;
         case Icon::search: {
             const auto a = point(-6, -6);
             const auto b = point(3, 3);
@@ -107,10 +102,14 @@ void drawIcon(HDC dc, RECT rect, UINT dpi, Icon icon, COLORREF tint) {
             stroke({point(2, 2), point(7, 7)});
             break;
         }
-        case Icon::sidebar:
-            square(-7, -5, 7, 5);
-            stroke({point(-2, -5), point(-2, 6)});
+        case Icon::collapseSidebar:
+        case Icon::expandSidebar: {
+            square(-8,-6,8,6);
+            stroke({point(-3,-6),point(-3,6)});
+            const int direction=icon==Icon::collapseSidebar?-1:1;
+            stroke({point(2-2*direction,-3),point(2+direction,0),point(2-2*direction,3)});
             break;
+        }
         case Icon::add:
             fill(dc, {point(-5, 0).x, cy, point(6, 0).x, cy + 2}, tint);
             fill(dc, {cx, point(0, -5).y, cx + 2, point(0, 6).y}, tint);

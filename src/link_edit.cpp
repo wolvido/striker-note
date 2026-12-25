@@ -157,6 +157,7 @@ std::vector<LinkChange> RenameLinks::edits(const fs::path& source, std::wstring_
         }
         return changes;
     }
+    const auto original=relocated(source,to,from);
     std::size_t row = 0;
     for (const auto& line : preview.lines()) {
         const auto start = starts[row++];
@@ -173,12 +174,39 @@ std::vector<LinkChange> RenameLinks::edits(const fs::path& source, std::wstring_
             if (name.find(L'\0') != name.npos) continue;
             const auto leaf = name.find_last_of(L"/\\")+1;
             const bool extension = isMarkdown(name);
-            if (left && text[start+left-1] == L'!' && !extension && fs::path(name).has_extension()) continue;
-            const auto wanted = extension ? from.filename() : from.stem();
-            if (!samePath(name.substr(leaf),wanted) || !pointsTo(before,source,name,from)) continue;
-            name.replace(leaf,name.npos,extension ? to.filename().wstring() : to.stem().wstring());
-            if (!pointsTo(after,source,name,to) || (!extension && isMarkdown(name)))
-                name = absoluteLink(after,to,true);
+            if (left && text[start+left-1] == L'!' && !extension && fs::path(name).has_extension()) {
+                if (fs::path(name).has_root_path() || name.find(L':')!=name.npos) continue;
+                // Attachments resolve folder-first, then from the vault root.
+                fs::path target;
+                for (auto base:{original.parent_path(),before.root}) {
+                    auto candidate=(base/name).lexically_normal();
+                    if (pathInVault(candidate,before.root).empty()) continue;
+                    auto moved=relocated(candidate,from,to);
+                    std::error_code ec;
+                    if (fs::is_regular_file(moved,ec)) { target=moved; break; }
+                }
+                if (target.empty() || (source.parent_path()/name).lexically_normal()==target) continue;
+                if (original==source && !withinPath(target,to)) continue;
+                name=target.lexically_relative(source.parent_path()).generic_wstring();
+            } else {
+                // For a single renamed file, unrelated sources can skip all other basenames.
+                if (original==source && before.notes.contains(from) &&
+                    !samePath(name.substr(leaf),extension?from.filename():from.stem())) continue;
+                auto resolved=resolveNote(before,original,{name,{}});
+                if (resolved.status!=LinkStatus::found) continue;
+                auto target=relocated(resolved.file,from,to);
+                if (original==source && target==resolved.file) continue;
+                if (target.filename()!=resolved.file.filename())
+                    name.replace(leaf,name.npos,extension ? target.filename().wstring() : target.stem().wstring());
+                if (leaf && target.parent_path()!=resolved.file.parent_path()) {
+                    auto file=pathInVault(target,after.root);
+                    if (!extension) file.replace_extension();
+                    name=file.generic_wstring();
+                    if (path.starts_with(L"/")) name.insert(0,1,L'/');
+                }
+                if (!pointsTo(after,source,name,target) || (!extension && isMarkdown(name)))
+                    name=absoluteLink(after,target,true);
+            }
             if (wiki && name.find_first_of(L"#[]|") != name.npos)
                 throw std::runtime_error("Unrepresentable wiki target");
             const auto offset = static_cast<long>(path.data()-text.data());
@@ -197,14 +225,14 @@ RenameLinks RenameLinks::run(const fs::path& root, const fs::path& from, const f
     plan.from = from;
     plan.to = to;
     const auto vault = VaultCatalog::scan(root,{},[]{ return false; });
-    if (vault->partial || (!tags && (!vault->notes.contains(to) || (!samePath(from,to) && vault->notes.contains(from)))))
+    if (vault->partial || (!tags && ((!vault->notes.contains(to) && !vault->folders.contains(to)) || (!samePath(from,to) && vault->notes.contains(from)))))
         throw std::runtime_error("Cannot reconstruct previous names");
     plan.after.root = plan.before.root = root;
     plan.after.notes = plan.before.notes = vault->notes;
     if (!tags) {
-        auto moved = plan.before.notes.extract(to);
-        moved.key() = from;
-        plan.before.notes.insert(std::move(moved));
+        plan.before.notes.clear();
+        for (const auto& [file,stamp]:plan.after.notes)
+            plan.before.notes.emplace(relocated(file,to,from),stamp);
     }
     const auto canonicalRoot = fs::canonical(root);
     for (const auto& [file,stamp] : vault->notes) {

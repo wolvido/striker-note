@@ -3,8 +3,7 @@
 
 namespace fs = std::filesystem;
 
-namespace {
-const wchar_t* invalidTitle(std::wstring_view title, std::size_t extensionLength) {
+const wchar_t* Workspace::invalidTitle(std::wstring_view title, std::size_t extensionLength) {
     if (title.empty() || title.find_first_not_of(L" .") == title.npos)
         return L"Enter a note title.";
     if (title.back() == L'.' || title.back() == L' ')
@@ -25,7 +24,6 @@ const wchar_t* invalidTitle(std::wstring_view title, std::size_t extensionLength
         std::wstring_view(L"123456789¹²³").find(device.back()) != device.npos)
         return L"Windows reserves this file name.";
     return nullptr;
-}
 }
 
 Document* Workspace::find(const fs::path& path) const {
@@ -102,23 +100,33 @@ void Workspace::reset() {
 std::wstring Workspace::rename(Document& doc, const std::wstring& title) {
     const auto extension = doc.path().extension().native();
     if (const auto* error = invalidTitle(title, extension.size())) return error;
-    auto destination = doc.path().parent_path() / (title + extension);
-    // No event dispatch between the session check and non-overwriting move.
-    // A missing file can still be owned by an open buffer.
-    if (const auto* owner = find(destination); owner && owner != &doc)
-        return L"Another open note already has that name.";
-    if (doc.dirty()) return L"Save your edits before renaming the note.";
-    if (!doc.session.matchesDisk(doc.path()))
-        return L"The note changed or is unavailable on disk. Check the file before renaming it.";
-    if (!MoveFileExW(doc.path().c_str(), destination.c_str(), 0)) {
-        const auto error = GetLastError();
-        return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS
-            ? L"A file with that name already exists in this folder."
-            : L"Windows could not rename the note. Check the name and folder permissions.";
+    return relocate(doc.path(),doc.path().parent_path() / (title + extension));
+}
+
+void Workspace::forget(const fs::path& path) {
+    for (auto stack:{&history_,&future_})
+        std::erase_if(*stack,[&](const auto& entry){return withinPath(*entry.file,path);});
+    std::erase_if(recent_,[&](const auto& file){return withinPath(*file,path);});
+}
+
+std::wstring Workspace::relocate(const fs::path& source,const fs::path& destination) {
+    const auto from=source;
+    if (from==destination) return {};
+    if (!pathInVault(destination,from).empty()) return L"A folder cannot contain itself.";
+    for (auto& tab:tabs_) {
+        if (withinPath(tab->path(),from)) {
+            if (tab->dirty() || tab->session.saving() || !tab->session.matchesDisk(tab->path()))
+                return L"An open note has unsaved or external changes. Resolve them before moving it.";
+        } else if (withinPath(tab->path(),destination)) return L"The destination is already open.";
     }
-    *doc.location_ = std::move(destination);
-    std::erase_if(recent_, [&](const auto& ref) {
-        return ref != doc.reference() && samePath(*ref, doc.path());
-    });
+    if (!MoveFileExW(from.c_str(),destination.c_str(),0))
+        return L"Cannot move or rename this item. Check for an existing name or a locked file.";
+    for (auto& tab:tabs_) if (withinPath(tab->path(),from))
+        *tab->location_=relocated(tab->path(),from,destination);
+    auto remap=[&](NoteRef& ref) {
+        if (withinPath(*ref,from)) ref=std::make_shared<fs::path>(relocated(*ref,from,destination));
+    };
+    for (auto stack:{&history_,&future_}) for (auto& location:*stack) remap(location.file);
+    for (auto& ref:recent_) remap(ref);
     return {};
 }

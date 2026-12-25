@@ -327,10 +327,22 @@ private:
         return hits;
     }
 
-    std::vector<SearchHit> rank(const std::wstring& input, const std::vector<SearchDraft>& drafts,
+    std::vector<SearchHit> rank(std::wstring input, const std::vector<SearchDraft>& drafts,
                                const auto& cancelled) {
         if (input.starts_with(L"#") || (input.starts_with(L"[") && input.ends_with(L"]") && input.size()>2))
             return filter(input,drafts,cancelled);
+        std::wstring scope;
+        if (input.starts_with(L"path:\"")) {
+            auto end=input.find(L'"',6);
+            if (end!=input.npos) {
+                scope=fold(input.substr(6,end-6))+L"/";
+                input.erase(0,end+1);
+                input.erase(0,input.find_first_not_of(L" "));
+            }
+        }
+        const auto included=[&](const fs::path& path) {
+            return scope.empty() || fold(path.lexically_relative(catalog->root).generic_wstring()).starts_with(scope);
+        };
         const auto words = terms(input);
         const bool scanContent = !store || words.empty() || std::ranges::any_of(input, [](wchar_t ch) {
             return ch >= 0x3000;
@@ -339,7 +351,7 @@ private:
         if (store) {
             const auto indexed = store.matches(words);
             for (std::size_t i = 0; i < indexed.size(); ++i)
-                if (files.contains(indexed[i])) ranked[indexed[i]] = 65 + static_cast<int>(i);
+                if (files.contains(indexed[i]) && included(indexed[i])) ranked[indexed[i]] = 65 + static_cast<int>(i);
         }
         std::map<fs::path, std::wstring_view> pending;
         for (const auto& draft : drafts) {
@@ -348,6 +360,8 @@ private:
         }
         for (const auto& [path, stamp] : catalog->notes) {
             if (cancelled()) return {};
+            if (!included(path)) continue;
+            if (input.empty()) { ranked[path]=0; continue; }
             const auto draft = pending.find(path);
             if (draft != pending.end()) ranked.erase(path);
             else if (store && !files.contains(path)) continue;

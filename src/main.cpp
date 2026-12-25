@@ -8,6 +8,7 @@
 #include <uxtheme.h>
 
 #include "navigation.h"
+#include "explorer.h"
 #include "vault_tree.h"
 #include "vault_links.h"
 #include "link_edit.h"
@@ -431,7 +432,6 @@ public:
     HWND vaultName{};
     HWND emptyState{}, newNoteButton{}, goToButton{}, loading{};
     HWND status{};
-    HWND openButton{};
     HWND searchButton{};
     HWND findInput{}, findPrevious{}, findNext{}, findClose{}, findStatus{};
     HWND settingsButton{}, settingsTitle{}, settingsVersion{}, updateCheck{}, updateInstall{},
@@ -543,7 +543,6 @@ public:
             if (!*end && value >= 154 && value <= sidebarMaximum)
                 sidebarWidth = static_cast<int>(std::max<long>(value, sidebarMinimum));
         }
-        openButton = control(L"BUTTON", L"Open vault", WS_TABSTOP | BS_OWNERDRAW, openVaultId);
         searchButton = control(L"BUTTON", L"Find a note", WS_TABSTOP | BS_OWNERDRAW, searchId);
         settingsButton = control(L"BUTTON", L"Settings", WS_TABSTOP | BS_OWNERDRAW, settingsId);
         settingsTitle = control(L"STATIC", L"Settings", SS_NOPREFIX);
@@ -607,7 +606,7 @@ public:
             0, 0, 0, 0, window, nullptr, instance, nullptr);
         emptyState = control(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS);
         status = control(L"STATIC", L"", SS_LEFTNOWORDWRAP | SS_CENTERIMAGE | SS_PATHELLIPSIS);
-        if (!loading || !newNoteButton || !goToButton || !openButton || !title || !feedback || !previewButton || !themeButton || !sidebarButton ||
+        if (!loading || !newNoteButton || !goToButton || !title || !feedback || !previewButton || !themeButton || !sidebarButton ||
             !minimizeButton || !maximizeButton || !closeWindowButton || !vaultName ||
             !emptyState || !treeSurface || !tree || !status || !searchButton || !findInput ||
             !findPrevious || !findNext || !findClose || !findStatus || !settingsButton ||
@@ -679,7 +678,7 @@ public:
         headingFont = makeFont(11, FW_SEMIBOLD, L"Segoe UI");
         editorFont = makeFont(13, FW_NORMAL, L"Segoe UI");
         titleFont = makeFont(29, FW_BOLD, L"Segoe UI");
-        for (auto control : {openButton, previewButton, themeButton, tree, status, findInput, findStatus,
+        for (auto control : {sidebarButton, previewButton, themeButton, tree, status, findInput, findStatus,
                              settingsVersion, updateAuto, updateStatus, keyFilter, keyHint, keyList})
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
         SendMessageW(keyList, LB_SETITEMHEIGHT, 0, MulDiv(42,dpi,96));
@@ -737,7 +736,7 @@ public:
         const int bodyHeight = std::max(0, height - top - view.footer - view.line);
         const int captionWidth = px(36);
         const int captionLeft = width - px(5) - captionWidth * 3;
-        const int tabLeft = view.sidebar ? left + px(3) : px(126);
+        const int tabLeft = view.sidebar ? left + px(3) : px(89);
         const int footer = height - view.footer;
         const int previewX = width - px(105);
         const int themeX = view.sidebar ? view.sidebar - px(42) : previewX - px(36);
@@ -780,9 +779,8 @@ public:
                 SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_NOZORDER | visibility);
         };
         if (loading) place(loading, 0, 0, width, height);
-        place(openButton, px(12), px(8), px(32), px(32));
-        place(searchButton, px(view.sidebar ? 49 : 86), px(8), px(32), px(32));
-        place(sidebarButton, view.sidebar ? view.sidebar - px(43) : px(49), px(8), px(32), px(32));
+        place(sidebarButton, px(12), px(8), px(32), px(32));
+        place(searchButton, px(49), px(8), px(32), px(32));
         place(minimizeButton, captionLeft, px(6), captionWidth, px(34));
         place(maximizeButton, captionLeft + captionWidth, px(6), captionWidth, px(34));
         place(closeWindowButton, captionLeft + 2 * captionWidth, px(6), captionWidth, px(34));
@@ -933,6 +931,8 @@ public:
         ShowWindow(vaultName, show);
         ShowWindow(splitter.window(), show);
         SetWindowTextW(sidebarButton, sidebarVisible ? L"Hide file sidebar" : L"Show file sidebar");
+        InvalidateRect(sidebarButton,nullptr,FALSE);
+        InvalidateRect(searchButton,nullptr,FALSE);
         layout();
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         if (current() && !settingsSelected()) SetFocus(editorView());
@@ -1129,6 +1129,181 @@ public:
         return true;
     }
 
+    struct TreeGesture {
+        fs::path source;
+        POINT start;
+        bool dragging=false;
+        fs::path target;
+    };
+    std::optional<TreeGesture> gesture;
+
+    const VaultTree::Node* treeNode(HTREEITEM handle) const {
+        TVITEMW item{};
+        item.mask=TVIF_PARAM;
+        item.hItem=handle;
+        if (!handle || !TreeView_GetItem(tree,&item)) return nullptr;
+        return reinterpret_cast<const VaultTree::Node*>(item.lParam);
+    }
+
+    fs::path dropFolder(POINT pt) const {
+        RECT area{};
+        GetClientRect(treeSurface,&area);
+        auto source=gesture->source;
+        fs::path folder;
+        if (PtInRect(&area,pt) && pt.x<area.right-railWidth()) {
+            auto node=treeNode(sidebar.itemAt(pt.y));
+            if (node && samePath(node->path,source)) return {};
+            folder=!node?root:node->folder?node->path:node->path.parent_path();
+        } else {
+            MapWindowPoints(treeSurface,nullptr,&pt,1);
+            GetWindowRect(vaultName,&area);
+            if (!PtInRect(&area,pt)) return {};
+            folder=root;
+        }
+        if (withinPath(folder,source) || samePath(source.parent_path(),folder)) return {};
+        return folder;
+    }
+
+    void dragTree(POINT pt) {
+        auto& g=*gesture;
+        if (!g.dragging && abs(pt.x-g.start.x)<GetSystemMetrics(SM_CXDRAG) &&
+            abs(pt.y-g.start.y)<GetSystemMetrics(SM_CYDRAG)) return;
+        if (!g.dragging) {
+            stopTreeWheel();
+            SetTimer(treeSurface,71,40,nullptr);
+            g.dragging=true;
+        }
+        g.target=dropFolder(pt);
+        SetCursor(LoadCursorW(nullptr,g.target.empty()?IDC_NO:IDC_SIZEALL));
+        redrawTree();
+    }
+
+    void endTreeClick(POINT pt) {
+        if (gesture->dragging) gesture->target=dropFolder(pt);
+        auto g=std::move(*gesture);
+        gesture.reset();
+        ReleaseCapture();
+        redrawTree();
+        if (!g.dragging) {
+            auto item=hierarchy.find(g.source);
+            if (item && item==sidebar.itemAt(pt.y)) {
+                TreeView_SelectItem(tree,item);
+                openSelected(item);
+                redrawTree();
+            }
+        } else if (!g.target.empty()) treeAction(explorer::move,g.source,g.target);
+    }
+
+    void treeMenu(POINT screen,bool keyboard,int shortcut=0) {
+        if (root.empty()) return;
+        auto point=screen;
+        ScreenToClient(treeSurface,&point);
+        auto item=keyboard?TreeView_GetSelection(tree):sidebar.itemAt(point.y);
+        auto node=treeNode(item);
+        if (keyboard) {
+            screen={24,24};
+            ClientToScreen(treeSurface,&screen);
+        }
+        if (!node && shortcut) return;
+        auto path=node?node->path:root;
+        auto action=shortcut?shortcut:explorer::menu(window,screen,!node,!node || node->folder,
+            item && TreeView_GetItemState(tree,item,TVIS_EXPANDED));
+        if (action) treeAction(action,path);
+    }
+
+    void treeAction(int action,fs::path path,fs::path destination={}) try {
+        using namespace explorer;
+        if (!valid(path,root)) return update(L"Choose a visible item inside this vault.",true);
+        const bool folder=fs::is_directory(path);
+        if (action==explorer::open) return visit(path);
+        if (action==toggle) { if (auto item=hierarchy.find(path)) openSelected(item); return; }
+        if (action==createNote) return newNote(path);
+        if (action==search) return searchPanel.filter(L"path:\""+pathInVault(path,root).generic_wstring()+L"\" ");
+        if (action>=copyAbsolute && action<=copyUri) {
+            if (!explorer::copy(window,action,path,root)) update(L"Could not copy the path.",true);
+            return;
+        }
+        if (action==external || action==reveal) {
+            const auto args=L"/select,\""+path.native()+L"\"";
+            auto result=action==external?ShellExecuteW(window,L"open",path.c_str(),nullptr,nullptr,SW_SHOW):
+                ShellExecuteW(window,L"open",L"explorer.exe",args.c_str(),nullptr,SW_SHOW);
+            if (reinterpret_cast<INT_PTR>(result)<=32) update(L"Could not open this item.",true);
+            return;
+        }
+        if (action==createFolder) {
+            auto name=prompt(window,L"Untitled",true,true);
+            if (!name) return;
+            if (!valid(path,root) || !fs::create_directory(path / *name)) return update(L"Folder already exists.",true);
+            catalog.refresh();
+            return;
+        }
+        if (samePath(path,root)) return;
+        fs::path target;
+        if (action==renameItem) {
+            auto name=prompt(window,(folder?path.filename():path.stem()).wstring(),folder,false);
+            if (!name) return;
+            target=path.parent_path()/(*name+(folder?std::wstring{}:path.extension().wstring()));
+        } else if (action==explorer::move) {
+            if (destination.empty()) destination=pickPath(true,L"Move to a folder in this vault");
+            if (destination.empty()) return;
+            if (!valid(destination,root) || !fs::is_directory(destination) || withinPath(destination,path))
+                return update(L"Choose another folder inside this vault, outside the item being moved.",true);
+            target=destination/path.filename();
+        } else if (action==recycle) {
+            const auto question=L"Delete “"+path.filename().wstring()+(folder?L"” and everything inside it?":L"”?");
+            if (MessageBoxW(window,question.c_str(),L"Striker Note",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES) return;
+        }
+        if (!valid(path,root) || path==target || !commitTitle(true)) return;
+        finishRename();
+        cancelLink();
+        for (auto& doc:tabs()) if (withinPath(doc->path(),path) && !saveBeforeTransition(*doc)) return;
+        if (action==duplicate) {
+            for (int i=1;;++i) {
+                auto stem=folder?path.filename():path.stem();
+                target=path.parent_path()/(stem.wstring()+L" "+std::to_wstring(i)+(folder?L"":path.extension().wstring()));
+                if (fs::exists(target) || documents.find(target)) continue;
+                break;
+            }
+            if (folder) {
+                if (!fs::create_directory(target)) return update(L"Destination already exists.",true);
+                for (fs::recursive_directory_iterator it(path),end;it!=end;++it) {
+                    const auto& entry=it->path();
+                    if (GetFileAttributesW(entry.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) {
+                        it.disable_recursion_pending();
+                        continue;
+                    }
+                    auto copyTo=target/entry.lexically_relative(path);
+                    if (it->is_directory()) {
+                        if (!fs::create_directory(copyTo)) return update(L"Duplicate stopped at an existing folder.",true);
+                    } else fs::copy_file(entry,copyTo);
+                }
+            }
+            else fs::copy_file(path,target);
+            catalog.refresh();
+            if (!folder) visit(target);
+            return;
+        }
+        if (action==recycle) {
+            if (!trash(window,path)) return update(L"Delete cancelled or unavailable.",true);
+            for (auto i=tabs().size();i>0;--i)
+                if (withinPath(tabs()[i-1]->path(),path)) closeTab(i-1);
+            documents.forget(path);
+        } else {
+            if (target.empty()) return;
+            auto error=documents.relocate(path,target);
+            if (!error.empty()) return update(error,true);
+            for (auto& doc:tabs()) if (withinPath(doc->path(),target))
+                doc->view.imageLocation(root,doc->path().parent_path());
+            resetTitle();
+            startRename(path,target,false);
+        }
+        setSetting(L"LastNote",current()?note().native():L"");
+        catalog.refresh();
+        update();
+    } catch (const std::exception&) {
+        update(L"File operation failed. Check the name, destination and folder permissions.",true);
+    }
+
     void clickTree(int x, int y) {
         if (y < 0) return;
         SetFocus(tree);
@@ -1148,10 +1323,9 @@ public:
             }
             return;
         }
-        if (const auto item = sidebar.itemAt(y)) {
-            TreeView_SelectItem(tree, item);
-            openSelected(item);
-            redrawTree();
+        if (auto node=treeNode(sidebar.itemAt(y))) {
+            SetCapture(treeSurface);
+            gesture=TreeGesture{node->path,{x,y},false,{}};
         }
     }
 
@@ -1209,9 +1383,8 @@ public:
         auto color = theme.toolbar;
         ui::Icon glyph{};
         switch (item.CtlID) {
-            case openVaultId: glyph = ui::Icon::folder; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
             case searchId: glyph = ui::Icon::search; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
-            case sidebarId: glyph = ui::Icon::sidebar; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
+            case sidebarId: glyph = sidebarVisible ? ui::Icon::collapseSidebar : ui::Icon::expandSidebar; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
             case themeId: glyph = theme.dark ? ui::Icon::sun : ui::Icon::moon;
                           color = sidebarVisible ? theme.sidebar : theme.paper; break;
             case settingsId: glyph = ui::Icon::settings; color = sidebarVisible ? theme.sidebar : theme.paper; break;
@@ -2429,7 +2602,7 @@ public:
         catalog.open(window, directoryMessage, root);
     }
 
-    fs::path pickPath(bool folder) {
+    fs::path pickPath(bool folder,const wchar_t* caption=nullptr) {
         cancelLink();
         IFileOpenDialog* picker = nullptr;
         if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -2439,7 +2612,7 @@ public:
         }
         picker->SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
                            (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
-        picker->SetTitle(folder ? L"Open a vault in Striker Note" : L"Open a note in a new tab");
+        picker->SetTitle(caption?caption:folder ? L"Open a vault in Striker Note" : L"Open a note in a new tab");
         if (folder && !root.empty()) {
             IShellItem* currentFolder = nullptr;
             if (SUCCEEDED(SHCreateItemFromParsingName(root.c_str(), nullptr, IID_PPV_ARGS(&currentFolder)))) {
@@ -2484,7 +2657,7 @@ public:
         activate(documents.add(std::make_unique<Document>(fs::path{})));
     }
 
-    void newNote() {
+    void newNote(fs::path parent={}) {
         if (root.empty()) {
             chooseVault();
             return;
@@ -2492,7 +2665,7 @@ public:
         searchPanel.hide();
         for (unsigned n = 0;; ++n) {
             const auto name = n ? L"Untitled " + std::to_wstring(n) : std::wstring(L"Untitled");
-            const auto path = root / (name + L".md");
+            const auto path = (parent.empty()?root:parent) / (name + L".md");
             if (documents.find(path)) continue;
             const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2594,7 +2767,8 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
             RECT viewport{};
             GetClientRect(sender, &viewport);
             app.treeView.paint(sender, viewport.right, app.railWidth(), app.sidebar,
-                               TreeView_GetSelection(app.tree));
+                               app.gesture && app.gesture->dragging ?
+                               app.hierarchy.find(app.gesture->target) : TreeView_GetSelection(app.tree));
             return 0;
         }
     }
@@ -2603,7 +2777,47 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
         app.clickTree(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         return 0;
     }
-    if (message == WM_CAPTURECHANGED) app.thumbGrab.reset();
+    if (message==WM_CAPTURECHANGED) {
+        KillTimer(app.treeSurface,71);
+        app.thumbGrab.reset();
+        app.gesture.reset();
+        app.redrawTree();
+    }
+    if (app.gesture && GetCapture()==app.treeSurface) {
+        POINT pt{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        if (message==WM_TIMER && wParam==71) {
+            GetCursorPos(&pt);
+            ScreenToClient(sender,&pt);
+            RECT area{};
+            GetClientRect(sender,&area);
+            if (PtInRect(&area,pt)) {
+                auto margin=app.sidebar.rowPixels()/2;
+                int direction=pt.y<margin?-1:pt.y>=area.bottom-margin?1:0;
+                if (direction) {
+                    app.sidebar.jump(app.sidebar.offset()+direction*.5);
+                    app.dragTree(pt);
+                }
+            }
+            return 0;
+        }
+        if (message==WM_MOUSEMOVE) { app.dragTree(pt); return 0; }
+        if (message==WM_LBUTTONUP) { app.endTreeClick(pt); return 0; }
+        if (message==WM_KEYDOWN && wParam==VK_ESCAPE) { ReleaseCapture(); return 0; }
+    }
+    if (message==WM_RBUTTONUP && sender==app.treeSurface) {
+        POINT pt{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        ClientToScreen(sender,&pt);
+        app.treeMenu(pt,false);
+        return 0;
+    }
+    if (message==WM_CONTEXTMENU) {
+        app.treeMenu({GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)},lParam==-1);
+        return 0;
+    }
+    if (message==WM_KEYDOWN && (wParam==VK_F2 || wParam==VK_DELETE || wParam==VK_APPS)) {
+        app.treeMenu({},true,wParam==VK_F2?explorer::renameItem:wParam==VK_DELETE?explorer::recycle:0);
+        return 0;
+    }
     if (message == WM_LBUTTONUP && app.thumbGrab && GetCapture() == sender) ReleaseCapture();
     if (message == WM_MOUSEMOVE && app.thumbGrab && GetCapture() == sender) {
         const auto& model = app.sidebar;
@@ -2703,6 +2917,18 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             SetDCBrushColor(dc, surface);
             return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
         }
+        case WM_CONTEXTMENU:
+            if (reinterpret_cast<HWND>(wParam)==app->vaultName && !app->root.empty()) {
+                POINT pt{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+                if (lParam==-1) {
+                    pt={12,12};
+                    ClientToScreen(app->vaultName,&pt);
+                }
+                auto action=explorer::menu(window,pt,true,true,false);
+                if (action) app->treeAction(action,app->root);
+                return 0;
+            }
+            return DefWindowProcW(window,message,wParam,lParam);
         case WM_DRAWITEM: {
             const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
             if (item->hwndItem == app->suggestions) {

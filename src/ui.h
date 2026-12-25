@@ -10,7 +10,7 @@ struct Palette {
     bool dark;
 };
 
-enum class Icon { folder, search, sidebar, add, sun, moon, settings, switchVault, minimize, maximize, restore, close, up, down };
+enum class Icon { collapseSidebar, expandSidebar, search, add, sun, moon, settings, switchVault, minimize, maximize, restore, close, up, down };
 
 const Palette& colors();
 void setDark(bool dark);

@@ -168,6 +168,130 @@ class Workspace(unittest.TestCase):
     def command(self, action):
         send(self.main, 0x111, action, 0)
 
+    def drag_item(self, source, target):
+        def point(i):
+            return ((i*self.row+self.row//2)<<16)|60
+        send(self.surface,0x201,1,point(source))
+        send(self.surface,0x200,1,point(target))
+        send(self.surface,0x202,0,point(target))
+
+    def test_drag_open_note(self):
+        dest=self.root/"Archive"
+        dest.mkdir()
+        self.a.write_bytes(b"[[./B]]")
+        self.b.write_bytes(b"[[/A.md]]")
+        self.launch(3)
+        self.drag_item(1,0)
+        moved=dest/"A.md"
+        wait_for("note moved",moved.exists)
+        self.assertFalse(self.a.exists())
+        wait_for("incoming link",lambda:b"Archive/A" in self.b.read_bytes())
+        wait_for("outgoing link",lambda:"/B.md" in text(self.editor()))
+        send(self.editor(),177,0,0)
+        send(self.editor(),258,ord("!"),1)
+        wait_for("save at destination",lambda:not send(self.editor(),0xB8,0,0))
+        self.assertTrue(moved.read_bytes().startswith(b"!"))
+        self.assertFalse(self.a.exists())
+
+    def test_drag_nested_folder(self):
+        src=self.root/"Archive"
+        (src/"Child").mkdir(parents=True)
+        (src/"Child"/"Inside.md").write_bytes(b"[[../../B]]")
+        dest=self.root/"Target"
+        dest.mkdir()
+        self.a.write_bytes(b"[[Archive/Child/Inside]]")
+        self.launch(4)
+        self.drag_item(0,1)
+        moved=dest/"Archive"/"Child"/"Inside.md"
+        wait_for("folder moved",moved.exists)
+        wait_for("incoming folder link",lambda:"Target/Archive/Child/Inside" in text(self.editor()))
+        wait_for("outgoing folder link",lambda:b"/B.md" in moved.read_bytes())
+
+    def test_sidebar_toggle(self):
+        self.launch()
+        toggle=user.GetDlgItem(self.main,110)
+        before=w.RECT()
+        after=w.RECT()
+        user.GetWindowRect(toggle,c.byref(before))
+        self.assertEqual(text(toggle),"Hide file sidebar")
+        send(toggle,0xf5,0,0)
+        wait_for("sidebar closed",lambda:not visible(self.surface))
+        user.GetWindowRect(toggle,c.byref(after))
+        self.assertEqual((before.left,before.top),(after.left,after.top))
+        self.assertEqual(text(toggle),"Show file sidebar")
+        send(toggle,0xf5,0,0)
+        wait_for("sidebar reopened",lambda:visible(self.surface))
+        self.assertEqual(text(toggle),"Hide file sidebar")
+
+    def test_folder_menu(self):
+        folder=self.root/"Parent"
+        folder.mkdir()
+        self.launch(3)
+        user.PostMessageW(self.surface,0x205,0,((self.row//2)<<16)|60)
+        try:
+            wait_for("folder context menu",lambda:self.window("#32768"))
+            for key in (0x28,0x28,13):
+                user.PostMessageW(self.main,256,key,1)
+            prompt=wait_for("folder prompt",lambda:self.window("#32770"))
+            set_text(user.GetDlgItem(prompt,301),"Child")
+            send(prompt,0x111,1,0)
+            wait_for("subfolder created",lambda:(folder/"Child").is_dir())
+        finally:
+            user.PostMessageW(self.main,0x1F,0,0)
+
+    def test_sidebar_menu(self):
+        self.launch()
+        pos=((self.row+self.row//2)<<16)|60
+        user.PostMessageW(self.surface,0x205,0,pos)
+        try:
+            wait_for("note context menu",lambda:self.window("#32768"))
+            self.assertEqual(text(self.title),"A")
+            for key in (0x28,13):
+                user.PostMessageW(self.main,256,key,1)
+            wait_for("open from context menu",lambda:text(self.title)=="B")
+        finally:
+            user.PostMessageW(self.main,0x1F,0,0)
+
+    def test_sidebar_rename(self):
+        self.launch()
+        self.click(1)
+        user.PostMessageW(self.tree,256,0x71,1)
+        prompt=wait_for("rename prompt",lambda:self.window("#32770"))
+        field=user.GetDlgItem(prompt,301)
+        self.assertEqual(text(field),"B")
+        set_text(field,"bad:name")
+        send(prompt,0x111,1,0)
+        self.assertTrue(text(user.GetDlgItem(prompt,302)))
+        set_text(field,"Changed")
+        send(prompt,0x111,1,0)
+        wait_for("renamed",lambda:(self.root/"Changed.md").exists())
+        self.assertEqual(text(self.title),"Changed")
+
+    def test_drag_root_and_descendant(self):
+        parent=self.root/"Parent"
+        parent.mkdir()
+        (parent/"Child").mkdir()
+        (parent/"C.md").write_bytes(b"nested")
+        self.launch(3)
+        self.click(0)
+        wait_for("expanded folder",lambda:self.count()==5)
+        time.sleep(.25)
+        self.drag_item(0,1)
+        self.assertTrue((parent/"Child").exists())
+        self.drag_item(2,6)
+        wait_for("moved to root",lambda:(self.root/"C.md").exists())
+        self.assertEqual((self.root/"C.md").read_bytes(),b"nested")
+
+    def test_drag_collision(self):
+        dest=self.root/"Archive"
+        dest.mkdir()
+        existing=dest/"A.md"
+        existing.write_bytes(b"other")
+        self.launch(3)
+        self.drag_item(1,0)
+        self.assertEqual(self.a.read_bytes(),b"alpha")
+        self.assertEqual(existing.read_bytes(),b"other")
+
     def two_tabs(self):
         self.launch()
         self.click(1)

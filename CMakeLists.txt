@@ -36,7 +36,7 @@ target_compile_definitions(StrikerCore PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LE
 target_include_directories(StrikerCore PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(StrikerCore PRIVATE StrikerLexilla ole32)
 
-add_executable(StrikerNote WIN32 src/main.cpp src/workspace.cpp src/navigation.cpp src/editor_view.cpp
+add_executable(StrikerNote WIN32 src/main.cpp src/explorer.cpp src/workspace.cpp src/navigation.cpp src/editor_view.cpp
   src/editor_images.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/tabs.cpp src/ui.cpp src/vault_search.cpp src/search_store.cpp
   src/search_panel.cpp src/updater.cpp src/vault_tree.cpp src/vault_tree_view.cpp src/windows.rc)
 set_source_files_properties(src/windows.rc PROPERTIES
