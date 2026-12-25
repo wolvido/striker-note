@@ -7,25 +7,20 @@
 #include <wrl/client.h>
 namespace fs=std::filesystem;
 namespace explorer {
-int menu(HWND owner,POINT pt,bool root,bool folder,bool expanded) {
+int menu(HWND owner,POINT pt,bool root,bool folder) {
     auto menu=CreatePopupMenu();
     auto item=[&](int action,const wchar_t* label){AppendMenuW(menu,MF_STRING,action,label);};
     auto separator=[&]{AppendMenuW(menu,MF_SEPARATOR,0,nullptr);};
     if (folder) {
         item(createNote,L"New note");
         item(createFolder,L"New folder");
-        if (!root) {
-            item(toggle,expanded?L"Collapse folder":L"Expand folder");
-            item(search,L"Search in folder");
-        }
+        if (!root) item(search,L"Search in folder");
     } else item(open,L"Open in new tab");
     separator();
     if (!root) {
-        item(duplicate,L"Duplicate");
+        if (!folder) item(duplicate,L"Duplicate");
         item(move,folder?L"Move folder to…":L"Move file to…");
         if (!folder) item(copyLink,L"Copy internal link");
-    }
-    if (!root) {
         auto submenu=CreatePopupMenu();
         if (!folder) AppendMenuW(submenu,MF_STRING,copyUri,L"Obsidian URL");
         AppendMenuW(submenu,MF_STRING,copyRelative,L"Vault-relative path");

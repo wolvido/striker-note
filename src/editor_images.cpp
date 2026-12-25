@@ -83,10 +83,15 @@ void EditorImages::finish() {
     pending_ = {};
 }
 
+ImageSize EditorImages::displayed(const std::wstring& name, ImageSize size, float width) const {
+    const auto it=std::ranges::find(images_,name,&Image::name);
+    if (it==images_.end() || !it->width) return {};
+    return size.fit(width,float(it->width),float(it->height));
+}
+
 float EditorImages::height(const std::wstring& name, ImageSize size, float width) const {
-    const auto it = std::ranges::find(images_, name, &Image::name);
-    if (it == images_.end() || !it->width) return 32;
-    return 8 + size.fit(width, float(it->width), float(it->height)).height;
+    const auto fit=displayed(name,size,width);
+    return fit.height ? 8+fit.height : 32;
 }
 
 void EditorImages::draw(HWND window, ID2D1RenderTarget& target, const fs::path& root,

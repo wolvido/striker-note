@@ -38,6 +38,7 @@ public:
 
 private:
     friend class EditorView;
+    friend struct EditorLayoutTest;
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     bool createTarget();
     void discardTarget();
@@ -202,6 +203,7 @@ private:
     void paste();
     void updateRail();
     void pointer(LPARAM position, bool extend, bool word);
+    bool imageAt(float x,float y) const;
     void contextMenu(LPARAM position);
     bool commitComposition();
     bool copyText(const std::wstring& text) const;

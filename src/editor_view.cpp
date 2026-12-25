@@ -1289,8 +1289,21 @@ void EditorView::pointer(LPARAM position, bool extend, bool word) {
     preferredX_ = -1;
 }
 
+bool EditorView::imageAt(float x,float y) const {
+    if (!live_ || lines_.empty() || y<0 || y>=lines_.back().bottom) return false;
+    const auto& line=lines_[lineAt(y)];
+    const auto* block=blockOf(line);
+    if (!block || block->kind!=MarkdownBlock::Kind::image) return false;
+    const auto dot=block->type.rfind(L'.');
+    if (dot!=std::wstring::npos && !_wcsnicmp(block->type.c_str()+dot,L".pdf",4)) return false;
+    const auto left=nestingInset(line);
+    const auto size=surface_->images_.displayed(block->type,block->imageSize,layoutWidth_-left);
+    return x>=left && x<left+size.width && y>=line.top+4 && y<line.top+4+size.height;
+}
+
 void EditorView::contextMenu(LPARAM position) {
     ensureLayout();
+    bool onImage=false;
     POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
     if (point.x == -1 && point.y == -1) {
         GetCaretPos(&point);
@@ -1300,11 +1313,12 @@ void EditorView::contextMenu(LPARAM position) {
         ScreenToClient(window_,&client);
         const auto x = client.x / scale() - inset_;
         const auto y = client.y / scale() - topInset + static_cast<float>(offset_/scale());
+        onImage=imageAt(x,y);
         const auto at = hit(x,y);
         const auto* block = preview_->blockAt(at);
         if (selection().cpMin == selection().cpMax ||
             (block && block->kind == MarkdownBlock::Kind::table) || revealed_.cell) {
-            if (at < selection().cpMin || at > selection().cpMax) select(at,at);
+            if (!onImage && (at < selection().cpMin || at > selection().cpMax)) select(at,at);
             ensureLayout();
         }
     }
@@ -1316,7 +1330,7 @@ void EditorView::contextMenu(LPARAM position) {
     constexpr UINT sizeMenu=4080;
     constexpr unsigned widths[]{0,320,480,640,960};
     constexpr UINT property = 4099, insertTable = 4100, command = 4101;
-    if (editable && live_ && revealed_.cell) {
+    if (editable && live_ && revealed_.cell && !onImage) {
         const auto& table = *preview_->blockAt(revealed_.line);
         const auto add = [&](TableAction action, const wchar_t* label) {
             const auto flags = canEditTable(table,*revealed_.cell,action) ? 0 : MF_GRAYED;
@@ -1342,16 +1356,17 @@ void EditorView::contextMenu(LPARAM position) {
             command+static_cast<UINT>(TableAction::alignLeft)+static_cast<UINT>(table.columns[revealed_.cell->column]),
             MF_BYCOMMAND);
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-    } else if (editable && !selected) {
-        AppendMenuW(menu,MF_STRING,insertTable,L"Insert table");
-        AppendMenuW(menu,MF_STRING,property,L"Add property");
-        if (attachmentWidth_) {
+    } else if (editable && (onImage || !selected)) {
+        if (!onImage) {
+            AppendMenuW(menu,MF_STRING,insertTable,L"Insert table");
+            AppendMenuW(menu,MF_STRING,property,L"Add property");
+        } else if (attachmentWidth_) {
             auto sizes=CreatePopupMenu();
             auto selectedWidth=attachmentWidth_(std::nullopt);
             for (UINT i=0;i<std::size(widths);++i)
                 AppendMenuW(sizes,MF_STRING|(selectedWidth==widths[i]?MF_CHECKED:0),sizeMenu+i,
                     i?(std::to_wstring(widths[i])+L" px").c_str():L"Automatic");
-            AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(sizes),L"New image width");
+            AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(sizes),L"Default width for new images");
         }
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     }

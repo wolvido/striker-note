@@ -304,6 +304,11 @@ struct EditorLayoutTest {
         load(L"body\r![[sample.pdf#page=2]]\r![[sample.svg]]");
         check(preview.blocks().size()==2 && preview.blocks()[0].kind==MarkdownBlock::Kind::image &&
             preview.blocks()[1].kind==MarkdownBlock::Kind::image,"PDF and SVG blocks");
+        const auto top=view.lines_[2].top;
+        check(!view.imageAt(3,top+6),"No image menu for a placeholder");
+        surface.images_.images_.push_back(std::move(image));
+        check(view.imageAt(3,top+6) && !view.imageAt(3,top+1) && !view.imageAt(250,top+6) &&
+              !view.imageAt(3,10),"Image menu respects the rendered bounds");
     }
 
     void graphics() {

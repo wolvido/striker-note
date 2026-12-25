@@ -1206,8 +1206,7 @@ public:
         }
         if (!node && shortcut) return;
         auto path=node?node->path:root;
-        auto action=shortcut?shortcut:explorer::menu(window,screen,!node,!node || node->folder,
-            item && TreeView_GetItemState(tree,item,TVIS_EXPANDED));
+        auto action=shortcut?shortcut:explorer::menu(window,screen,!node,!node || node->folder);
         if (action) treeAction(action,path);
     }
 
@@ -1216,7 +1215,6 @@ public:
         if (!valid(path,root)) return update(L"Choose a visible item inside this vault.",true);
         const bool folder=fs::is_directory(path);
         if (action==explorer::open) return visit(path);
-        if (action==toggle) { if (auto item=hierarchy.find(path)) openSelected(item); return; }
         if (action==createNote) return newNote(path);
         if (action==search) return searchPanel.filter(L"path:\""+pathInVault(path,root).generic_wstring()+L"\" ");
         if (action>=copyAbsolute && action<=copyUri) {
@@ -1257,30 +1255,14 @@ public:
         finishRename();
         cancelLink();
         for (auto& doc:tabs()) if (withinPath(doc->path(),path) && !saveBeforeTransition(*doc)) return;
-        if (action==duplicate) {
+        if (action==duplicate && !folder) {
             for (int i=1;;++i) {
-                auto stem=folder?path.filename():path.stem();
-                target=path.parent_path()/(stem.wstring()+L" "+std::to_wstring(i)+(folder?L"":path.extension().wstring()));
-                if (fs::exists(target) || documents.find(target)) continue;
-                break;
+                target=path.parent_path()/(path.stem().wstring()+L" "+std::to_wstring(i)+path.extension().wstring());
+                if (!fs::exists(target) && !documents.find(target)) break;
             }
-            if (folder) {
-                if (!fs::create_directory(target)) return update(L"Destination already exists.",true);
-                for (fs::recursive_directory_iterator it(path),end;it!=end;++it) {
-                    const auto& entry=it->path();
-                    if (GetFileAttributesW(entry.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) {
-                        it.disable_recursion_pending();
-                        continue;
-                    }
-                    auto copyTo=target/entry.lexically_relative(path);
-                    if (it->is_directory()) {
-                        if (!fs::create_directory(copyTo)) return update(L"Duplicate stopped at an existing folder.",true);
-                    } else fs::copy_file(entry,copyTo);
-                }
-            }
-            else fs::copy_file(path,target);
+            fs::copy_file(path,target);
             catalog.refresh();
-            if (!folder) visit(target);
+            visit(target);
             return;
         }
         if (action==recycle) {
@@ -2924,7 +2906,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     pt={12,12};
                     ClientToScreen(app->vaultName,&pt);
                 }
-                auto action=explorer::menu(window,pt,true,true,false);
+                auto action=explorer::menu(window,pt,true,true);
                 if (action) app->treeAction(action,app->root);
                 return 0;
             }

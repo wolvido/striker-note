@@ -6,8 +6,8 @@
 
 namespace explorer {
 enum Action { open=1, createNote, createFolder, duplicate, move, renameItem, recycle, search,
-              copyAbsolute, copyRelative, copyLink, copyUri, reveal, external, toggle };
-int menu(HWND owner,POINT pt,bool root,bool folder,bool expanded);
+              copyAbsolute, copyRelative, copyLink, copyUri, reveal, external };
+int menu(HWND owner,POINT pt,bool root,bool folder);
 std::optional<std::wstring> prompt(HWND owner,std::wstring initial,bool folder,bool creating);
 bool copy(HWND owner,int action,const std::filesystem::path& file,const std::filesystem::path& vault);
 bool trash(HWND owner,const std::filesystem::path& file);

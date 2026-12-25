@@ -22,6 +22,7 @@ public:
               const std::filesystem::path& folder, const std::wstring& name,
               ImageSize size, D2D1_RECT_F area, IDWriteTextFormat* font, ID2D1Brush* brush);
     void finish();
+    ImageSize displayed(const std::wstring& name, ImageSize size, float width) const;
     float height(const std::wstring& name, ImageSize size, float width) const;
 private:
     friend struct EditorLayoutTest;
