@@ -10,6 +10,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -82,6 +83,8 @@ public:
     Selection saveSelection() const;
     void restoreSelection(Selection saved);
     bool composing() const { return composing_; }
+    using WidthPreference=std::function<unsigned(std::optional<unsigned>)>;
+    void attachmentWidth(WidthPreference pref) { attachmentWidth_=std::move(pref); }
     void imageLocation(std::filesystem::path root, std::filesystem::path folder) {
         root_ = std::move(root);
         folder_ = std::move(folder);
@@ -126,6 +129,7 @@ private:
         const MarkdownBlock* nested = nullptr;
         const EmbedRow* embedded = nullptr;
         std::shared_ptr<Graphic> graphic{};
+        long foldEnd=-1;
     };
     struct Cell {
         TextLayout layout;
@@ -194,6 +198,7 @@ private:
     void replace(std::wstring_view text, TextBuffer::Action action = TextBuffer::Action::single,
                  long caretAfter = -1);
     void erase(bool forward, bool word);
+    void insertAttachments(HANDLE files,HBITMAP bitmap);
     void paste();
     void updateRail();
     void pointer(LPARAM position, bool extend, bool word);
@@ -209,6 +214,7 @@ private:
     static constexpr float lineHeight = 24.0f;
     static constexpr float topInset = 7.0f;
     static constexpr float bottomInset = 12.0f;
+    WidthPreference attachmentWidth_;
     std::filesystem::path root_, folder_;
     EditorSurface* surface_{};
     HWND window_{};
@@ -242,6 +248,11 @@ private:
     bool needsSelection_ = false;
     std::size_t nextPending_ = 0;
     bool live_ = false;
+    std::map<long,long> folded_;
+    void projectFolds();
+    bool foldAt(float x,float y);
+    std::optional<long> linkHit(float x,float y);
+    std::optional<long> clickedLink_;
     bool dragging_ = false;
     bool caretOn_ = true;
 };

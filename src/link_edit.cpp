@@ -42,7 +42,7 @@ bool matches(std::wstring_view value, std::wstring_view query, bool prefix) {
 std::optional<long> linkStart(std::wstring_view text, long caret, const MarkdownPreview& preview) {
     if (caret < 2 || static_cast<std::size_t>(caret) > text.size()) return {};
     auto i = caret;
-    while (i && caret-i <= 260 && std::wstring_view(L"[]#|\r\n").find(text[i-1]) == text.npos) --i;
+    while (i && caret-i <= 260 && std::wstring_view(L"[]|\r\n").find(text[i-1]) == text.npos) --i;
     if (i < 2 || text.substr(i-2,2) != L"[[") return {};
     auto slash = i-2;
     while (slash && text[slash-1] == L'\\') --slash;
@@ -59,6 +59,41 @@ std::optional<long> linkStart(std::wstring_view text, long caret, const Markdown
              (span.style == MarkdownPreview::Style::marker && line.start+span.start < i-2))) return {};
     }
     return i-2;
+}
+
+std::vector<LinkSuggestion> suggestAnchors(const MarkdownPreview& preview,std::wstring_view text,
+                                                std::wstring_view query) {
+    std::vector<LinkSuggestion> result;
+    auto split=query.find(L'#');
+    if (split==query.npos) return result;
+    std::wstring prefix(query.substr(0,split+1));
+    auto filter=query.substr(split+1);
+    bool blocks=filter.starts_with(L"^");
+    if (blocks) filter.remove_prefix(1);
+    const auto& lines=preview.lines();
+    for (size_t i=0;i<lines.size() && result.size()<7;++i) {
+        const auto& line=lines[i];
+        auto raw=text.substr(line.start,line.end-line.start);
+        if (line.fence!=MarkdownPreview::Line::Fence::none) continue;
+        std::wstring_view anchor;
+        if (blocks) {
+            if (!line.blockAvailable) continue;
+            auto last=raw.find_last_not_of(L" \t");
+            if (last==raw.npos) continue;
+            raw=raw.substr(0,last+1);
+            auto pos=raw.rfind(L'^');
+            if (pos==raw.npos || pos==last || (pos && !iswspace(raw[pos-1]))) continue;
+            anchor=raw.substr(pos);
+            if (!std::ranges::all_of(anchor.substr(1),[](auto c){return iswalnum(c)||c==L'-';})) continue;
+        } else {
+            if (!MarkdownPreview::headingLevel(lines,i)) continue;
+            anchor=raw.substr(line.headingStart,line.headingEnd-line.headingStart);
+            if (anchor.empty() || anchor.find_first_of(L"[]|")!=anchor.npos) continue;
+        }
+        auto label=blocks?raw:anchor;
+        if (matches(label,filter,false)) result.push_back({std::wstring(label),prefix+std::wstring(anchor)});
+    }
+    return result;
 }
 
 std::vector<LinkSuggestion> suggestLinks(const VaultSnapshot& vault, const fs::path& source,

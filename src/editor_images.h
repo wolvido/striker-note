@@ -24,12 +24,15 @@ public:
     void finish();
     float height(const std::wstring& name, ImageSize size, float width) const;
 private:
+    friend struct EditorLayoutTest;
     struct Image {
         std::wstring name;
         UINT width{}, height{};
         bool visible = false;
         std::vector<BYTE> pixels;
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        void svg(const std::filesystem::path& file);
+        void pdf(const std::filesystem::path& file, UINT page);
         void decode(const std::filesystem::path& root, const std::filesystem::path& folder);
     };
     std::vector<Image> images_;

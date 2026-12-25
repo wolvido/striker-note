@@ -33,7 +33,10 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 - Unordered lists, blockquotes, and tag-only lines render as bullets, inset quotes, and tag chips in Live Preview. Click them to edit their Markdown.
 - Put `___`, `***`, or `---` on a line to draw a divider in Live Preview. Leave a blank line before `---` when it follows a paragraph, because dashes directly below text may make a heading.
 - Set an image width with `![[photo.png|300]]` or specify both dimensions with `![alt|300x200](photo.png)`. The preview fits images within the available width and a maximum height of 520 pixels.
-- **Ctrl+click** a wikilink or local Markdown link, or put the caret on it and press **Ctrl+Enter**. Try `[Read more](My%20Note.md#Details)` or `[[My Note#^example]]` for a paragraph ending in `^example`. Use **Alt+Left** to return to the previous note and caret position.
+- Click the chevron to the left of a heading or parent list item in Live Preview to collapse or expand it. Nested folds keep their state while the parent is closed. Fold state stays in the open tab.
+- Drop local images or PDFs into the editor, or paste files or a screenshot with **Ctrl+V**. Files already in the vault are linked in place. Other files are copied into the vault, using the attachment folder configured in Obsidian when present. Right-click in the editor and choose **New image width** to set the default for future insertions.
+- Use `![[drawing.svg]]` for a static SVG preview. Use `![[book.pdf]]` for page one or `![[book.pdf#page=3]]` for page three. These are single-page previews. The local attachment limit is 64 MiB.
+- Click a rendered wikilink, local note link or HTTP(S) link to open it. Click the very edge of the label to edit. **Ctrl+click** and **Ctrl+Enter** also follow links. Try `[Read more](My%20Note.md#Details)` or `[[My Note#^example]]` for a paragraph ending in `^example`. Use **Alt+Left** and **Alt+Right** or the mouse Back and Forward buttons to revisit notes with their caret and scroll positions.
 - You can also pass a vault folder or a Markdown file to `StrikerNote.exe` as its first argument.
 
 The open note reloads when a disk edit is detected and the editor is clean. Saving compares the disk contents against the version originally opened. If they differ, the editor keeps your unsaved text and reports the conflict. Edit the same note in one app at a time because this check does not coordinate simultaneous writes across applications.
@@ -42,7 +45,7 @@ The sidebar, search and wikilinks use one catalog of Markdown files. Striker wat
 
 Search builds a local SQLite index in `%LOCALAPPDATA%\Striker Note\Search` on first use of a vault. The cache contains **unencrypted copies of saved note text**, headings and paths. Unsaved drafts are searched in memory. On later launches Striker checks names, modification times and sizes and reindexes changes in the background. Edits that preserve both size and modification time can go undetected. To clear all search data or force a rebuild, close Striker and remove that Search folder. The original Markdown files stay in the vault. If local storage is unavailable, search runs without a persistent index.
 
-Type `[[` to suggest notes from the current vault. Type part of a title or folder path, then use **↑** and **↓** to choose a note. Press **Enter** or **Tab** to insert it, click a suggestion, or press **Esc** to dismiss. The menu shows up to seven paths. Suggestions complete note names only.
+Type `[[` to suggest notes from the current vault. Type part of a title or folder path, then use **↑** and **↓** to choose a note. Press **Enter** or **Tab** to insert it, click a suggestion, or press **Esc** to dismiss. The menu shows up to seven matches. Type `[[Note#` to complete a heading or `[[Note#^` for existing block IDs. Omit the note name to search the current note.
 
 Wikilinks support display aliases, folder paths, and headings, including a heading in the current note. A bare filename checks the current note’s folder first. Use a folder path if multiple notes elsewhere share the name. Lookup runs on demand in the background. Missing links leave the current note open.
 
@@ -73,7 +76,7 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
 CTest runs the parser, sidebar, document and vault checks along with Windows interaction tests. The latter use a separate desktop, temporary vaults and isolated app instances. They leave your preferences and open notes alone.
 
-LLVM-MinGW also works with Ninja. Select its `clang++.exe` as `CMAKE_CXX_COMPILER` and `llvm-windres.exe` as `CMAKE_RC_COMPILER`.
+Use MSVC with a modern Windows SDK and C++/WinRT for releases. The alternate LLVM-MinGW build supports SVG but lacks Windows PDF previews and uses the vault root for new attachments. Select its `clang++.exe` as `CMAKE_CXX_COMPILER` and `llvm-windres.exe` as `CMAKE_RC_COMPILER`.
 
 ## Release
 
@@ -83,6 +86,6 @@ Build releases locally on Windows with PowerShell 7 and Inno Setup 6. From the r
 .\installer\Release.ps1 -Build build
 ```
 
-For an existing LLVM-MinGW build in `build/cmake`, omit `-Build`. Use `-Compiler` to specify a custom path to ISCC.exe.
+The default release directory is `build/native`. Pass `-Build` for a different configured directory. Use `-Compiler` to specify a custom path to ISCC.exe.
 
 To publish, set the version in `CMakeLists.txt`, commit the changes and push the matching `vMAJOR.MINOR.PATCH` tag. Run the same command with `-Publish`. It uses Git's GitHub credentials to upload both files to a draft GitHub Release and checks their hashes before making it public. Pushing a tag alone does not publish an update.

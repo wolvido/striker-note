@@ -348,6 +348,33 @@ class Workspace(unittest.TestCase):
         self.assertEqual(text(self.editor()),"![[B#Part]]\rTail")
         self.assertEqual(self.a.read_bytes(),b"![[B#Part]]\nTail")
 
+    def test_anchor_completion(self):
+        self.b.write_bytes(b"# Planning\nFirst step ^todo")
+        self.two_tabs()
+        editor=self.editor()
+        menu=user.GetDlgItem(self.main,150)
+        for fragment, expected in [("[[B#Pl", "[[B#Planning]]"), ("[[B#^to", "[[B#^todo]]")]:
+            send(editor,177,0,-1)
+            for ch in fragment:
+                send(editor,258,ord(ch),1)
+            wait_for("anchor choices",lambda:visible(menu))
+            user.PostMessageW(editor,256,9,1)
+            wait_for("anchor insertion",lambda:text(editor)==expected)
+
+    def test_direct_link(self):
+        self.a.write_bytes(b"intro\n[[B|Destination]]")
+        self.launch()
+        editor=self.editor()
+        dpi=user.GetDpiForWindow(editor)
+        point=((43*dpi//96)<<16) | (64*dpi//96)
+        send(editor,0x201,1,point)
+        send(editor,0x202,0,point)
+        wait_for("follow link click",lambda:text(self.title)=="B")
+        self.command(104)
+        self.assertEqual(text(self.title),"A")
+        self.command(153)
+        self.assertEqual(text(self.title),"B")
+
     def test_link_suggestions(self):
         self.two_tabs()
         editor = self.editor()
@@ -525,6 +552,10 @@ class Workspace(unittest.TestCase):
         wait_for("link", lambda: text(self.title) == "B")
         self.command(122)
         self.assertFalse(visible(self.title))
+        self.command(104)
+        self.assertEqual(text(self.title), "A")
+        self.command(153)
+        self.assertEqual(text(self.title), "B")
         self.command(104)
         self.assertEqual(text(self.title), "A")
         send(self.editor(), 258, ord("!"), 1)

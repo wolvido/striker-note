@@ -10,11 +10,19 @@ using Microsoft::WRL::ComPtr;
 void EditorImages::Image::decode(const fs::path& root, const fs::path& folder) {
     if (folder.empty() || name.empty() || name.find(L':') != name.npos ||
         name.find(L'\0') != name.npos || fs::path(name).has_root_path()) return;
+    auto local=name;
+    UINT page=1;
+    if (auto pos=name.rfind(L"#page=");pos!=name.npos && pos>=4 && !_wcsnicmp(name.c_str()+pos-4,L".pdf",4)) {
+        auto n=name.substr(pos+6);
+        if (n.empty() || n.size()>7 || n.find_first_not_of(L"0123456789")!=n.npos) return;
+        page=std::stoul(n);
+        local.resize(pos);
+    }
     const auto boundary = root.empty() ? folder : root;
     std::error_code ec;
     fs::path file;
     for (const auto& base : {folder, boundary}) {
-        const auto candidate = (base / name).lexically_normal();
+        const auto candidate = (base / local).lexically_normal();
         if (pathInVault(candidate, boundary).empty()) continue;
         const auto resolved = fs::canonical(candidate, ec);
         if (ec || pathInVault(resolved, boundary).empty() || !fs::is_regular_file(resolved, ec)) continue;
@@ -22,6 +30,8 @@ void EditorImages::Image::decode(const fs::path& root, const fs::path& folder) {
         break;
     }
     if (file.empty() || fs::file_size(file, ec) > 64 * 1024 * 1024 || ec) return;
+    if (!_wcsicmp(file.extension().c_str(),L".pdf")) return pdf(file,page);
+    if (!_wcsicmp(file.extension().c_str(),L".svg")) return svg(file);
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;

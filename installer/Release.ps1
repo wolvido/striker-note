@@ -1,6 +1,6 @@
 # Run from the repository root in PowerShell 7.
 param(
-    [string]$Build = 'build/cmake',
+    [string]$Build = 'build/native',
     [string]$Compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     [switch]$Publish
 )

@@ -47,7 +47,7 @@ constexpr wchar_t settingsKey[] = L"Software\\Striker Note";
 constexpr UINT openVaultId = 101;
 constexpr UINT saveId = 102;
 constexpr UINT previewId = 103;
-constexpr UINT backId = 104;
+constexpr UINT backId = 104, forwardId=153;
 constexpr UINT followLinkId = 105;
 constexpr UINT themeId = 106;
 constexpr UINT closeTabId = 107;
@@ -117,7 +117,7 @@ constexpr Command defaultCommands[]{
     {saveId, L"Save note", 'S'}, {closeTabId, L"Close tab", 'W'},
     {nextTabId, L"Next tab", VK_TAB}, {prevTabId, L"Previous tab", VK_TAB, FCONTROL | FSHIFT},
     {followLinkId, L"Follow link", VK_RETURN}, {backId, L"Go back", VK_LEFT, FALT},
-    {paletteId, L"Command palette", 'P'}
+    {paletteId, L"Command palette", 'P'}, {forwardId,L"Go forward",VK_RIGHT,FALT}
 };
 constexpr UINT appIconId = 201;
 constexpr UINT_PTR refreshTimer = 1;
@@ -135,7 +135,7 @@ constexpr UINT directoryMessage = WM_APP + 8;
 constexpr UINT savedMessage = WM_APP + 9;
 constexpr UINT renameMessage = WM_APP + 10;
 constexpr UINT suggestMessage = WM_APP + 11;
-constexpr UINT embedsMessage = WM_APP + 12;
+constexpr UINT embedsMessage = WM_APP + 12, anchorsMessage=WM_APP+13;
 constexpr ULONG_PTR openPathRequest = 1;
 constexpr DWORD launchPathLimit = 32768;
 
@@ -484,6 +484,11 @@ public:
     int highlighted = 0, matchHeight = 0;
     long linkFrom = 0, linkCaret = 0;
     bool suggestionQueued = false;
+    std::future<std::vector<LinkSuggestion>> anchorJob;
+    NoteRef anchorHost;
+    TextBuffer::Snapshot anchorSource;
+    long anchorFrom=0,anchorCaret=0;
+    bool retryAnchors=false;
     unsigned tagGeneration = 0;
     bool completingTag = false;
     bool insertingTag = false;
@@ -640,6 +645,10 @@ public:
 
     void bindEditor(Document& doc) {
         doc.view.imageLocation(root, doc.path().parent_path());
+        doc.view.attachmentWidth([](std::optional<unsigned> value) {
+            if (value) setSetting(L"ImageWidth",std::to_wstring(*value));
+            return static_cast<unsigned>(std::clamp(_wtoi(getSetting(L"ImageWidth").c_str()),0,4096));
+        });
         doc.view.bind(doc.preview,
             [this, &doc](WPARAM input) { return current() == &doc && scrollWheel(input); },
             [this, &doc] { if (current() == &doc) stopWheel(); },
@@ -1852,6 +1861,46 @@ public:
         if (selection.anchor != caret || caret < 1) return hideMatches();
         const auto begin = std::max(0L, caret-262);
         const auto prefix = std::wstring_view(*raw).substr(begin,caret-begin);
+        const auto wiki=prefix.rfind(L"[[");
+        if (wiki!=prefix.npos && prefix.find_first_of(L"]|\r",wiki+2)==prefix.npos &&
+            prefix.find(L'#',wiki+2)!=prefix.npos) {
+            view.ensureLayout();
+            if (!livePreview) current()->preview.updateSnapshot(raw);
+            auto start=linkStart(*raw,caret,current()->preview);
+            hideMatches();
+            if (!start) return;
+            if (anchorJob.valid()) { retryAnchors=true; return; }
+            auto query=raw->substr(*start+2,caret-*start-2);
+            auto name=query.substr(0,query.find(L'#'));
+            if (name.empty()) {
+                presentMatches(suggestAnchors(current()->preview,*raw,query),*start,caret,false);
+                return;
+            }
+            anchorHost=current()->reference();
+            anchorSource=raw;
+            anchorFrom=*start;
+            anchorCaret=caret;
+            EmbedDrafts drafts;
+            for (auto& tab:tabs()) if (tab->dirty()) drafts.emplace(tab->path(),tab->view.content());
+            anchorJob=std::async(std::launch::async,[hwnd=window,vault=snapshot,path=note(),name,query,drafts=std::move(drafts)] {
+                std::vector<LinkSuggestion> items;
+                try {
+                    auto target=resolveExistingNote(*vault,path,{name,{}});
+                    if (target.status==LinkStatus::found) {
+                        TextBuffer buffer;
+                        auto it=drafts.find(target.file);
+                        if (it==drafts.end()) buffer.load(decode(readBytes(target.file)));
+                        auto text=it==drafts.end()?buffer.snapshot():it->second;
+                        MarkdownPreview preview(false);
+                        preview.updateSnapshot(text);
+                        items=suggestAnchors(preview,*text,query);
+                    }
+                } catch (const std::exception&) {}
+                PostMessageW(hwnd,anchorsMessage,0,0);
+                return items;
+            });
+            return;
+        }
         if (prefix.find(L'#')!=prefix.npos) {
             view.ensureLayout();
             if (!livePreview) current()->preview.updateSnapshot(raw);
@@ -1874,6 +1923,15 @@ public:
         if (!from) return hideMatches();
         auto items = suggestLinks(*snapshot,note(),std::wstring_view(*raw).substr(*from+2,caret-*from-2));
         presentMatches(std::move(items),*from,caret,false);
+    }
+
+    void finishAnchors() {
+        auto items=anchorJob.get();
+        auto source=std::move(anchorSource);
+        if (std::exchange(retryAnchors,false)) return showMatches();
+        if (current() && current()->reference()==anchorHost && current()->view.content()==source &&
+            GetFocus()==editorView() && current()->view.saveSelection().caret==anchorCaret)
+            presentMatches(std::move(items),anchorFrom,anchorCaret,false);
     }
 
     void presentMatches(std::vector<LinkSuggestion> items, long from, long caret, bool tag) {
@@ -2217,13 +2275,14 @@ public:
         links.cancel();
     }
 
-    void goBack() {
+    void navigateHistory(bool forward) {
         cancelLink();
-        const auto previous = documents.previous();
+        auto from=location();
+        const auto previous = documents.previous(forward);
         if (!previous) return;
         leaveSettings();
         if ((!current() || previous->file != current()->reference()) && !openNote(*previous->file)) return;
-        documents.backCompleted();
+        documents.navigated(std::move(from),forward);
         current()->view.restoreSelection(previous->selection);
         SendMessageW(editorView(), EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&previous->scroll));
         SetFocus(editorView());
@@ -2248,7 +2307,23 @@ public:
                 return true;
             }
             auto target = current()->preview.noteLinkAt(raw, position);
-            if (!target) return false;
+            if (!target) {
+                const auto& lines=current()->preview.lines();
+                auto row=std::ranges::upper_bound(lines,position,{},&MarkdownPreview::Line::start);
+                if (row==lines.begin()) return false;
+                --row;
+                for (auto [a,b]:row->links) {
+                    if (position<row->start+a || position>=row->start+b) continue;
+                    auto link=std::wstring_view(raw).substr(row->start+a,b-a);
+                    if (link.starts_with(L"[[")) continue;
+                    std::wstring url(MarkdownPreview::destination(link));
+                    if (!url.starts_with(L"https://") && !url.starts_with(L"http://")) continue;
+                    if (reinterpret_cast<INT_PTR>(ShellExecuteW(window,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
+                        update(L"Could not open this web link.",true);
+                    return true;
+                }
+                return false;
+            }
             if (target->file.empty()) {
                 visit(note(), target->heading);
             } else {
@@ -2682,6 +2757,14 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                                       MulDiv(400, GetDpiForWindow(window), 96)};
             return 0;
         }
+        case WM_APPCOMMAND: {
+            auto key=GET_APPCOMMAND_LPARAM(lParam);
+            if (key==APPCOMMAND_BROWSER_BACKWARD || key==APPCOMMAND_BROWSER_FORWARD) {
+                app->navigateHistory(key==APPCOMMAND_BROWSER_FORWARD);
+                return TRUE;
+            }
+            return DefWindowProcW(window,message,wParam,lParam);
+        }
         case WM_COMMAND:
             if (LOWORD(wParam) == hotkeysPageId || LOWORD(wParam) == updatesPageId) {
                 app->hotkeys = LOWORD(wParam) == hotkeysPageId;
@@ -2727,7 +2810,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 }
             }
             else if (LOWORD(wParam) == previewId && !app->settingsSelected()) app->togglePreview();
-            else if (LOWORD(wParam) == backId) app->goBack();
+            else if (LOWORD(wParam)==backId || LOWORD(wParam)==forwardId) app->navigateHistory(LOWORD(wParam)==forwardId);
             else if (LOWORD(wParam) == followLinkId && !app->settingsSelected()) app->followAtCaret();
             else if (LOWORD(wParam) == themeId) app->toggleTheme();
             else if (LOWORD(wParam) == settingsId) app->showSettings();
@@ -2779,6 +2862,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case directoryMessage:
             app->acceptCatalog();
             return 0;
+        case anchorsMessage: if (app->anchorJob.valid()) app->finishAnchors(); return 0;
         case suggestMessage: app->showMatches(); return 0;
         case embedsMessage: app->finishEmbeds(); return 0;
         case renameMessage: app->finishRename(); return 0;
@@ -2913,6 +2997,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     MSG message{};
     const auto dispatch = [&] {
+        if (message.message==WM_XBUTTONUP && (message.hwnd==window || IsChild(window,message.hwnd))) {
+            app.navigateHistory(GET_XBUTTON_WPARAM(message.wParam)==XBUTTON2);
+            return;
+        }
         if (!app.searchKeys(message) && !(app.current() && app.current()->view.shortcut(message)) &&
             !TranslateAcceleratorW(window, app.accelerator, &message) &&
             !(message.message == WM_KEYDOWN && message.wParam == VK_TAB &&

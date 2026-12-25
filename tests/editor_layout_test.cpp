@@ -1,4 +1,9 @@
 #include "editor_view.h"
+#include "link_edit.h"
+#include <shellapi.h>
+#include <shlobj.h>
+#include <sstream>
+#include <iomanip>
 
 #include <cmath>
 #include <chrono>
@@ -204,6 +209,101 @@ struct EditorLayoutTest {
         check(view.snapshot() == L"[one]()\rtwo" && view.saveSelection().caret == 6, "Insert link");
         SendMessageW(view.window(), WM_UNDO, 0, 0);
         check(view.snapshot() == L"one\rtwo", "Undo link");
+    }
+
+    void navigationFeatures() {
+        view.setLivePreview(true);
+        const std::wstring raw=L"# Alpha\r- Root\r  - Child\r    - Leaf\r- Next\r## Detail\rText ^memo\r# Omega\rEnd";
+        load(raw);
+        check(suggestAnchors(preview,raw,L"N#Det").at(0).target==L"N#Detail","Heading suggestions");
+        check(suggestAnchors(preview,raw,L"#^mem").at(0).target==L"#^memo","Block suggestions");
+        auto toggle=[&](size_t i){
+            check(view.foldAt(-12,view.lines_[i].top+5),"Toggle fold");
+            view.ensureLayout();
+        };
+        toggle(2);
+        check(view.lines_.size()==8,"Fold child");
+        toggle(1);
+        check(view.lines_.size()==7,"Fold parent");
+        toggle(0);
+        check(view.lines_.size()==3,"Fold heading");
+        toggle(0); toggle(1);
+        check(view.lines_.size()==8,"Preserve inner fold");
+        long at=static_cast<long>(raw.find(L"Leaf"));
+        view.restoreSelection({at,at});
+        view.ensureLayout();
+        check(view.lines_.size()==9 && view.snapshot()==raw,"Reveal search destination");
+        load(L"intro\r[[Example|test link]]");
+        auto y=view.lines_[1].top+10;
+        check(view.linkHit(12,y).has_value() && !view.linkHit(.1f,y) && !view.linkHit(240,y),"Link edge and body");
+    }
+
+    void media() {
+        namespace fs=std::filesystem;
+        auto dir=fs::temp_directory_path()/(L"striker-media-"+std::to_wstring(GetCurrentProcessId()));
+        check(fs::create_directory(dir),"Media vault");
+        struct Cleanup {
+            fs::path dir;
+            ~Cleanup(){ std::error_code ec; fs::remove_all(dir,ec); }
+        } cleanup{dir};
+        fs::create_directory(dir/L".obsidian");
+        std::ofstream(dir/L".obsidian"/L"app.json")<<R"({"attachmentFolderPath":"assets"})";
+        std::ofstream(dir/L"sample.svg")<<R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40"><rect width="80" height="40" fill="red"/></svg>)";
+        EditorImages::Image image;
+        image.name=L"sample.svg";
+        image.decode(dir,dir);
+        check(image.width && image.width==image.height*2 && image.pixels[2]>200,"Decode SVG");
+#ifdef _MSC_VER
+        std::ostringstream out;
+        out<<"%PDF-1.4\n";
+        std::vector<std::streamoff> offsets;
+        for (auto obj:{"<</Type /Catalog /Pages 2 0 R>>","<</Type /Pages /Count 2 /Kids [3 0 R 4 0 R]>>",
+            "<</Type /Page /Parent 2 0 R /Resources <<>> /MediaBox [0 0 80 120]>>",
+            "<</Type /Page /Parent 2 0 R /Resources <<>> /MediaBox [0 0 120 80]>>"}) {
+            offsets.push_back(out.tellp());
+            out<<offsets.size()<<" 0 obj\n"<<obj<<"\nendobj\n";
+        }
+        auto cross=out.tellp();
+        out<<"xref\n0 5\n0000000000 65535 f \n";
+        for (auto offset:offsets) out<<std::setw(10)<<std::setfill('0')<<offset<<" 00000 n \n";
+        out<<"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n"<<cross<<"\n%%EOF\n";
+        std::ofstream(dir/L"sample.pdf",std::ios::binary)<<out.str();
+        EditorImages::Image sheet;
+        sheet.name=L"sample.pdf#page=2";
+        sheet.decode(dir,dir);
+        check(sheet.width>sheet.height && sheet.height>0,"Render second PDF page");
+#endif
+        view.setLivePreview(true);
+        view.imageLocation(dir,dir);
+        view.edited_=[] {};
+        load(L"");
+        auto bmp=CreateBitmap(24,24,1,32,nullptr);
+        view.insertAttachments(nullptr,bmp);
+        DeleteObject(bmp);
+        check(view.snapshot().starts_with(L"![[") && view.snapshot().ends_with(L".png]]\r"),"Paste bitmap");
+#ifdef _MSC_VER
+        check(!fs::is_empty(dir/L"assets"),"Use existing attachment setting");
+        auto vault=dir/L"vault";
+        fs::create_directory(vault);
+        std::ofstream(vault/L"sample.svg")<<"existing";
+        view.imageLocation(vault,vault);
+        view.attachmentWidth([](auto){return 320u;});
+        load(L"");
+        std::wstring files=(dir/L"sample.svg").wstring()+L'\0'+(dir/L"sample.pdf").wstring()+L'\0'+(vault/L"sample.svg").wstring()+L'\0';
+        auto memory=GlobalAlloc(GHND,sizeof(DROPFILES)+(files.size()+1)*sizeof(wchar_t));
+        auto drop=static_cast<DROPFILES*>(GlobalLock(memory));
+        drop->pFiles=sizeof(DROPFILES);
+        drop->fWide=TRUE;
+        memcpy(drop+1,files.c_str(),(files.size()+1)*sizeof(wchar_t));
+        GlobalUnlock(memory);
+        view.insertAttachments(memory,nullptr);
+        GlobalFree(memory);
+        check(view.snapshot()==L"![[sample 1.svg|320]]\r![[sample.pdf]]\r![[sample.svg|320]]\r" &&
+            fs::file_size(vault/L"sample.svg")==8,"Multi-file import, collision and reuse");
+#endif
+        load(L"body\r![[sample.pdf#page=2]]\r![[sample.svg]]");
+        check(preview.blocks().size()==2 && preview.blocks()[0].kind==MarkdownBlock::Kind::image &&
+            preview.blocks()[1].kind==MarkdownBlock::Kind::image,"PDF and SVG blocks");
     }
 
     void graphics() {
@@ -496,6 +596,10 @@ int main(int argc, char** argv) try {
     EditorLayoutTest{}.markupEdits();
     EditorLayoutTest{}.nestedBlocks();
     EditorLayoutTest{}.tableKeys();
+    EditorLayoutTest{}.navigationFeatures();
+    CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    EditorLayoutTest{}.media();
+    CoUninitialize();
     EditorLayoutTest{}.graphics();
     EditorLayoutTest{}.noteEmbeds();
     EditorLayoutTest{}.blockEdits();

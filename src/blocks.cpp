@@ -101,7 +101,7 @@ std::wstring imageName(std::wstring_view line, ImageSize& size) {
     std::wstring ext(path.substr(dot));
     for (auto& c : ext) c = static_cast<wchar_t>(std::towlower(c));
     if (ext != L".png" && ext != L".jpg" && ext != L".jpeg" && ext != L".gif" &&
-        ext != L".bmp" && ext != L".webp") return {};
+        ext != L".bmp" && ext != L".webp" && ext != L".svg" && ext != L".pdf" && !ext.starts_with(L".pdf#page=")) return {};
     return line.starts_with(L"![[") ? std::wstring(path) : decodeMarkdownPath(path);
 }
 

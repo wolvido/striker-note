@@ -904,7 +904,11 @@ MarkdownPreview::Reveal MarkdownPreview::reveal(CHARRANGE selection) const {
         if (selection.cpMin == block->start && selection.cpMax == block->start) return result;
     }
     const auto line = activeLine(lines_, selection.cpMin, selection.cpMax);
-    if (line != std::wstring::npos && !lines_[line].spans.empty()) result.line = lines_[line].start;
+    if (line != std::wstring::npos && !lines_[line].spans.empty()) {
+        const auto& row=lines_[line];
+        if (selection.cpMin!=selection.cpMax || row.links.empty() ||
+            (selection.cpMin!=row.start && selection.cpMin!=row.end)) result.line=row.start;
+    }
     const auto first = std::ranges::lower_bound(blocks_, selection.cpMin, {},
         [](const MarkdownBlock& block) { return block.end - (block.lastText != block.end ? 1 : 0); });
     if (first == blocks_.end() || first->start > selection.cpMax) return result;

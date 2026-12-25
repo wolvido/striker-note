@@ -38,6 +38,8 @@ struct LinkSuggestion {
     std::wstring label, target;
 };
 
+std::vector<LinkSuggestion> suggestAnchors(const MarkdownPreview& preview,std::wstring_view text,
+    std::wstring_view query);
 std::vector<LinkSuggestion> suggestLinks(const VaultSnapshot& vault,
     const std::filesystem::path& source, std::wstring_view query);
 std::optional<long> linkStart(std::wstring_view text, long caret, const MarkdownPreview& preview);

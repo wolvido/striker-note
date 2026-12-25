@@ -57,10 +57,10 @@ public:
     std::wstring rename(Document& doc, const std::wstring& title);
 
     void remember(const Location& from, bool jumped = false);
-    std::optional<Location> previous() const;
-    void backCompleted() { history_.pop_back(); }
+    std::optional<Location> previous(bool forward=false) const;
+    void navigated(Location from,bool forward);
 private:
-    std::deque<Location> history_;
+    std::deque<Location> history_,future_;
     enum class Settings { closed, background, active };
     Settings settings_ = Settings::closed;
     Document* current_{};

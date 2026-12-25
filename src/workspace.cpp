@@ -46,7 +46,7 @@ Document* Workspace::add(std::unique_ptr<Document> doc) {
     if (doc->path().empty()) return tabs_.emplace_back(std::move(doc)).get();
     if (auto* open = find(doc->path())) return open;
     // A reopened note becomes the target of older Back locations.
-    for (auto& location : history_)
+    for (auto* stack : {&history_,&future_}) for (auto& location : *stack)
         if (samePath(*location.file, doc->path())) location.file = doc->reference();
     if (blankSelected()) {
         const auto slot = std::ranges::find_if(tabs_, [&](const auto& tab) { return tab.get() == current_; });
@@ -70,13 +70,20 @@ void Workspace::select(Document* target, bool focusNote) {
 void Workspace::remember(const Location& from, bool jumped) {
     constexpr std::size_t limit = 256;
     if (!from.file || !current() || (!jumped && from.file == current_->reference())) return;
+    future_.clear();
     history_.push_back(from);
     if (history_.size() > limit) history_.pop_front();
 }
 
-std::optional<Location> Workspace::previous() const {
-    if (history_.empty()) return std::nullopt;
-    return history_.back();
+std::optional<Location> Workspace::previous(bool forward) const {
+    const auto& stack=forward?future_:history_;
+    if (stack.empty()) return std::nullopt;
+    return stack.back();
+}
+
+void Workspace::navigated(Location from,bool forward) {
+    (forward?future_:history_).pop_back();
+    if (from.file && !from.file->empty()) (forward?history_:future_).push_back(std::move(from));
 }
 
 void Workspace::remove(std::size_t index) {
@@ -88,6 +95,7 @@ void Workspace::reset() {
     leaveSettings();
     recent_.clear();
     history_.clear();
+    future_.clear();
     tabs_.clear();
 }
 

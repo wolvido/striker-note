@@ -291,6 +291,65 @@ void EditorView::rebuildPreview(const std::vector<Line>& previous, std::wstring_
     }
 }
 
+void EditorView::projectFolds() {
+    const auto& rows=preview_->lines();
+    std::vector<long> ends(rows.size(),-1);
+    struct Parent { size_t index,level; };
+    std::vector<Parent> headings,lists;
+    auto close=[&](auto& stack,size_t level,size_t past) {
+        while(!stack.empty() && stack.back().level>=level) {
+            auto i=stack.back().index;
+            stack.pop_back();
+            if (past>i+1) ends[i]=past<rows.size()?rows[past].start:static_cast<long>(text_.size()+1);
+        }
+    };
+    for (size_t i=0;i<rows.size();++i) {
+        const auto& r=rows[i];
+        auto raw=std::wstring_view(text_).substr(r.start,r.end-r.start);
+        auto level=MarkdownPreview::headingLevel(rows,i);
+        if (level) {
+            close(headings,level,i);
+            headings.push_back({i,static_cast<size_t>(level)});
+        }
+        auto item=r.blockAvailable ? listPrefix(raw) : std::nullopt;
+        if (!item) { close(lists,0,i); continue; }
+        size_t indent=0;
+        for (auto c:raw.substr(0,item->indent)) indent+=c==L'\t'?4:1;
+        close(lists,indent,i);
+        lists.push_back({i,indent});
+    }
+    close(lists,0,rows.size());
+    close(headings,0,rows.size());
+    size_t i=0;
+    long hiddenUntil=-1;
+    std::map<long,long> retained;
+    for (size_t j=0;j<rows.size();++j)
+        if (ends[j]>=0 && folded_.contains(rows[j].start)) retained.emplace(rows[j].start,ends[j]);
+    folded_.swap(retained);
+    std::erase_if(lines_,[&](Line& line) {
+        if (line.start<hiddenUntil) return true;
+        while(i<rows.size() && rows[i].start<line.start) ++i;
+        if (i<rows.size() && rows[i].start==line.start && ends[i]>=0) {
+            line.foldEnd=ends[i];
+            if (folded_.contains(line.start)) hiddenUntil=line.foldEnd;
+        }
+        return false;
+    });
+}
+
+bool EditorView::foldAt(float x,float y) {
+    if (!live_ || x>=0 || x< -27 || lines_.empty() || y<0 || y>=lines_.back().bottom) return false;
+    auto& line=lines_[lineAt(y)];
+    if (line.foldEnd<0) return false;
+    if (!folded_.erase(line.start)) {
+        folded_[line.start]=line.foldEnd;
+        if (selection().cpMax>line.end && selection().cpMin<line.foldEnd) select(line.end,line.end);
+    }
+    needsLayout_=true;
+    InvalidateRect(window_,nullptr,FALSE);
+    return true;
+}
+
 void EditorView::describeParagraph(Line& row, std::size_t index) const {
     const auto& parsed = preview_->lines()[index];
     if (parsed.spans.empty()) return;

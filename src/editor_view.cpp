@@ -7,6 +7,7 @@
 
 #include <windowsx.h>
 #include <imm.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
@@ -68,7 +69,7 @@ bool EditorSurface::create(HWND parent, HINSTANCE instance) {
     type.hInstance = instance;
     type.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
     if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
-    window_ = CreateWindowExW(0, editorClass, L"Markdown editor", WS_CHILD | WS_CLIPSIBLINGS |
+    window_ = CreateWindowExW(WS_EX_ACCEPTFILES, editorClass, L"Markdown editor", WS_CHILD | WS_CLIPSIBLINGS |
                              WS_TABSTOP | WS_VSCROLL, 0, 0, 0, 0, parent, nullptr, instance, this);
     return window_ != nullptr;
 }
@@ -125,6 +126,7 @@ void EditorSurface::discardTarget() {
 }
 
 void EditorView::load(std::wstring_view source) {
+    folded_.clear();
     buffer_.load(source);
     preview_->reset();
     highSurrogate_ = 0;
@@ -185,6 +187,19 @@ void EditorView::ensureLayout() {
         rendered_ = content();
         text_ = *rendered_;
     }
+    if (changed && !folded_.empty()) {
+        // Keep folds in unchanged prefixes and suffixes across structural edits.
+        size_t left=0,tail=0,common=std::min(previousText.size(),text_.size());
+        while(left<common && previousText[left]==text_[left]) ++left;
+        while(tail<common-left && previousText[previousText.size()-1-tail]==text_[text_.size()-1-tail]) ++tail;
+        std::map<long,long> moved;
+        for (auto [start,end]:folded_) {
+            if (size_t(start)<left) moved[start]=end;
+            else if (size_t(start)>=previousText.size()-tail)
+                moved[start+static_cast<long>(text_.size())-static_cast<long>(previousText.size())]=end;
+        }
+        folded_.swap(moved);
+    }
     const auto oldReveal = revealed_;
     if (live_ && (changed || needsLayout_)) preview_->updateSnapshot(rendered_);
     if (changed || needsLayout_ || needsSelection_)
@@ -211,7 +226,10 @@ void EditorView::ensureLayout() {
             pendingEmbeds_.reset();
         }
         lines_.reserve(previous.size());
-        if (live_) rebuildPreview(previous,previousText);
+        if (live_) {
+            rebuildPreview(previous,previousText);
+            projectFolds();
+        }
         else {
             for (std::size_t start = 0;;) {
                 const auto sep = text_.find(L'\r', start);
@@ -484,6 +502,11 @@ long EditorView::caretPosition() const {
 void EditorView::select(long anchor, long position) {
     if (anchor < 0) position = anchor = buffer_.selection().end();
     if (position < 0) position = buffer_.size();
+    if (live_ && !dragging_ && anchor==position && !folded_.empty()) {
+        if (std::erase_if(folded_,[&](const auto& fold) {
+            return position>fold.first && position<fold.second && text_.find(L'\r',fold.first)<size_t(position);
+        })) needsLayout_=true;
+    }
     buffer_.select({anchor, position});
     selectionChanged();
 }
@@ -617,6 +640,14 @@ void EditorView::paint() {
             }
             const auto& cells = lineLayout(i);
             drawDecoration(line, cells, y);
+            if (line.foldEnd>=0) {
+                bool closed=folded_.contains(line.start);
+                float cx=inset_-13,cy=y+std::min(20.f,line.height/2);
+                auto point=[&](float u,float v){return D2D1::Point2F(cx+(closed?v:u),cy+(closed?u:v));};
+                surface_->brush_->SetColor(color(closed?theme.accent:theme.secondary));
+                for (float side:{-4.f,4.f})
+                    surface_->target_->DrawLine(point(side,-2),point(0,2),surface_->brush_.Get(),1.6f);
+            }
             for (const auto& cell : cells) drawInlineBackgrounds(cell, y);
             const long start = std::max(range.cpMin, line.start);
             const long end = std::min(range.cpMax, line.end);
@@ -987,6 +1018,13 @@ bool EditorView::updateLine(Selection replaced) {
     row.paragraph.reset();
     if (paragraph) describeParagraph(row, *paragraph);
     if (delta) {
+        if (!folded_.empty()) {
+            std::map<long,long> moved;
+            for (const auto& [start,stop]:folded_)
+                moved[start>row.start?start+delta:start]=stop>row.start?stop+delta:stop;
+            folded_.swap(moved);
+        }
+        for (auto& line:lines_) if (line.foldEnd>row.start) line.foldEnd+=delta;
         for (auto i = index + 1; i < lines_.size(); ++i) {
             auto& later = lines_[i];
             later.start += delta;
@@ -1074,6 +1112,20 @@ void EditorView::erase(bool forward, bool word) {
 void EditorView::paste() {
     if (!edited_ || !OpenClipboard(window_)) return;
     std::wstring text;
+    if (auto files=GetClipboardData(CF_HDROP)) {
+        insertAttachments(files,nullptr);
+        CloseClipboard();
+        return;
+    }
+    if (auto bitmap=GetClipboardData(CF_BITMAP)) {
+        auto copy=static_cast<HBITMAP>(CopyImage(bitmap,IMAGE_BITMAP,0,0,LR_CREATEDIBSECTION));
+        CloseClipboard();
+        if (copy) {
+            insertAttachments(nullptr,copy);
+            DeleteObject(copy);
+        }
+        return;
+    }
     if (const auto handle = GetClipboardData(CF_UNICODETEXT)) {
         if (auto* data = static_cast<const wchar_t*>(GlobalLock(handle))) {
             const auto capacity = GlobalSize(handle) / sizeof(wchar_t);
@@ -1199,6 +1251,28 @@ void EditorView::keyboard(WPARAM key, LPARAM) {
     revealCaret();
 }
 
+std::optional<long> EditorView::linkHit(float x,float y) {
+    if (!live_ || lines_.empty() || y<0 || y>=lines_.back().bottom) return {};
+    auto index=lineAt(y);
+    const auto& line=lines_[index];
+    if (line.embedded) return {};
+    for (const auto& cell:lineLayout(index)) {
+        if (!cell.layout || !cell.content) continue;
+        BOOL trailing=FALSE,inside=FALSE;
+        DWRITE_HIT_TEST_METRICS m{};
+        if (FAILED(cell.layout->HitTestPoint(x-cell.left,y-line.top,&trailing,&inside,&m)) || !inside) continue;
+        for (const auto& run:cell.content->runs) {
+            if (run.style!=BlockStyle::link || m.textPosition<run.start || m.textPosition>=run.start+run.length) continue;
+            // Leave a narrow edit zone at both ends, even for a one-letter alias.
+            const float edge=std::min(3.f,m.width*.25f);
+            if ((m.textPosition==run.start && x-cell.left<m.left+edge) ||
+                (m.textPosition+1==run.start+run.length && x-cell.left>m.left+m.width-edge)) return {};
+            return sourcePosition(cell,line,m.textPosition);
+        }
+    }
+    return {};
+}
+
 void EditorView::pointer(LPARAM position, bool extend, bool word) {
     ensureLayout();
     const auto x = GET_X_LPARAM(position) / scale() - inset_;
@@ -1239,6 +1313,8 @@ void EditorView::contextMenu(LPARAM position) {
     const bool editable = static_cast<bool>(edited_);
     const auto menu = CreatePopupMenu();
     if (!menu) return;
+    constexpr UINT sizeMenu=4080;
+    constexpr unsigned widths[]{0,320,480,640,960};
     constexpr UINT property = 4099, insertTable = 4100, command = 4101;
     if (editable && live_ && revealed_.cell) {
         const auto& table = *preview_->blockAt(revealed_.line);
@@ -1269,6 +1345,14 @@ void EditorView::contextMenu(LPARAM position) {
     } else if (editable && !selected) {
         AppendMenuW(menu,MF_STRING,insertTable,L"Insert table");
         AppendMenuW(menu,MF_STRING,property,L"Add property");
+        if (attachmentWidth_) {
+            auto sizes=CreatePopupMenu();
+            auto selectedWidth=attachmentWidth_(std::nullopt);
+            for (UINT i=0;i<std::size(widths);++i)
+                AppendMenuW(sizes,MF_STRING|(selectedWidth==widths[i]?MF_CHECKED:0),sizeMenu+i,
+                    i?(std::to_wstring(widths[i])+L" px").c_str():L"Automatic");
+            AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(sizes),L"New image width");
+        }
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     }
     AppendMenuW(menu, MF_STRING | (buffer_.canUndo() ? 0 : MF_GRAYED), EM_UNDO, L"Undo\tCtrl+Z");
@@ -1276,12 +1360,13 @@ void EditorView::contextMenu(LPARAM position) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (editable && selected ? 0 : MF_GRAYED), WM_CUT, L"Cut");
     AppendMenuW(menu, MF_STRING | (selected ? 0 : MF_GRAYED), WM_COPY, L"Copy");
-    AppendMenuW(menu, MF_STRING | (editable && IsClipboardFormatAvailable(CF_UNICODETEXT) ? 0 : MF_GRAYED), WM_PASTE, L"Paste");
+    AppendMenuW(menu, MF_STRING | (editable && (IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_HDROP)) ? 0 : MF_GRAYED), WM_PASTE, L"Paste");
     AppendMenuW(menu, MF_STRING, EM_SETSEL, L"Select all");
     const UINT action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y,
                                        0, window_, nullptr);
     DestroyMenu(menu);
-    if (action >= command) editGrid(static_cast<TableAction>(action-command));
+    if (action>=sizeMenu && action<sizeMenu+std::size(widths)) attachmentWidth_(widths[action-sizeMenu]);
+    else if (action >= command) editGrid(static_cast<TableAction>(action-command));
     else if (action == property) addProperty();
     else if (action == insertTable) {
         const auto pos = caretPosition();
@@ -1486,6 +1571,19 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             if (edited_ && copySelection()) replace({});
             return 0;
         case WM_CLEAR: replace({}); return 0;
+        case WM_DROPFILES: {
+            auto drop=reinterpret_cast<HDROP>(wParam);
+            POINT point{};
+            if (DragQueryPoint(drop,&point)) {
+                SetFocus(window_);
+                interrupt_();
+                ensureLayout();
+                pointer(MAKELPARAM(point.x,point.y),false,false);
+                insertAttachments(drop,nullptr);
+            }
+            DragFinish(drop);
+            return 0;
+        }
         case WM_PASTE: paste(); return 0;
         case WM_UNDO:
         case EM_UNDO:
@@ -1504,11 +1602,12 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             ensureLayout();
             const auto x = GET_X_LPARAM(lParam) / scale() - inset_;
             const auto y = GET_Y_LPARAM(lParam) / scale() - topInset + static_cast<float>(offset_ / scale());
-            if (event == WM_LBUTTONDOWN && (copyCodeAt(x, y) || toggleAt(x, y))) return 0;
+            if (event == WM_LBUTTONDOWN && (foldAt(x,y) || copyCodeAt(x, y) || toggleAt(x, y))) return 0;
             if (wParam & MK_CONTROL) {
                 if (follow_(hit(x, y))) return 0;
             }
             if (event == WM_LBUTTONDOWN) {
+                clickedLink_=(wParam&MK_SHIFT)?std::nullopt:linkHit(x,y);
                 SetCapture(window_);
                 dragging_ = GetCapture() == window_;
                 if (dragging_) SetTimer(window_, dragTimer, 25, nullptr);
@@ -1516,13 +1615,34 @@ LRESULT EditorView::message(UINT event, WPARAM wParam, LPARAM lParam) {
             pointer(lParam, (wParam & MK_SHIFT) != 0, event == WM_LBUTTONDBLCLK);
             return 0;
         }
+        case WM_SETCURSOR:
+            if (LOWORD(lParam)==HTCLIENT && live_ && !dragging_ && !needsText_ && !needsLayout_) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(window_,&pt);
+                auto x=pt.x/scale()-inset_;
+                auto y=pt.y/scale()-topInset+static_cast<float>(offset_/scale());
+                bool fold=x<0 && x>=-27 && !lines_.empty() && y>=0 && y<lines_.back().bottom &&
+                          lines_[lineAt(y)].foldEnd>=0;
+                SetCursor(LoadCursorW(nullptr,fold || linkHit(x,y)?IDC_HAND:IDC_IBEAM));
+                return TRUE;
+            }
+            break;
         case WM_MOUSEMOVE:
             if (dragging_ && (wParam & MK_LBUTTON)) pointer(lParam, true, false);
             return 0;
         case WM_LBUTTONUP:
-            if (dragging_ && GetCapture() == window_) ReleaseCapture();
+            if (dragging_ && GetCapture()==window_) {
+                auto link=clickedLink_;
+                if (link && (selection().cpMin!=selection().cpMax ||
+                    linkHit(GET_X_LPARAM(lParam)/scale()-inset_,
+                        GET_Y_LPARAM(lParam)/scale()-topInset+static_cast<float>(offset_/scale()))!=link)) link.reset();
+                ReleaseCapture();
+                if (link && follow_) follow_(*link);
+            }
             return 0;
         case WM_CAPTURECHANGED:
+            clickedLink_.reset();
             // ReleaseCapture and interrupted drags share the same completion.
             if (dragging_) {
                 dragging_ = false;
