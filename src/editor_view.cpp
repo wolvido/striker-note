@@ -211,7 +211,7 @@ void EditorView::ensureLayout() {
             pendingEmbeds_.reset();
         }
         lines_.reserve(previous.size());
-        if (live_) rebuildPreview();
+        if (live_) rebuildPreview(previous,previousText);
         else {
             for (std::size_t start = 0;;) {
                 const auto sep = text_.find(L'\r', start);
@@ -258,6 +258,11 @@ void EditorView::prepareRows(std::vector<Line> previous, std::wstring_view oldTe
     for (std::size_t i = 0; i < lines_.size(); ++i) {
         auto& line = lines_[i];
         line.metrics.reset();
+        if (line.graphic) {
+            line.pending=false;
+            line.height=24+line.graphic->height*line.graphic->scale(layoutWidth_);
+            continue;
+        }
         line.pending = rowNeedsMeasurement(line);
         if (!line.pending) {
             if (const auto* block = blockOf(line); block && block->kind == MarkdownBlock::Kind::image) {
@@ -403,6 +408,10 @@ long EditorView::hit(float x, float y) {
     if (y >= lines_.back().bottom) return lines_.back().end;
     const auto index = lineAt(y);
     const auto& line = lines_[index];
+    if (line.graphic) {
+        const auto& block=*blockOf(line);
+        return block.rows[block.kind==MarkdownBlock::Kind::code ? 1 : 0].start;
+    }
     if (const auto* block=blockOf(line); block && block->kind==MarkdownBlock::Kind::embed) {
         const auto marker=text_.find(L"![[",line.start);
         return marker<static_cast<std::size_t>(line.end) ? static_cast<long>(marker+1) : line.start;
@@ -598,7 +607,7 @@ void EditorView::paint() {
             const auto& line = lines_[i];
             const auto y = line.top - viewTop + topInset;
             if (const auto* block = blockOf(line); block && block->kind == MarkdownBlock::Kind::code &&
-                (i == firstVisible || line.row == 0)) {
+                !line.graphic && (i == firstVisible || line.row == 0)) {
                 const auto first = i - line.row;
                 const auto top = lines_[first].top - viewTop + topInset;
                 const auto bottom = lines_[first + block->rows.size() - 1].bottom - viewTop + topInset;

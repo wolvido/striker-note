@@ -206,6 +206,36 @@ struct EditorLayoutTest {
         check(view.snapshot() == L"one\rtwo", "Undo link");
     }
 
+    void graphics() {
+        view.setLivePreview(true);
+        const std::wstring source=L"$$\rx = \\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}\r$$\r"
+            L"~~~mermaid\rflowchart TD\rA[Start] --> B{Ready?}\rB -->|Yes| C(Done)\rB -->|No| D[Wait]\r~~~\rend";
+        load(source);
+        check(view.lines_.size()==3 && view.lines_[0].graphic && view.lines_[1].graphic,"Graphic projection");
+        auto& math=*view.lines_[0].graphic;
+        check(math.strokes.size()==5 && math.height>45,"Fraction and root layout");
+        auto& chart=*view.lines_[1].graphic;
+        check(chart.frames.size()==5 && chart.strokes.size()==13 && chart.labels.size()==6,"Branch layout");
+        auto pos=view.hit(45,view.lines_[1].top+12);
+        view.restoreSelection({pos,pos});
+        view.ensureLayout();
+        check(view.lines_.size()==8 && !view.lines_[1].graphic && view.snapshot()==source,"Reveal Mermaid source");
+        view.setLivePreview(false);
+        view.ensureLayout();
+        check(view.lines_.size()==10 && view.snapshot()==source,"Unchanged graphic source");
+        view.setLivePreview(true);
+        load(L"~~~mermaid\rgraph LR; A --> B --> A\r~~~\rend");
+        check(view.lines_.size()==4 && !view.lines_[0].graphic,"Cycle fallback");
+        load(L"$$\r\\frac{x}\r$$\rend");
+        check(!view.lines_[0].graphic,"Incomplete equation fallback");
+        load(L"$$ \\frac{1}{2} $$\rend");
+        check(view.lines_[0].graphic && view.lines_[0].graphic->strokes.size()==1,"One-line display math");
+        auto cursor=view.hit(45,10);
+        view.restoreSelection({cursor,cursor});
+        view.ensureLayout();
+        check(!view.lines_[0].graphic && view.snapshot()==L"$$ \\frac{1}{2} $$\rend","Edit display math");
+    }
+
     void noteEmbeds() {
         namespace fs=std::filesystem;
         const auto root=fs::temp_directory_path()/(L"striker-embed-"+std::to_wstring(GetCurrentProcessId()));
@@ -466,6 +496,7 @@ int main(int argc, char** argv) try {
     EditorLayoutTest{}.markupEdits();
     EditorLayoutTest{}.nestedBlocks();
     EditorLayoutTest{}.tableKeys();
+    EditorLayoutTest{}.graphics();
     EditorLayoutTest{}.noteEmbeds();
     EditorLayoutTest{}.blockEdits();
     EditorLayoutTest{}.run(true);

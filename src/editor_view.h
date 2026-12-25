@@ -18,6 +18,7 @@
 #include "preview.h"
 #include "embeds.h"
 #include "editor_images.h"
+#include "graphic.h"
 
 #include "text_buffer.h"
 
@@ -124,6 +125,7 @@ private:
         std::unique_ptr<BlockMetrics> metrics{};
         const MarkdownBlock* nested = nullptr;
         const EmbedRow* embedded = nullptr;
+        std::shared_ptr<Graphic> graphic{};
     };
     struct Cell {
         TextLayout layout;
@@ -158,7 +160,7 @@ private:
     float nestingInset(const Line& line) const;
     Cell layoutCell(const BlockText& text, float left, float width, int heading,
                     ColumnAlignment align, bool wrap, bool monospace = false) const;
-    void rebuildPreview();
+    void rebuildPreview(const std::vector<Line>& previous, std::wstring_view previousText);
     void drawDecoration(const Line& line, const std::vector<Cell>& cells, float y);
     void drawInlineBackgrounds(const Cell& cell, float y);
     void updateCodeColors();

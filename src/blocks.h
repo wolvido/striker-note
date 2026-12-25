@@ -13,6 +13,8 @@ std::vector<std::wstring_view> tableFields(std::wstring_view line);
 enum class BlockStyle { bold, italic, boldItalic, code, link, strike, highlight, footnote, math, tag };
 enum class ColumnAlignment { left, center, right };
 
+wchar_t mathSymbol(std::wstring_view name);
+
 struct BlockText {
     struct Run {
         std::uint32_t start, length;

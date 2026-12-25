@@ -336,11 +336,7 @@ BlockText MarkdownPreview::formatBlockText(std::wstring_view text, long sourceSt
     return formatText(text, sourceStart, line.spans, true);
 }
 
-namespace {
-// Emit only transformations with an unambiguous source mapping. Unknown
-// TeX commands stay readable and every displayed glyph still has a caret.
-void mathGlyphs(std::wstring_view text, std::size_t start, std::size_t end,
-                std::unordered_map<std::size_t, wchar_t>& glyphs, std::vector<bool>& hidden) {
+wchar_t mathSymbol(std::wstring_view name) {
     static const std::unordered_map<std::wstring_view, wchar_t> symbols{
         {L"alpha",L'α'}, {L"beta",L'β'}, {L"gamma",L'γ'}, {L"delta",L'δ'}, {L"epsilon",L'ε'},
         {L"theta",L'θ'}, {L"lambda",L'λ'}, {L"mu",L'μ'}, {L"pi",L'π'}, {L"rho",L'ρ'},
@@ -349,13 +345,22 @@ void mathGlyphs(std::wstring_view text, std::size_t start, std::size_t end,
         {L"times",L'×'}, {L"div",L'÷'}, {L"cdot",L'·'}, {L"pm",L'±'}, {L"neq",L'≠'},
         {L"leq",L'≤'}, {L"geq",L'≥'}, {L"approx",L'≈'}, {L"to",L'→'}, {L"in",L'∈'}
     };
+    auto it=symbols.find(name);
+    return it==symbols.end() ? 0 : it->second;
+}
+
+namespace {
+// Emit only transformations with an unambiguous source mapping. Unknown
+// TeX commands stay readable and every displayed glyph still has a caret.
+void mathGlyphs(std::wstring_view text, std::size_t start, std::size_t end,
+                std::unordered_map<std::size_t, wchar_t>& glyphs, std::vector<bool>& hidden) {
     for (auto i = start; i + 1 < end; ++i) {
         if (text[i] == L'\\') {
             auto j = i + 1;
             while (j < end && std::iswalpha(text[j])) ++j;
             const auto token = text.substr(i + 1, j - i - 1);
-            if (const auto it = symbols.find(token); it != symbols.end()) {
-                glyphs[i] = it->second;
+            if (const auto symbol=mathSymbol(token)) {
+                glyphs[i] = symbol;
                 std::fill(hidden.begin()+i+1, hidden.begin()+j, true);
             } else if (token == L"frac" && j < end && text[j] == L'{') {
                 const auto mid = text.find_first_of(L"{}", j+1);
@@ -704,6 +709,23 @@ void MarkdownPreview::updateSnapshot(std::shared_ptr<const std::wstring> text) {
         return line.blockAvailable && trimmed(source.substr(line.start, line.end-line.start)) == L"$$";
     };
     for (std::size_t i = 0; i < parsed.size(); ++i) {
+        const auto& opener=parsed[i];
+        if (!opener.blockAvailable) continue;
+        const auto single=trimmed(source.substr(opener.start,opener.end-opener.start));
+        if (single.size()>4 && single.starts_with(L"$$") && single.ends_with(L"$$") &&
+            single.find(L'$',2)==single.size()-2) {
+            MarkdownBlock block;
+            block.kind=MarkdownBlock::Kind::equation;
+            block.start=opener.start;
+            block.lastText=opener.end;
+            block.end=i+1<parsed.size()?parsed[i+1].start:static_cast<long>(source.size());
+            const auto raw=single.substr(2,single.size()-4);
+            const auto offset=static_cast<long>(raw.data()-source.data());
+            block.rows.push_back({offset,{formatText(raw,offset,{{0,static_cast<long>(raw.size()),Style::math}},false)}});
+            blockLines[i].available=false;
+            equations.push_back(std::move(block));
+            continue;
+        }
         if (!delimiter(i)) continue;
         auto end = i + 1;
         while (end < parsed.size() && !delimiter(end) && parsed[end].fence == Line::Fence::none) ++end;
@@ -827,7 +849,7 @@ std::optional<std::size_t> MarkdownPreview::updateLine(
     const long delta = end - old.end;
     const std::wstring_view before(*text_), after(*text);
     const auto raw = after.substr(start, end - start);
-    if (trimmed(raw) == L"$$" || trimmed(before.substr(start, old.end-start)) == L"$$") return {};
+    if (trimmed(raw).starts_with(L"$$") || trimmed(before.substr(start, old.end-start)) == L"$$") return {};
     if (old.fence != Line::Fence::none || raw.find(L'|') != raw.npos ||
         start < static_cast<long>(frontmatterEnd(before)) || start < static_cast<long>(frontmatterEnd(after))) return {};
 
@@ -863,7 +885,8 @@ MarkdownPreview::Reveal MarkdownPreview::reveal(CHARRANGE selection) const {
     Reveal result;
     if (selection.cpMin==selection.cpMax) {
         const auto* node=blockAt(selection.cpMin);
-        if (node && node->kind==MarkdownBlock::Kind::embed &&
+        if (node && (node->kind==MarkdownBlock::Kind::embed || node->kind==MarkdownBlock::Kind::equation ||
+            (node->kind==MarkdownBlock::Kind::code && node->codeLabel.text==L"mermaid")) &&
             (selection.cpMin==node->start || selection.cpMin==node->lastText)) return result;
     }
     if (!blocks_.empty() && blocks_.front().kind==MarkdownBlock::Kind::properties &&
