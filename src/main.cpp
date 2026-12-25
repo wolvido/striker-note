@@ -1194,6 +1194,7 @@ public:
         } else if (!g.target.empty()) treeAction(explorer::move,g.source,g.target);
     }
 
+    HTREEITEM contextItem{};
     void treeMenu(POINT screen,bool keyboard,int shortcut=0) {
         if (root.empty()) return;
         auto point=screen;
@@ -1206,7 +1207,11 @@ public:
         }
         if (!node && shortcut) return;
         auto path=node?node->path:root;
+        contextItem=item;
+        redrawTree();
         auto action=shortcut?shortcut:explorer::menu(window,screen,!node,!node || node->folder);
+        contextItem=nullptr;
+        redrawTree();
         if (action) treeAction(action,path);
     }
 
@@ -2750,7 +2755,7 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
             GetClientRect(sender, &viewport);
             app.treeView.paint(sender, viewport.right, app.railWidth(), app.sidebar,
                                app.gesture && app.gesture->dragging ?
-                               app.hierarchy.find(app.gesture->target) : TreeView_GetSelection(app.tree));
+                               app.hierarchy.find(app.gesture->target) : TreeView_GetSelection(app.tree),app.contextItem);
             return 0;
         }
     }

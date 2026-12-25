@@ -1,3 +1,4 @@
+#include "menu.h"
 #include "editor_view.h"
 #include "link_edit.h"
 #include "metadata.h"
@@ -1325,61 +1326,82 @@ void EditorView::contextMenu(LPARAM position) {
     const auto range = selection();
     const bool selected = range.cpMin != range.cpMax;
     const bool editable = static_cast<bool>(edited_);
-    const auto menu = CreatePopupMenu();
-    if (!menu) return;
-    constexpr UINT sizeMenu=4080;
+    using S=ui::Symbol;
+    ui::Menu menu;
+    constexpr UINT link=4000,markup=4010,sizeMenu=4080,property=4099,insertTable=4100,command=4101;
     constexpr unsigned widths[]{0,320,480,640,960};
-    constexpr UINT property = 4099, insertTable = 4100, command = 4101;
-    if (editable && live_ && revealed_.cell && !onImage) {
-        const auto& table = *preview_->blockAt(revealed_.line);
-        const auto add = [&](TableAction action, const wchar_t* label) {
-            const auto flags = canEditTable(table,*revealed_.cell,action) ? 0 : MF_GRAYED;
-            AppendMenuW(menu,MF_STRING|flags,command+static_cast<UINT>(action),label);
+    struct Format { const wchar_t* name; const wchar_t* marker; S icon; };
+    constexpr Format formats[]{
+        {L"Bold",L"**",S::bold},{L"Italic",L"*",S::italic},
+        {L"Strikethrough",L"~~",S::format},{L"Highlight",L"==",S::highlight},
+        {L"Inline code",L"\x60",S::code}
+    };
+    const bool inTable=editable && live_ && revealed_.cell && !onImage;
+    if (inTable) {
+        const auto& table=*preview_->blockAt(revealed_.line);
+        ui::Menu rows,columns,alignment;
+        const auto add=[&](ui::Menu& group,TableAction action,const wchar_t* label,S icon,bool danger=false) {
+            group.add(command+static_cast<UINT>(action),label,icon,canEditTable(table,*revealed_.cell,action),
+                      false,danger);
         };
-        add(TableAction::above,L"Insert row above");
-        add(TableAction::below,L"Insert row below");
-        add(TableAction::up,L"Move row up");
-        add(TableAction::down,L"Move row down");
-        add(TableAction::removeRow,L"Delete row");
-        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-        add(TableAction::before,L"Insert column left");
-        add(TableAction::after,L"Insert column right");
-        add(TableAction::left,L"Move column left");
-        add(TableAction::right,L"Move column right");
-        add(TableAction::removeColumn,L"Delete column");
-        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-        add(TableAction::alignLeft,L"Align column left");
-        add(TableAction::alignCenter,L"Center column");
-        add(TableAction::alignRight,L"Align column right");
-        CheckMenuRadioItem(menu,command+static_cast<UINT>(TableAction::alignLeft),
-            command+static_cast<UINT>(TableAction::alignRight),
-            command+static_cast<UINT>(TableAction::alignLeft)+static_cast<UINT>(table.columns[revealed_.cell->column]),
-            MF_BYCOMMAND);
-        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-    } else if (editable && (onImage || !selected)) {
-        if (!onImage) {
-            AppendMenuW(menu,MF_STRING,insertTable,L"Insert table");
-            AppendMenuW(menu,MF_STRING,property,L"Add property");
-        } else if (attachmentWidth_) {
-            auto sizes=CreatePopupMenu();
-            auto selectedWidth=attachmentWidth_(std::nullopt);
-            for (UINT i=0;i<std::size(widths);++i)
-                AppendMenuW(sizes,MF_STRING|(selectedWidth==widths[i]?MF_CHECKED:0),sizeMenu+i,
-                    i?(std::to_wstring(widths[i])+L" px").c_str():L"Automatic");
-            AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(sizes),L"Default width for new images");
-        }
-        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+        add(rows,TableAction::above,L"Insert row above",S::insert);
+        add(rows,TableAction::below,L"Insert row below",S::insert);
+        rows.divider();
+        add(rows,TableAction::up,L"Move row up",S::up);
+        add(rows,TableAction::down,L"Move row down",S::down);
+        rows.divider();
+        add(rows,TableAction::removeRow,L"Delete row",S::remove,true);
+        add(columns,TableAction::before,L"Insert column left",S::insert);
+        add(columns,TableAction::after,L"Insert column right",S::insert);
+        columns.divider();
+        add(columns,TableAction::left,L"Move column left",S::left);
+        add(columns,TableAction::right,L"Move column right",S::right);
+        columns.divider();
+        add(columns,TableAction::removeColumn,L"Delete column",S::remove,true);
+        add(alignment,TableAction::alignLeft,L"Align left",S::alignLeft);
+        add(alignment,TableAction::alignCenter,L"Center",S::center);
+        add(alignment,TableAction::alignRight,L"Align right",S::alignRight);
+        alignment.items[static_cast<size_t>(table.columns[revealed_.cell->column])].checked=true;
+        menu.group(L"Row",S::list,std::move(rows));
+        menu.group(L"Column",S::table,std::move(columns));
+        menu.group(L"Align column",S::alignLeft,std::move(alignment));
+        menu.divider();
+    } else if (onImage && attachmentWidth_) {
+        ui::Menu sizes;
+        auto width=attachmentWidth_(std::nullopt);
+        for (UINT i=0;i<std::size(widths);++i)
+            sizes.add(sizeMenu+i,i?std::to_wstring(widths[i])+L" px":L"Automatic",S::none,true,width==widths[i]);
+        menu.group(L"Default width for new images",S::picture,std::move(sizes));
+        menu.divider();
     }
-    AppendMenuW(menu, MF_STRING | (buffer_.canUndo() ? 0 : MF_GRAYED), EM_UNDO, L"Undo\tCtrl+Z");
-    AppendMenuW(menu, MF_STRING | (buffer_.canRedo() ? 0 : MF_GRAYED), EM_REDO, L"Redo\tCtrl+Y");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (editable && selected ? 0 : MF_GRAYED), WM_CUT, L"Cut");
-    AppendMenuW(menu, MF_STRING | (selected ? 0 : MF_GRAYED), WM_COPY, L"Copy");
-    AppendMenuW(menu, MF_STRING | (editable && (IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_HDROP)) ? 0 : MF_GRAYED), WM_PASTE, L"Paste");
-    AppendMenuW(menu, MF_STRING, EM_SETSEL, L"Select all");
-    const UINT action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y,
-                                       0, window_, nullptr);
-    DestroyMenu(menu);
+    if (editable && !onImage && text_.find(L'\r',range.cpMin)>=static_cast<size_t>(range.cpMax)) {
+        menu.add(link,L"Add Markdown link",S::link);
+        menu.divider();
+    }
+    menu.add(EM_SETSEL,L"Select all\tCtrl+A",S::select);
+    if (editable && !onImage) {
+        ui::Menu format;
+        for (UINT i=0;i<std::size(formats);++i)
+            format.add(markup+i,formats[i].name,formats[i].icon);
+        menu.group(L"Format",S::format,std::move(format));
+        if (!inTable && !selected) {
+            ui::Menu insert;
+            insert.add(insertTable,L"Table",S::table);
+            insert.add(property,L"Property",S::list);
+            menu.group(L"Insert",S::insert,std::move(insert));
+        }
+    }
+    menu.divider();
+    menu.add(EM_UNDO,L"Undo\tCtrl+Z",S::undo,buffer_.canUndo());
+    menu.add(EM_REDO,L"Redo\tCtrl+Y",S::redo,buffer_.canRedo());
+    menu.divider();
+    menu.add(WM_CUT,L"Cut\tCtrl+X",S::cut,editable && selected);
+    menu.add(WM_COPY,L"Copy\tCtrl+C",S::copy,selected);
+    menu.add(WM_PASTE,L"Paste\tCtrl+V",S::paste,editable && (IsClipboardFormatAvailable(CF_UNICODETEXT) ||
+        IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_HDROP)));
+    const auto action=menu.show(window_,point);
+    if (action==link) return insertLink();
+    if (action>=markup && action<markup+std::size(formats)) return toggleMarkup(formats[action-markup].marker);
     if (action>=sizeMenu && action<sizeMenu+std::size(widths)) attachmentWidth_(widths[action-sizeMenu]);
     else if (action >= command) editGrid(static_cast<TableAction>(action-command));
     else if (action == property) addProperty();

@@ -1,3 +1,4 @@
+#include "menu.h"
 #include "explorer.h"
 #include "vault_paths.h"
 #include "workspace.h"
@@ -8,35 +9,36 @@
 namespace fs=std::filesystem;
 namespace explorer {
 int menu(HWND owner,POINT pt,bool root,bool folder) {
-    auto menu=CreatePopupMenu();
-    auto item=[&](int action,const wchar_t* label){AppendMenuW(menu,MF_STRING,action,label);};
-    auto separator=[&]{AppendMenuW(menu,MF_SEPARATOR,0,nullptr);};
+    using S=ui::Symbol;
+    ui::Menu menu;
     if (folder) {
-        item(createNote,L"New note");
-        item(createFolder,L"New folder");
-        if (!root) item(search,L"Search in folder");
-    } else item(open,L"Open in new tab");
-    separator();
+        menu.add(createNote,L"New note",S::newNote);
+        menu.add(createFolder,L"New folder",S::newFolder);
+    } else menu.add(open,L"Open in new tab",S::tab);
+    menu.divider();
     if (!root) {
-        if (!folder) item(duplicate,L"Duplicate");
-        item(move,folder?L"Move folder to…":L"Move file to…");
-        if (!folder) item(copyLink,L"Copy internal link");
-        auto submenu=CreatePopupMenu();
-        if (!folder) AppendMenuW(submenu,MF_STRING,copyUri,L"Obsidian URL");
-        AppendMenuW(submenu,MF_STRING,copyRelative,L"Vault-relative path");
-        AppendMenuW(submenu,MF_STRING,copyAbsolute,L"Absolute path");
-        AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(submenu),L"Copy path");
-    } else item(copyAbsolute,L"Copy vault path");
-    if (!folder) item(external,L"Open in default app");
-    item(reveal,L"Show in system explorer");
+        menu.add(renameItem,L"Rename…\tF2",S::rename);
+        if (!folder) menu.add(duplicate,L"Make a copy",S::copy);
+        menu.add(move,folder?L"Move folder to…":L"Move file to…",S::move);
+        if (folder) menu.add(search,L"Search in folder",S::search);
+        menu.divider();
+        ui::Menu paths;
+        if (!folder) {
+            paths.add(copyLink,L"Copy internal link",S::link);
+            paths.add(copyUri,L"Obsidian URL",S::external);
+        }
+        paths.add(copyRelative,L"Vault-relative path",S::folder);
+        paths.add(copyAbsolute,L"Absolute path",S::copy);
+        menu.group(L"Copy path",S::copy,std::move(paths));
+    } else menu.add(copyAbsolute,L"Copy vault path",S::copy);
+    menu.divider();
+    if (!folder) menu.add(external,L"Open in default app",S::external);
+    menu.add(reveal,L"Show in system explorer",S::folder);
     if (!root) {
-        separator();
-        item(renameItem,L"Rename…\tF2");
-        item(recycle,L"Delete…\tDel");
+        menu.divider();
+        menu.add(recycle,folder?L"Delete folder…\tDel":L"Delete file…\tDel",S::remove,true,false,true);
     }
-    int action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,owner,nullptr);
-    DestroyMenu(menu);
-    return action;
+    return menu.show(owner,pt);
 }
 
 struct Prompt { std::wstring text; bool folder,creating; };

@@ -364,6 +364,38 @@ class Workspace(unittest.TestCase):
                     self.assertEqual(text(self.editor()).encode(), expected)
                     self.command(102)
 
+    def test_tab_menu(self):
+        self.two_tabs()
+        strip=child(self.main,None,"StrikerNote.Tabs",None)
+        def choose(*keys):
+            user.PostMessageW(strip,0x7b,strip,-1)
+            wait_for("tab menu",lambda:self.window("#32768"))
+            for key in (*keys,13):
+                user.PostMessageW(strip,256,key,1)
+        choose(40,40)
+        wait_for("close selected tab",lambda:text(self.title)=="B")
+        choose(40)
+        wait_for("new blank tab",lambda:not visible(self.title))
+
+    def test_menu_format_and_copy_link(self):
+        self.launch()
+        editor=self.editor()
+        self.command(106)
+        send(editor,177,0,5)
+        user.PostMessageW(editor,0x7b,editor,-1)
+        wait_for("editor menu",lambda:self.window("#32768"))
+        for key in (40,40,40,39,13):  # Format > Bold
+            user.PostMessageW(editor,256,key,1)
+        wait_for("format selection",lambda:text(editor)=="**alpha**")
+        user.PostMessageW(self.surface,0x205,0,((self.row+self.row//2)<<16)|60)
+        wait_for("file menu",lambda:self.window("#32768"))
+        for key in (40,40,40,40,40,39,13):  # Copy path > Copy internal link
+            user.PostMessageW(self.main,256,key,1)
+        wait_for("menu closed",lambda:not self.window("#32768"))
+        send(editor,177,0,-1)
+        send(editor,0x302,0,0)
+        self.assertEqual(text(editor),"[[B]]")
+
     def test_table_commands(self):
         self.launch()
         editor = self.editor()
@@ -375,7 +407,7 @@ class Workspace(unittest.TestCase):
             for key in (*keys, 13):
                 user.PostMessageW(editor, 256, key, 1)
 
-        menu_item(40)
+        menu_item(40,40,40,40,39)  # Insert > Table
         wait_for("insert table", lambda: "Column 1" in text(editor))
         send(editor, 258, ord("A"), 1)
         send(editor, 258, 9, 1)
@@ -384,7 +416,7 @@ class Workspace(unittest.TestCase):
         send(editor, 258, ord("x"), 1)
         expected = "alpha\r\r| A | B |\r| --- | --- |\r|  | x |\r"
         self.assertEqual(text(editor), expected)
-        menu_item(40, 40)
+        menu_item(40,39,40)  # Row > Insert row below
         wait_for("add row below", lambda: text(editor) == expected + "|  |  |\r")
         send(editor, 0x304, 0, 0)
         self.assertEqual(text(editor), expected)

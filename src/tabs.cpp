@@ -1,3 +1,4 @@
+#include "menu.h"
 #include "tabs.h"
 
 #include <windowsx.h>
@@ -179,6 +180,24 @@ LRESULT CALLBACK TabStrip::windowProc(HWND window, UINT message, WPARAM wParam, 
             strip->tracking_ = false;
             InvalidateRect(window, nullptr, FALSE);
             return 0;
+        case WM_CONTEXTMENU: {
+            POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+            auto client=point;
+            ScreenToClient(window,&client);
+            auto index=strip->hitTest(client.x,client.y).index;
+            if (lParam==-1) {
+                index=strip->selected_;
+                point={strip->px(20),strip->height_};
+                ClientToScreen(window,&point);
+            }
+            ui::Menu menu;
+            menu.add(1,L"New tab",ui::Symbol::insert);
+            if (index!=noTab) menu.add(2,L"Close tab",ui::Symbol::close);
+            auto action=menu.show(window,point);
+            if (action==1) strip->newTab_();
+            if (action==2 && index<strip->tabs_.size()) strip->click_(index,true);
+            return 0;
+        }
         case WM_LBUTTONUP:
         case WM_MBUTTONUP: {
             const auto hit = strip->hitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));

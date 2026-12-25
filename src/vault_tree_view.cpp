@@ -60,7 +60,7 @@ bool VaultTreeView::createTarget(HWND tree) {
 }
 
 void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& layout,
-                          HTREEITEM selection) {
+                          HTREEITEM selection, HTREEITEM context) {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(tree, &state);
     const auto& palette = ui::colors();
@@ -91,6 +91,11 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
             ink_->SetColor(color(selected ? palette.selection : palette.hover));
             target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(1, top, right - 1, top + row), 5, 5),
                                           ink_.Get());
+        }
+        if (context && entry.item==context) {
+            ink_->SetColor(color(palette.secondary));
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(2,top+1,right-2,top+row-1),6,6),
+                                          ink_.Get(),1.5f);
         }
         const auto left = std::min(30.0f + 20.0f * entry.depth, right - 22.0f);
         const auto caret = left - 11.0f;
