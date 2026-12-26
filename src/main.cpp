@@ -1,5 +1,6 @@
 #include "dialog.h"
 #include "appearance.h"
+#include "glass_panel.h"
 #include "sidebar_drag.h"
 #include <windows.h>
 #include <windowsx.h>
@@ -255,6 +256,7 @@ public:
     HWND hotkeysPage{}, updatesPage{}, keyFilter{}, keyList{}, keyHint{}, changeKey{}, resetKey{};
     ScrollRail keyRail;
     Appearance appearance;
+    GlassPanel material;
     HWND appearancePage{};
     UINT settingsPage=hotkeysPageId;
     bool keyError=false;
@@ -565,6 +567,7 @@ public:
         settingsButton = control(L"BUTTON", L"Settings", WS_TABSTOP | BS_OWNERDRAW, settingsId);
         settingsTitle = control(L"STATIC", L"Settings", SS_NOPREFIX);
         appearance.create(window);
+        material.create(window,instance);
         appearancePage=control(L"BUTTON",L"Appearance",WS_TABSTOP|BS_OWNERDRAW,Appearance::pageId);
         hotkeysPage = control(L"BUTTON", L"Keyboard shortcuts", WS_TABSTOP | BS_OWNERDRAW, hotkeysPageId);
         updatesPage = control(L"BUTTON", L"Updates", WS_TABSTOP | BS_OWNERDRAW, updatesPageId);
@@ -656,10 +659,7 @@ public:
         SetWindowPos(loading, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         setFonts();
         applyTheme(false);
-        const auto source=getSetting(L"GlassSource");
-        auto mode=source==L"wallpaper"?glass::Mode::wallpaper:source==L"behind"?glass::Mode::behind:glass::Mode::solid;
-        int level=_wtoi(getSetting(L"GlassStrength").c_str());
-        glass::apply(window,mode,level?level:2);
+        material.load(getSetting(L"WindowMaterial"));
         update();
         SetTimer(window, refreshTimer, 1000, nullptr);
         SetTimer(window, updateTimer, 60000, nullptr);
@@ -873,15 +873,18 @@ public:
         const UINT page = settingsSelected() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
         const UINT keys = settingsSelected() && settingsPage==hotkeysPageId ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
         const UINT updates = settingsSelected() && settingsPage==updatesPageId ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
-        const int y = top + px(128);
+        const bool smallPanel=settingsPage==GlassPanel::page && (bodyHeight<px(370) || settingsWidth<px(355));
+        const int navTop=top+px(smallPanel?8:71);
+        const int y=navTop+px(smallPanel?42:57);
         const int bottom = top + bodyHeight - px(16);
-        place(settingsTitle, settingsLeft, top + px(12), settingsWidth, px(50), page);
+        if(settingsSelected()) SetWindowTextW(settingsTitle,settingsPage==GlassPanel::page?L"Window material":L"Settings");
+        place(settingsTitle, settingsLeft, top + px(12), settingsWidth, px(50), smallPanel?SWP_HIDEWINDOW:page);
         int nav=std::min(px(132),settingsWidth/3);
         SetWindowTextW(hotkeysPage,nav<px(125)?L"Shortcuts":L"Keyboard shortcuts");
         int keysWidth=std::min(px(170),settingsWidth-nav*2);
-        place(hotkeysPage,settingsLeft,top+px(71),keysWidth-px(5),px(34),page);
-        place(appearancePage,settingsLeft+keysWidth,top+px(71),nav-px(5),px(34),page);
-        place(updatesPage,settingsLeft+keysWidth+nav,top+px(71),nav-px(5),px(34),page);
+        place(hotkeysPage,settingsLeft,navTop,keysWidth-px(5),px(34),page);
+        place(appearancePage,settingsLeft+keysWidth,navTop,nav-px(5),px(34),page);
+        place(updatesPage,settingsLeft+keysWidth+nav,navTop,nav-px(5),px(34),page);
         place(keyFilter, settingsLeft, y, settingsWidth, px(26), keys);
         place(keyList, settingsLeft, y + px(36), settingsWidth, std::max(0,bottom-y-px(120)), keys);
         place(keyHint, settingsLeft, bottom-px(78), settingsWidth, px(38), keys);
@@ -899,6 +902,8 @@ public:
             if (damage) DeleteObject(damage);
             return;
         }
+        material.layout(settingsLeft,y,settingsWidth,bottom-y,
+                        settingsSelected() && settingsPage==GlassPanel::page,uiFont,headingFont);
         appearance.layout(settingsLeft,y,settingsWidth,bottom-y,
                           settingsSelected() && settingsPage==Appearance::pageId,GetDpiForWindow(window));
         if (!previousSidebar)
@@ -920,10 +925,10 @@ public:
         const int width = view.area.right;
         const int height = view.area.bottom;
         const auto& theme = ui::colors();
-        ui::fill(dc, state.rcPaint, theme.paper);
-        ui::fill(dc, {0, 0, width, view.toolbar}, theme.toolbar);
+        glass::paint(dc,state.rcPaint,glass::Area::editor,theme.paper,window);
+        glass::paint(dc,{0,0,width,view.toolbar},glass::Area::tabs,theme.toolbar,window);
         if (view.sidebar) {
-            ui::fill(dc, {0, 0, view.sidebar, height}, theme.sidebar);
+            glass::paint(dc,{0,0,view.sidebar,height},glass::Area::sidebar,theme.sidebar,window);
             ui::fill(dc, {view.sidebar, 0, view.sidebar + view.line, height}, theme.rule);
         }
         const int footer = height - view.footer;
@@ -1471,7 +1476,8 @@ public:
                 const int iconWidth = MulDiv(23, dpi, 96);
                 const auto& rect = item.rcItem;
                 const bool dropRoot=draggingTree() && gesture->target==root;
-                ui::paintIconButton(item, dpi, ui::Icon::switchVault, dropRoot?theme.selection:theme.sidebar, iconWidth);
+                if(!dropRoot) glass::paint(item.hDC,rect,glass::Area::sidebar,theme.sidebar,vaultName);
+                ui::paintIconButton(item,dpi,ui::Icon::switchVault,dropRoot?theme.selection:CLR_NONE,iconWidth);
                 auto label = rect;
                 label.left += iconWidth;
                 label.right -= MulDiv(5, dpi, 96);
@@ -1495,6 +1501,12 @@ public:
             default: return false;
         }
         const auto dpi = GetDpiForWindow(window);
+        if(glass::enabled()) {
+            auto area=(item.CtlID==searchId || item.CtlID==sidebarId || item.CtlID==themeId || item.CtlID==settingsId) &&
+                      sidebarVisible?glass::Area::sidebar:color==theme.paper?glass::Area::editor:glass::Area::tabs;
+            glass::paint(item.hDC,item.rcItem,area,color,item.hwndItem);
+            color=CLR_NONE;
+        }
         ui::paintIconButton(item, dpi, glyph, color, 0, item.CtlID == closeWindowId);
         if (item.CtlID == settingsId && updater.release) {
             const int x = (item.rcItem.left + item.rcItem.right) / 2 + MulDiv(9, dpi, 96);
@@ -1581,6 +1593,7 @@ public:
     }
 
     void focusSettings() {
+        if (settingsPage==GlassPanel::page) return material.focus();
         if (settingsPage==Appearance::pageId) return appearance.focus();
         if (settingsPage==hotkeysPageId) {
             filterBindings();
@@ -1692,20 +1705,6 @@ public:
 
     void chooseTheme(UINT id) {
         stopWheel();
-        if (id>=Appearance::first+15 && id<Appearance::first+Appearance::buttons) {
-            auto option=id-Appearance::first-15;
-            auto mode=option==3?glass::mode():static_cast<glass::Mode>(option);
-            int level=option==3?glass::strength()%3+1:glass::strength();
-            if (!glass::apply(window,mode,level)) {
-                ui::notice(window,mode==glass::Mode::wallpaper?
-                    L"Could not load the Windows wallpaper. Choose a picture as your desktop background.":
-                    L"Windows could not switch the window blur effect.");
-            }
-            setSetting(L"GlassSource",glass::live()?L"behind":glass::mode()==glass::Mode::wallpaper?L"wallpaper":L"solid");
-            setSetting(L"GlassStrength",std::to_wstring(glass::strength()));
-            layout();
-            return;
-        }
         if (id==themeId) appearance.toggle();
         else appearance.click(id);
         setSetting(L"Theme",ui::colors().dark?L"dark":L"light");
@@ -2956,6 +2955,22 @@ LRESULT CALLBACK titleProc(HWND title, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
     }
     if (message == WM_CHAR && (wParam == VK_RETURN || wParam == VK_ESCAPE)) return 0;
+    if (message == WM_PAINT && glass::enabled() && GetFocus()!=title) {
+        PAINTSTRUCT ps{};
+        auto dc=BeginPaint(title,&ps);
+        RECT box{};GetClientRect(title,&box);
+        glass::paint(dc,box,glass::Area::editor,ui::colors().paper,title);
+        SetBkMode(dc,TRANSPARENT);
+        SetTextColor(dc,ui::colors().heading);
+        auto old=SelectObject(dc,app.titleFont);
+        wchar_t label[260]{};
+        GetWindowTextW(title,label,260);
+        DrawTextW(dc,label,-1,&box,DT_NOPREFIX|DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER);
+        SelectObject(dc,old);
+        EndPaint(title,&ps);
+        return 0;
+    }
+    if(message==WM_SETFOCUS || message==WM_KILLFOCUS) InvalidateRect(title,nullptr,FALSE);
     if (message == WM_KILLFOCUS) app.commitTitle(false);
     if (message == WM_NCDESTROY) RemoveWindowSubclass(title, titleProc, 1);
     return DefSubclassProc(title, message, wParam, lParam);
@@ -2982,19 +2997,28 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_NCHITTEST: return app->hitFrame({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
-        case WM_SETTINGCHANGE:
-            if (glass::mode()==glass::Mode::wallpaper && wParam==SPI_SETDESKWALLPAPER) {
-                glass::refreshWallpaper();
-                RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+        case glass::ready:
+            glass::receive(window);
+            return 0;
+        case WM_HSCROLL:
+            if (app->material.scroll(reinterpret_cast<HWND>(lParam))) {
+                if (LOWORD(wParam)!=TB_THUMBTRACK) setSetting(L"WindowMaterial",app->material.save());
+                return 0;
             }
             break;
+        case WM_SETTINGCHANGE:
+            if(wParam==SPI_SETDESKWALLPAPER) glass::changed(window,true);
+            break;
         case WM_MOVE:
-            if (glass::mode()==glass::Mode::wallpaper && !IsIconic(window))
+            if(glass::enabled()) {
+                glass::changed(window);
                 RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            }
             break;
         case WM_CREATE:
             return app->createControls() ? 0 : -1;
         case WM_SIZE:
+            glass::changed(window);
             app->hideMatches();
             app->layout();
             return 0;
@@ -3021,6 +3045,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             const COLORREF surface = child == app->vaultName
                 ? theme.sidebar : child == app->keyFilter || child == app->findInput || child == app->findStatus
                 ? theme.toolbar : theme.paper;
+            if(glass::enabled() && (child==app->status || child==app->title || child==app->feedback ||
+               child==app->emptyState || child==app->settingsTitle || (app->settingsPage==GlassPanel::page && message==WM_CTLCOLORSTATIC))) {
+                RECT box{};GetClientRect(child,&box);
+                glass::paint(dc,box,glass::Area::editor,theme.paper,child);
+                SetBkMode(dc,TRANSPARENT);
+                return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+            }
             SetBkColor(dc, surface);
             SetDCBrushColor(dc, surface);
             return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
@@ -3076,7 +3107,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (!app->drawIconButton(*item))
                     ui::paintButton(*item, app->uiFont, GetDpiForWindow(window),
                                     item->CtlID == undoMoveId || item->CtlID == newNoteId || item->CtlID == changeKeyId ||
-                                    item->CtlID == app->settingsPage, ui::colors().paper);
+                                    item->CtlID == app->settingsPage || (app->settingsPage==GlassPanel::page && item->CtlID==Appearance::pageId) || app->material.selected(item->CtlID), ui::colors().paper);
                 return TRUE;
             }
             break;
@@ -3105,7 +3136,17 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         case WM_COMMAND:
             if (LOWORD(wParam)==undoMoveId) { app->undoMove(); return 0; }
-            if (LOWORD(wParam)>=Appearance::first && LOWORD(wParam)<Appearance::first+Appearance::buttons) {
+            if (LOWORD(wParam)==GlassPanel::page) {
+                app->settingsPage=GlassPanel::page;
+                app->layout();
+                app->focusSettings();
+            }
+            else if (LOWORD(wParam)>=GlassPanel::first && LOWORD(wParam)<GlassPanel::first+6) {
+                app->material.click(LOWORD(wParam));
+                setSetting(L"WindowMaterial",app->material.save());
+                app->layout();
+            }
+            else if (LOWORD(wParam)>=Appearance::first && LOWORD(wParam)<Appearance::first+Appearance::buttons) {
                 app->chooseTheme(LOWORD(wParam));
             }
             else if (LOWORD(wParam)==Appearance::pageId || LOWORD(wParam)==hotkeysPageId || LOWORD(wParam)==updatesPageId) {
@@ -3251,6 +3292,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (app->confirmCloseAll()) DestroyWindow(window);
             return 0;
         case WM_DESTROY:
+            glass::stop(window);
             PostQuitMessage(0);
             return 0;
         case WM_NCDESTROY:
@@ -3297,7 +3339,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(com)) return 1;
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES};
     if (!InitCommonControlsEx(&controls)) {
         MessageBoxW(nullptr, L"Could not start the Windows editing controls.",
                     L"Striker Note", MB_OK | MB_ICONERROR);

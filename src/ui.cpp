@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "glass.h"
 
 #include <initializer_list>
 
@@ -73,7 +74,7 @@ void paintButton(const DRAWITEMSTRUCT& item, HFONT font, UINT dpi, bool primary,
     const auto dc = item.hDC;
     const auto state = SaveDC(dc);
     RECT rect = item.rcItem;
-    fill(dc, rect, background);
+    glass::paint(dc,rect,glass::Area::editor,background,item.hwndItem);
 
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
@@ -192,7 +193,7 @@ void drawIcon(HDC dc, RECT rect, UINT dpi, Icon icon, COLORREF tint) {
 void paintIconButton(const DRAWITEMSTRUCT& item, UINT dpi, Icon icon, COLORREF background,
                      int iconWidth, bool danger) {
     const auto& theme = colors();
-    fill(item.hDC, item.rcItem, background);
+    if(background!=CLR_NONE) fill(item.hDC, item.rcItem, background);
     POINT cursor{};
     GetCursorPos(&cursor);
     ScreenToClient(item.hwndItem, &cursor);

@@ -5,7 +5,7 @@
 
 class Appearance {
 public:
-    static constexpr UINT pageId=147, first=700, buttons=19;
+    static constexpr UINT pageId=147, first=700, buttons=16;
     void load(const std::wstring& custom,const std::wstring& light,const std::wstring& dark,bool night);
     void create(HWND window);
     void layout(int x,int y,int width,int height,bool visible,UINT dpi);

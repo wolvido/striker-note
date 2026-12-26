@@ -1,5 +1,6 @@
 #include "menu.h"
 #include "ui.h"
+#include "glass.h"
 #include <oleacc.h>
 #include <algorithm>
 #include <deque>
@@ -28,9 +29,9 @@ struct Popup {
     std::deque<Row> rows;
     UINT dpi;
     HFONT text,icons;
+    Palette theme=colors();
     HBRUSH background;
     bool custom;
-    Palette theme=colors();
 
     int px(int n) const { return MulDiv(n,dpi,96); }
     HFONT font(int size,const wchar_t* face) const {
@@ -38,7 +39,7 @@ struct Popup {
             OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,face);
     }
     explicit Popup(HWND owner):dpi(GetDpiForWindow(owner)),text(font(13,L"Segoe UI")),
-        icons(font(14,L"Segoe MDL2 Assets")),background(CreateSolidBrush(theme.paper)) {
+        icons(font(14,L"Segoe MDL2 Assets")),background(CreateSolidBrush(glass::enabled()?theme.rule:theme.paper)) {
         HIGHCONTRASTW hc{sizeof(hc)};
         custom=text && icons && background &&
             !(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(hc),&hc,0) && (hc.dwFlags&HCF_HIGHCONTRASTON));
@@ -105,7 +106,11 @@ struct Popup {
         auto dc=d.hDC;
         auto rect=d.rcItem;
         auto& item=*row.item;
-        fill(dc,rect,theme.paper);
+        glass::paint(dc,rect,glass::Area::menu,theme.paper);
+        if(glass::enabled()) {
+            fill(dc,{rect.left,rect.top,rect.left+1,rect.bottom},theme.rule);
+            fill(dc,{rect.right-1,rect.top,rect.right,rect.bottom},theme.rule);
+        }
         if (item.label.empty()) {
             rect.top=(rect.top+rect.bottom)/2;
             rect.bottom=rect.top+1;
@@ -118,7 +123,8 @@ struct Popup {
         if (active) {
             RECT hover=rect;
             InflateRect(&hover,-px(6),-px(1));
-            rounded(dc,hover,theme.hover,px(5));
+            if(glass::enabled()) glass::overlay(dc,hover,theme.accent,22,px(5));
+            else rounded(dc,hover,theme.hover,px(5));
         }
         auto state=SaveDC(dc);
         SetBkMode(dc,TRANSPARENT);

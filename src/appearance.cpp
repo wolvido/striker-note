@@ -222,17 +222,8 @@ void Appearance::layout(int x,int y,int width,int height,bool visible,UINT dpi) 
         return;
     }
     int gap=px(width<px(450)?6:12);
-    bool narrow=width<px(500);
-    const wchar_t* material[]={L"Solid",narrow?L"Wallpaper":L"Wallpaper only",glass::unblurred()?(narrow?L"Clear":L"Behind · clear"):(narrow?L"Behind":L"Behind window")};
-    const wchar_t* levels[]={L"Subtle",L"Medium",L"Strong"};
-    int unit=std::min(px(136),width/4);
-    for(int i=0;i<4;++i) {
-        auto button=controls[15+i];
-        SetWindowTextW(button,i==3?levels[glass::strength()-1]:material[i]);
-        EnableWindow(button,i!=3 || glass::mode()!=glass::Mode::solid);
-        SetWindowPos(button,nullptr,x+i*unit,y,unit-px(4),px(32),
-                     SWP_NOACTIVATE|SWP_NOZORDER|(editing?SWP_HIDEWINDOW:SWP_SHOWWINDOW));
-    }
+    SetWindowTextW(controls[15],L"Window material…");
+    SetWindowPos(controls[15],nullptr,x,y,px(166),px(32),SWP_NOACTIVATE|SWP_NOZORDER|(editing?SWP_HIDEWINDOW:SWP_SHOWWINDOW));
     if(!editing) {y+=px(32)+gap; height-=px(32)+gap;}
     int rows=editing?3:2;
     int h=std::min(px(editing?104:156),(height-px(40)-rows*gap)/rows);
@@ -269,7 +260,7 @@ void Appearance::layout(int x,int y,int width,int height,bool visible,UINT dpi) 
 void Appearance::draw(const DRAWITEMSTRUCT& item,HFONT font,UINT dpi) const {
     unsigned i=item.CtlID-first;
     const auto& t=ui::colors();
-    if(i>=9) {ui::paintButton(item,font,dpi,(editing && i==9) || i==15+static_cast<unsigned>(glass::mode()),t.paper);return;}
+    if(i>=9) {ui::paintButton(item,font,dpi,editing && i==9,t.paper);return;}
     auto dc=item.hDC;
     auto savedDC=SaveDC(dc);
     auto r=item.rcItem;
@@ -277,7 +268,7 @@ void Appearance::draw(const DRAWITEMSTRUCT& item,HFONT font,UINT dpi) const {
     int w=r.right,h=r.bottom;
     bool selected=!editing && active==page*builtins+i;
     bool focus=(item.itemState&(ODS_FOCUS|ODS_SELECTED|ODS_HOTLIGHT))!=0;
-    ui::fill(dc,r,t.paper);
+    glass::paint(dc,r,glass::Area::editor,t.paper,item.hwndItem);
     ui::rounded(dc,r,selected?t.accent:focus?t.secondary:t.rule,px(9));
     int border=selected?px(2):1;
     InflateRect(&r,-border,-border);

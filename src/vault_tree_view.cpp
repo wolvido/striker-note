@@ -42,16 +42,13 @@ void VaultTreeView::resize(HWND tree) {
 }
 
 bool VaultTreeView::createTarget(HWND tree) {
-    if (target_) {
-        if ((target_->GetPixelFormat().alphaMode==D2D1_ALPHA_MODE_PREMULTIPLIED)==glass::live()) return true;
-        ink_.Reset(); background_.reset(); target_.Reset();
-    }
+    if (target_) return true;
     RECT area{};
     GetClientRect(tree, &area);
     if (area.right <= 0 || area.bottom <= 0) return false;
     const auto dpi = static_cast<float>(GetDpiForWindow(tree));
     const auto properties = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, glass::live()?D2D1_ALPHA_MODE_PREMULTIPLIED:D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
     if (FAILED(factory_->CreateHwndRenderTarget(properties,
         D2D1::HwndRenderTargetProperties(tree, D2D1::SizeU(area.right, area.bottom)),
         target_.GetAddressOf()))) return false;
@@ -60,7 +57,7 @@ bool VaultTreeView::createTarget(HWND tree) {
         target_.Reset();
         return false;
     }
-    target_->SetTextAntialiasMode(glass::live()?D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE:D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     return true;
 }
 
@@ -103,7 +100,9 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
             }
         }
         if (selected || hover == entry.item) {
-            ink_->SetColor(color(selected ? palette.selection : palette.hover));
+            auto highlight=color(selected ? palette.selection : palette.hover);
+            if(glass::enabled()){highlight=color(palette.accent);highlight.a=selected?.26f:.12f;}
+            ink_->SetColor(highlight);
             target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(1, top, right - 1, top + row), 5, 5),
                                           ink_.Get());
         }

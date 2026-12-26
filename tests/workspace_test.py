@@ -921,27 +921,33 @@ class Workspace(unittest.TestCase):
         self.launch()
         self.command(122)
         self.command(147)
-        strength=user.GetDlgItem(self.main,718)
-        self.assertEqual([text(user.GetDlgItem(self.main,i)) for i in range(715,718)],
-                         ["Solid","Wallpaper only","Behind window"])
-        for choice in (717,715,716,715):
-            user.PostMessageW(self.main,0x111,choice,0)
-            wait_for("glass selection",lambda:self.window("#32770") or
-                     bool(user.IsWindowEnabled(strength))==(choice!=715))
-            dialog=self.window("#32770")
-            if dialog:
-                self.assertIn("Windows",text(user.GetDlgItem(dialog,302)))
-                send(dialog,0x111,1,0)
-            elif choice!=715:
-                level=text(strength)
-                self.command(718)
-                self.assertNotEqual(text(strength),level)
-            self.command(107)
-            self.assertEqual(text(self.editor()),"alpha")
-            send(self.editor(),15,0,0)
-            self.command(122)
-            self.command(147)
-        self.assertFalse(user.IsWindowEnabled(strength))
+        control=lambda i:user.GetDlgItem(self.main,i)
+        self.command(715)
+        self.assertEqual([text(control(i)) for i in range(720,725)],
+                         ["Solid","Mica","Acrylic","Wallpaper only","Behind window"])
+        self.assertFalse(user.IsWindowEnabled(control(730)))
+        self.command(721)
+        self.assertFalse(user.IsWindowEnabled(control(724)))
+        self.command(722)
+        self.assertTrue(user.IsWindowEnabled(control(724)))
+        self.assertEqual([send(control(i),0x400,0,0) for i in range(730,736)],[70,30,60,40,32,40])
+        for i in range(6):
+            bar=control(730+i)
+            self.assertTrue(visible(bar))
+            send(bar,0x405,1,10+i)
+            send(self.main,0x114,8,bar)
+        self.assertEqual([send(control(i),0x400,0,0) for i in range(730,736)],list(range(10,16)))
+        user.PostMessageW(self.main,0x111,724,0)
+        dialog=wait_for("opt-in",lambda:self.window("#32770"))
+        self.assertIn("screen",text(user.GetDlgItem(dialog,302)))
+        send(dialog,0x111,2,0)
+        self.command(107)
+        self.assertEqual(text(self.editor()),"alpha")
+        self.command(122)
+        self.command(715)
+        self.command(725)
+        self.assertFalse(user.IsWindowEnabled(control(730)))
+        self.assertEqual([send(control(i),0x400,0,0) for i in range(730,736)],[70,30,60,40,32,40])
         self.assertEqual(self.a.read_bytes(),b"alpha")
 
     def test_appearance(self):
@@ -969,8 +975,12 @@ class Workspace(unittest.TestCase):
         self.assertEqual(paper(),parchment)
         self.command(709)
         def prompt(i):
+            wait_for("previous prompt closed",lambda:not self.window("#32770"))
             user.PostMessageW(self.main,0x111,i,0)
-            return wait_for("theme dialog",lambda:self.window("#32770"))
+            def ready():
+                hwnd=self.window("#32770")
+                return hwnd if hwnd and visible(hwnd) and text(hwnd) else None
+            return wait_for("theme dialog",ready)
         dialog=prompt(701)
         set_text(user.GetDlgItem(dialog,301),"#BAD")
         send(dialog,0x111,1,0)

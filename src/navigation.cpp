@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "ui.h"
+#include "glass.h"
 
 namespace {
 constexpr wchar_t splitterClass[] = L"StrikerNote.SidebarSplitter";
@@ -66,8 +67,8 @@ LRESULT CALLBACK SidebarSplitter::windowProc(HWND window, UINT message, WPARAM w
             GetClientRect(window, &area);
             const int middle = (area.right - area.left) / 2;
             const auto& theme = ui::colors();
-            ui::fill(dc, {0, 0, middle, area.bottom}, theme.sidebar);
-            ui::fill(dc, {middle, 0, area.right, area.bottom}, theme.paper);
+            glass::paint(dc,{0,0,middle,area.bottom},glass::Area::sidebar,theme.sidebar,window);
+            glass::paint(dc,{middle,0,area.right,area.bottom},glass::Area::editor,theme.paper,window);
             const bool highlighted = splitter->dragging_ || splitter->hover_;
             ui::fill(dc, {middle, 0, middle + (highlighted ? 2 : 1), area.bottom},
                      highlighted ? theme.accent : theme.rule);
@@ -188,7 +189,7 @@ void ScrollRail::paint() const {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(window_, &state);
     const auto& theme = ui::colors();
-    ui::fill(dc, state.rcPaint, theme.paper);
+    glass::paint(dc,state.rcPaint,glass::Area::editor,theme.paper,window_);
     if (thumbBottom_ > thumbTop_) {
         const auto dpi = GetDpiForWindow(window_);
         const int half = std::max(1, MulDiv(hover_ ? 3 : 2, dpi, 96));

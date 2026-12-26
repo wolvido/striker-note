@@ -2,17 +2,26 @@
 #include <windows.h>
 #include <d2d1.h>
 #include <wrl/client.h>
+#include <array>
 
 namespace glass {
-enum class Mode {solid,wallpaper,behind};
-Mode mode();
-bool unblurred();
-int strength();
-bool apply(HWND owner,Mode requested,int level);
-void refreshWallpaper();
-bool live();
-
-// The bitmap belongs to its Direct2D target, not to a document or theme.
+enum class Material {solid,mica,acrylic};
+enum class Area {sidebar,editor,tabs,menu};
+struct Settings {
+    Material material=Material::solid;
+    bool behind=false;
+    // Sidebar, editor, tabs, menus, blur radius in pixels, tint.
+    std::array<int,6> values{70,30,60,40,32,40};
+};
+constexpr UINT ready=WM_APP+74;
+const Settings& settings();
+bool enabled();
+bool apply(HWND owner,Settings next);
+void changed(HWND window,bool wallpaper=false);
+void receive(HWND window);
+void stop(HWND window);
+void paint(HDC dc,RECT rect,Area area,COLORREF tint,HWND window=nullptr);
+void overlay(HDC dc,RECT rect,COLORREF color,int percent,int radius=0);
 class Layer {
     Microsoft::WRL::ComPtr<ID2D1Bitmap> image;
     unsigned revision{};

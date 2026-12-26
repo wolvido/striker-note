@@ -5,6 +5,7 @@
 #include <algorithm>
 
 #include "ui.h"
+#include "glass.h"
 
 namespace {
 constexpr wchar_t className[] = L"StrikerNote.Tabs";
@@ -94,7 +95,7 @@ void TabStrip::paint() const {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(window_, &state);
     const auto& theme = ui::colors();
-    ui::fill(dc, state.rcPaint, theme.toolbar);
+    glass::paint(dc,state.rcPaint,glass::Area::tabs,theme.toolbar,window_);
     const auto saved = SaveDC(dc);
     SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, font_);
@@ -107,9 +108,11 @@ void TabStrip::paint() const {
         if (tab.left >= width_) break;
         const bool active = i == selected_;
         const bool hover = i == over_.index;
-        if (active || hover)
+        if(glass::enabled() && (active || hover))
+            glass::overlay(dc,tab,theme.accent,active?24:12,px(6));
+        else if (active || hover)
             ui::rounded(dc, tab, active ? theme.paper : theme.hover, px(6));
-        if (active)
+        if (active && !glass::enabled())
             ui::fill(dc, {tab.left, tab.bottom - px(6), tab.right, tab.bottom}, theme.paper);
         const auto close = closeRect(tab);
         auto title = tab;

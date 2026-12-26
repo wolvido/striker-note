@@ -557,16 +557,13 @@ void EditorView::revealCaret() {
 }
 
 bool EditorSurface::createTarget() {
-    if (target_) {
-        if ((target_->GetPixelFormat().alphaMode==D2D1_ALPHA_MODE_PREMULTIPLIED)==glass::live()) return true;
-        discardTarget();
-    }
+    if (target_) return true;
     RECT area{};
     GetClientRect(window_, &area);
     if (area.right <= 0 || area.bottom <= 0) return false;
     dpi_ = GetDpiForWindow(window_);
     const auto options = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, glass::live()?D2D1_ALPHA_MODE_PREMULTIPLIED:D2D1_ALPHA_MODE_IGNORE),
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
         static_cast<float>(dpi_), static_cast<float>(dpi_));
     if (FAILED(d2d_->CreateHwndRenderTarget(options,
             D2D1::HwndRenderTargetProperties(window_, D2D1::SizeU(area.right, area.bottom)),
@@ -583,7 +580,7 @@ bool EditorSurface::createTarget() {
             return false;
         }
     }
-    target_->SetTextAntialiasMode(glass::live()?D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE:D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     return true;
 }
 
@@ -667,7 +664,7 @@ void EditorView::paint() {
                     std::vector<DWRITE_HIT_TEST_METRICS> boxes(count);
                     if (SUCCEEDED(cell.layout->HitTestTextRange(first, last-first, inset_+cell.left, y,
                                                            boxes.data(), count, &count))) {
-                        surface_->brush_->SetColor(color(theme.selection));
+                        surface_->brush_->SetColor(glass::enabled()?D2D1::ColorF(GetRValue(theme.accent)/255.f,GetGValue(theme.accent)/255.f,GetBValue(theme.accent)/255.f,.32f):color(theme.selection));
                         for (const auto& box : boxes)
                             surface_->target_->FillRectangle(D2D1::RectF(box.left, box.top, box.left + box.width,
                                                                box.top + box.height), surface_->brush_.Get());
@@ -678,7 +675,7 @@ void EditorView::paint() {
                 const auto endCaret = caretAt(line.end);
                 const auto x = inset_ + endCaret.x;
                 const auto top = endCaret.y - viewTop + topInset;
-                surface_->brush_->SetColor(color(theme.selection));
+                surface_->brush_->SetColor(glass::enabled()?D2D1::ColorF(GetRValue(theme.accent)/255.f,GetGValue(theme.accent)/255.f,GetBValue(theme.accent)/255.f,.32f):color(theme.selection));
                 surface_->target_->FillRectangle(D2D1::RectF(x, top, x + 6, top + lineHeight), surface_->brush_.Get());
             }
             for (const auto& cell : cells) drawCell(cell, y, textColor(line));
