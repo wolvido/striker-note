@@ -1375,7 +1375,7 @@ void EditorView::contextMenu(LPARAM position) {
         menu.divider();
     }
     if (editable && !onImage && text_.find(L'\r',range.cpMin)>=static_cast<size_t>(range.cpMax)) {
-        menu.add(link,L"Add Markdown link",S::link);
+        menu.add(link,L"Add link",S::link);
         menu.divider();
     }
     menu.add(EM_SETSEL,L"Select all\tCtrl+A",S::select);

@@ -37,8 +37,8 @@ struct Popup {
         return CreateFontW(-px(size),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,face);
     }
-    explicit Popup(HWND owner):dpi(GetDpiForWindow(owner)),text(font(15,L"Segoe UI")),
-        icons(font(16,L"Segoe MDL2 Assets")),background(CreateSolidBrush(theme.paper)) {
+    explicit Popup(HWND owner):dpi(GetDpiForWindow(owner)),text(font(13,L"Segoe UI")),
+        icons(font(14,L"Segoe MDL2 Assets")),background(CreateSolidBrush(theme.paper)) {
         HIGHCONTRASTW hc{sizeof(hc)};
         custom=text && icons && background &&
             !(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(hc),&hc,0) && (hc.dwFlags&HCF_HIGHCONTRASTON));
@@ -73,12 +73,20 @@ struct Popup {
                 }
             }
             if (custom) {
-                SIZE extent{};
-                auto count=static_cast<int>(item.label.size());
-                GetTextExtentPoint32W(dc,item.label.c_str(),count,&extent);
-                int padding=item.label.find(L'\t')==item.label.npos?66:92;
+                const auto count=static_cast<int>(item.label.size());
+                const auto split=item.label.find(L'\t');
+                auto measure=[&](int start,int length) {
+                    SIZE extent{};
+                    GetTextExtentPoint32W(dc,item.label.data()+start,length,&extent);
+                    return extent.cx;
+                };
+                // Measure the two painted columns independently. A tab is not a glyph.
+                int labelLength=split==std::wstring::npos?count:static_cast<int>(split);
+                LONG width=px(34)+measure(0,labelLength)+px(12);
+                if (labelLength<count) width+=px(12)+measure(labelLength+1,count-labelLength-1);
+                if (m.hSubMenu) width+=px(12);
                 rows.push_back({{MSAA_MENU_SIG,static_cast<DWORD>(count),item.label.data()},&item,
-                    static_cast<UINT>(std::max<LONG>(px(174),extent.cx+px(padding))),
+                    static_cast<UINT>(std::max<LONG>(px(138),width)),
                     &item==&items.front()?px(5):0,&item==&items.back()?px(5):0});
                 m.fMask|=MIIM_DATA;
                 m.fType|=MFT_OWNERDRAW;
@@ -120,15 +128,15 @@ struct Popup {
         auto secondary=!item.enabled || item.danger?ink:theme.secondary;
         constexpr UINT flags=DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX;
         RECT glyph=rect;
-        glyph.left+=px(9);
-        glyph.right=glyph.left+px(25);
+        glyph.left+=px(8);
+        glyph.right=glyph.left+px(20);
         SelectObject(dc,icons);
         SetTextColor(dc,secondary);
         wchar_t ch=static_cast<wchar_t>(item.checked?Symbol::check:item.icon);
         if (ch) DrawTextW(dc,&ch,1,&glyph,flags|DT_CENTER);
         SelectObject(dc,text);
-        rect.left+=px(40);
-        rect.right-=px(16);
+        rect.left+=px(34);
+        rect.right-=px(12);
         auto split=item.label.find(L'\t');
         if (split!=item.label.npos)
             DrawTextW(dc,item.label.c_str()+split+1,-1,&rect,flags|DT_RIGHT);
@@ -147,7 +155,7 @@ struct Popup {
                 for (auto& row:popup.rows) if (&row==ptr) {
                     if (m) {
                         m->itemWidth=row.width;
-                        m->itemHeight=popup.px(row.item->label.empty()?11:32)+row.top+row.bottom;
+                        m->itemHeight=popup.px(row.item->label.empty()?9:25)+row.top+row.bottom;
                     } else popup.draw(*d,row);
                     return TRUE;
                 }
