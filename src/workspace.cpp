@@ -1,4 +1,6 @@
 #include "workspace.h"
+#include "vault_access.h"
+#include <mutex>
 #include "vault_paths.h"
 
 namespace fs = std::filesystem;
@@ -119,8 +121,12 @@ std::wstring Workspace::relocate(const fs::path& source,const fs::path& destinat
                 return L"An open note has unsaved or external changes. Resolve them before moving it.";
         } else if (withinPath(tab->path(),destination)) return L"The destination is already open.";
     }
-    if (!MoveFileExW(from.c_str(),destination.c_str(),0))
-        return L"Cannot move or rename this item. Check for an existing name or a locked file.";
+    {
+        std::unique_lock moving(vaultHandles);
+        if (!MoveFileExW(from.c_str(),destination.c_str(),0))
+            return L"Cannot move or rename this item. Check for an existing name or a locked file. (Windows error "+
+                std::to_wstring(GetLastError())+L")";
+    }
     for (auto& tab:tabs_) if (withinPath(tab->path(),from))
         *tab->location_=relocated(tab->path(),from,destination);
     auto remap=[&](NoteRef& ref) {

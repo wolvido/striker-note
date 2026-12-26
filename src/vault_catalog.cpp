@@ -1,4 +1,5 @@
 #include "vault_catalog.h"
+#include "vault_access.h"
 #include "vault_paths.h"
 
 #include <algorithm>
@@ -24,6 +25,7 @@ VaultRevision VaultCatalog::scan(const fs::path& root, const VaultRevision& prev
         auto next = std::make_shared<VaultSnapshot::Entries>();
         bool failed = retain;
         if (!retain) {
+            std::shared_lock reading(vaultHandles);
             WIN32_FIND_DATAW info{};
             const auto handle = FindFirstFileExW((folder / L"*").c_str(), FindExInfoBasic,
                 &info, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);

@@ -1,4 +1,5 @@
 #include "note_io.h"
+#include "vault_access.h"
 
 #include <windows.h>
 #include <objbase.h>
@@ -78,6 +79,7 @@ SaveResult updateExisting(const fs::path& path, const std::string& bytes, const 
 }
 
 std::string readBytes(const fs::path& path) {
+    std::shared_lock reading(vaultHandles);
     const File file{CreateFileW(path.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};

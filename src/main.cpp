@@ -1,3 +1,4 @@
+#include "dialog.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
@@ -1134,6 +1135,8 @@ public:
         POINT start;
         bool dragging=false;
         fs::path target;
+        ULONGLONG expandAt=0;
+        POINT pointer{};
     };
     std::optional<TreeGesture> gesture;
 
@@ -1173,7 +1176,12 @@ public:
             SetTimer(treeSurface,71,40,nullptr);
             g.dragging=true;
         }
-        g.target=dropFolder(pt);
+        g.pointer=pt;
+        auto target=dropFolder(pt);
+        if (g.target!=target) {
+            g.target=std::move(target);
+            g.expandAt=GetTickCount64()+550;
+        }
         SetCursor(LoadCursorW(nullptr,g.target.empty()?IDC_NO:IDC_SIZEALL));
         redrawTree();
     }
@@ -1247,14 +1255,27 @@ public:
             if (!name) return;
             target=path.parent_path()/(*name+(folder?std::wstring{}:path.extension().wstring()));
         } else if (action==explorer::move) {
-            if (destination.empty()) destination=pickPath(true,L"Move to a folder in this vault");
+            if (destination.empty()) {
+                if (!snapshot || !samePath(snapshot->root,root)) return update(L"Vault folders are still loading.",true);
+                std::vector<fs::path> choices;
+                std::vector<std::wstring> labels;
+                for (const auto& [dir,listing]:snapshot->folders) {
+                    if (withinPath(dir,path) || samePath(dir,path.parent_path())) continue;
+                    choices.push_back(dir);
+                    labels.push_back(samePath(dir,root)?L"/  Vault root":pathInVault(dir,root).generic_wstring());
+                }
+                if (choices.empty()) return ui::notice(window,L"No other folders are available. Create a destination folder first.");
+                auto index=ui::chooseFolder(window,L"Move “"+path.filename().wstring()+L"” to…",std::move(labels));
+                if (index<0) return;
+                destination=choices.at(index);
+            }
             if (destination.empty()) return;
             if (!valid(destination,root) || !fs::is_directory(destination) || withinPath(destination,path))
                 return update(L"Choose another folder inside this vault, outside the item being moved.",true);
             target=destination/path.filename();
         } else if (action==recycle) {
             const auto question=L"Delete “"+path.filename().wstring()+(folder?L"” and everything inside it?":L"”?");
-            if (MessageBoxW(window,question.c_str(),L"Striker Note",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES) return;
+            if (!ui::confirm(window,folder?L"Delete folder":L"Delete note",question,L"Delete",true)) return;
         }
         if (!valid(path,root) || path==target || !commitTitle(true)) return;
         finishRename();
@@ -1597,7 +1618,7 @@ public:
     }
 
     void showError(const wchar_t* message) const {
-        MessageBoxW(window, message, L"Striker Note", MB_OK | MB_ICONWARNING);
+        ui::notice(window,message);
     }
 
     void togglePreview() {
@@ -1711,11 +1732,10 @@ public:
                               L"\n\nDiscard the unsaved edits?";
         KillTimer(window, autosaveTimer);
         confirmingDiscard = true;
-        const int answer = MessageBoxW(window, question.c_str(), L"Striker Note",
-                                       MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING);
+        const bool answer=ui::confirm(window,L"Unsaved changes",question,L"Discard",true);
         confirmingDiscard = false;
         scheduleAutosave();
-        return answer == IDYES;
+        return answer;
     }
 
     bool confirmCloseAll() {
@@ -1899,9 +1919,8 @@ public:
             if (query!=searchPanel.queryText()) return;
             const auto old=query.substr(1,split-1), next=query.substr(split+5);
             if (!validTag(old) || !validTag(next)) return;
-            if (MessageBoxW(window,(L"Rename #"+old+L" to #"+next+
-                L" throughout this vault?\n\nThis also updates nested tags and properties. Closed files are saved individually and cannot be undone together.").c_str(),
-                L"Rename tag",MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON2)!=IDYES) return;
+            if (!ui::confirm(window,L"Rename tag",L"Rename #"+old+L" to #"+next+
+                L" throughout this vault?\n\nThis also updates nested tags and properties. Closed files are saved individually and cannot be undone together.",L"Rename")) return;
             closeSearch();
             finishRename();
             startRename(old,next,true);
@@ -2589,7 +2608,7 @@ public:
         catalog.open(window, directoryMessage, root);
     }
 
-    fs::path pickPath(bool folder,const wchar_t* caption=nullptr) {
+    fs::path pickPath(bool folder) {
         cancelLink();
         IFileOpenDialog* picker = nullptr;
         if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -2599,7 +2618,7 @@ public:
         }
         picker->SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
                            (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
-        picker->SetTitle(caption?caption:folder ? L"Open a vault in Striker Note" : L"Open a note in a new tab");
+        picker->SetTitle(folder ? L"Open a vault in Striker Note" : L"Open a note in a new tab");
         if (folder && !root.empty()) {
             IShellItem* currentFolder = nullptr;
             if (SUCCEEDED(SHCreateItemFromParsingName(root.c_str(), nullptr, IID_PPV_ARGS(&currentFolder)))) {
@@ -2755,7 +2774,8 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
             GetClientRect(sender, &viewport);
             app.treeView.paint(sender, viewport.right, app.railWidth(), app.sidebar,
                                app.gesture && app.gesture->dragging ?
-                               app.hierarchy.find(app.gesture->target) : TreeView_GetSelection(app.tree),app.contextItem);
+                               app.hierarchy.find(app.gesture->target) : TreeView_GetSelection(app.tree),app.gesture && app.gesture->dragging ?
+                               app.hierarchy.find(app.gesture->target) : app.contextItem);
             return 0;
         }
     }
@@ -2773,11 +2793,18 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
     if (app.gesture && GetCapture()==app.treeSurface) {
         POINT pt{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
         if (message==WM_TIMER && wParam==71) {
-            GetCursorPos(&pt);
-            ScreenToClient(sender,&pt);
+            pt=app.gesture->pointer;
             RECT area{};
             GetClientRect(sender,&area);
             if (PtInRect(&area,pt)) {
+                auto& g=*app.gesture;
+                if (g.expandAt && GetTickCount64()>=g.expandAt) {
+                    g.expandAt=0;
+                    auto item=app.sidebar.itemAt(pt.y);
+                    auto node=app.treeNode(item);
+                    if (node && node->folder && samePath(node->path,g.target) && !node->requested &&
+                        !TreeView_GetItemState(app.tree,item,TVIS_EXPANDED)) app.openSelected(item);
+                }
                 auto margin=app.sidebar.rowPixels()/2;
                 int direction=pt.y<margin?-1:pt.y>=area.bottom-margin?1:0;
                 if (direction) {

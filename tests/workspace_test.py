@@ -193,6 +193,20 @@ class Workspace(unittest.TestCase):
         self.assertTrue(moved.read_bytes().startswith(b"!"))
         self.assertFalse(self.a.exists())
 
+    def test_drag_hover(self):
+        dest=self.root/"Archive"/"Child"
+        dest.mkdir(parents=True)
+        self.launch(3)
+        top=((self.row//2)<<16)|60
+        second=top+(self.row<<16)
+        send(self.surface,0x201,1,second)
+        send(self.surface,0x200,1,top)
+        wait_for("folder opened on hover",lambda:self.count()==4)
+        time.sleep(.25)
+        send(self.surface,0x200,1,second)
+        send(self.surface,0x202,0,second)
+        wait_for("move to revealed folder",lambda:(dest/"A.md").exists())
+
     def test_drag_nested_folder(self):
         src=self.root/"Archive"
         (src/"Child").mkdir(parents=True)
@@ -222,6 +236,44 @@ class Workspace(unittest.TestCase):
         send(toggle,0xf5,0,0)
         wait_for("sidebar reopened",lambda:visible(self.surface))
         self.assertEqual(text(toggle),"Hide file sidebar")
+
+    def move_dialog(self,row):
+        user.PostMessageW(self.surface,0x205,0,((self.row*row+self.row//2)<<16)|60)
+        wait_for("file menu",lambda:self.window("#32768"))
+        for key in (40,40,40,40,13):
+            user.PostMessageW(self.main,256,key,1)
+        dialog=wait_for("vault folder picker",lambda:self.window("#32770"))
+        self.assertTrue(text(dialog).startswith("Move"))
+        return dialog
+
+    def test_move_note_dialog(self):
+        dest=self.root/"Projects"/"Writing"
+        dest.mkdir(parents=True)
+        self.launch(3)
+        dialog=self.move_dialog(1)
+        field=user.GetDlgItem(dialog,301)
+        results=user.GetDlgItem(dialog,303)
+        set_text(field,"nowhere")
+        self.assertEqual(send(results,0x18B,0,0),0)
+        self.assertTrue(text(user.GetDlgItem(dialog,302)))
+        set_text(field,"writing")
+        self.assertEqual(send(results,0x18B,0,0),1)
+        send(dialog,0x111,1,0)
+        wait_for("move note to nested folder",lambda:(dest/"A.md").exists())
+        self.assertFalse(self.a.exists())
+
+    def test_move_folder_dialog(self):
+        (self.root/"Archive"/"Inside").mkdir(parents=True)
+        dest=self.root/"Projects"
+        dest.mkdir()
+        self.launch(4)
+        dialog=self.move_dialog(0)
+        self.assertEqual(send(user.GetDlgItem(dialog,303),0x18B,0,0),1)
+        send(dialog,0x111,2,0)
+        self.assertTrue((self.root/"Archive"/"Inside").exists())
+        dialog=self.move_dialog(0)
+        send(dialog,0x111,1,0)
+        wait_for("move folder",lambda:(dest/"Archive"/"Inside").exists())
 
     def test_folder_menu(self):
         folder=self.root/"Parent"

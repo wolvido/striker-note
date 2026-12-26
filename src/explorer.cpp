@@ -1,3 +1,4 @@
+#include "dialog.h"
 #include "menu.h"
 #include "explorer.h"
 #include "vault_paths.h"
@@ -41,40 +42,13 @@ int menu(HWND owner,POINT pt,bool root,bool folder) {
     return menu.show(owner,pt);
 }
 
-struct Prompt { std::wstring text; bool folder,creating; };
-static INT_PTR CALLBACK dialog(HWND hwnd,UINT msg,WPARAM key,LPARAM data) {
-    if (msg==WM_INITDIALOG) {
-        auto& p=*reinterpret_cast<Prompt*>(data);
-        SetWindowLongPtrW(hwnd,DWLP_USER,data);
-        SetWindowTextW(hwnd,p.creating?L"New folder":p.folder?L"Rename folder":L"Rename note");
-        SetDlgItemTextW(hwnd,301,p.text.c_str());
-        SendDlgItemMessageW(hwnd,301,EM_SETLIMITTEXT,255,0);
-        SendDlgItemMessageW(hwnd,301,EM_SETSEL,0,-1);
-        if (p.creating) SetDlgItemTextW(hwnd,IDOK,L"Create");
-        return TRUE;
-    }
-    if (msg==WM_CTLCOLORSTATIC && GetDlgCtrlID(reinterpret_cast<HWND>(data))==302) {
-        SetTextColor(reinterpret_cast<HDC>(key),RGB(190,25,25));
-        SetBkColor(reinterpret_cast<HDC>(key),GetSysColor(COLOR_BTNFACE));
-        return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_BTNFACE));
-    }
-    if (msg!=WM_COMMAND) return FALSE;
-    if (LOWORD(key)==IDCANCEL) { EndDialog(hwnd,IDCANCEL); return TRUE; }
-    if (LOWORD(key)!=IDOK) return FALSE;
-    auto& p=*reinterpret_cast<Prompt*>(GetWindowLongPtrW(hwnd,DWLP_USER));
-    wchar_t value[256]{};
-    GetDlgItemTextW(hwnd,301,value,256);
-    auto error=Workspace::invalidTitle(value,p.folder?0:3);
-    if (value[0]==L'.') error=L"Choose a visible name without a leading dot.";
-    if (error) SetDlgItemTextW(hwnd,302,error);
-    else { p.text=value; EndDialog(hwnd,IDOK); }
-    return TRUE;
-}
 std::optional<std::wstring> prompt(HWND owner,std::wstring initial,bool folder,bool creating) {
-    Prompt p{std::move(initial),folder,creating};
-    if (DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(300),owner,dialog,
-                        reinterpret_cast<LPARAM>(&p))!=IDOK) return {};
-    return p.text;
+    return ui::askName(owner,creating?L"New folder":folder?L"Rename folder":L"Rename note",
+        std::move(initial),creating?L"Create":L"Rename",[folder](const std::wstring& name)->std::wstring {
+            if (name.starts_with(L".")) return L"Choose a visible name without a leading dot.";
+            if (auto error=Workspace::invalidTitle(name,folder?0:3)) return error;
+            return {};
+        });
 }
 
 static std::wstring uriPart(const std::wstring& s) {
@@ -123,7 +97,7 @@ bool trash(HWND owner,const fs::path& file) {
     Microsoft::WRL::ComPtr<IShellItem> item;
     BOOL aborted=TRUE;
     return SUCCEEDED(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&op))) &&
-        SUCCEEDED(op->SetOwnerWindow(owner)) && SUCCEEDED(op->SetOperationFlags(FOFX_RECYCLEONDELETE|FOF_WANTNUKEWARNING|FOF_ALLOWUNDO)) &&
+        SUCCEEDED(op->SetOwnerWindow(owner)) && SUCCEEDED(op->SetOperationFlags(FOFX_RECYCLEONDELETE|FOF_WANTNUKEWARNING|FOF_ALLOWUNDO|FOF_SILENT)) &&
         SUCCEEDED(SHCreateItemFromParsingName(file.c_str(),nullptr,IID_PPV_ARGS(&item))) &&
         SUCCEEDED(op->DeleteItem(item.Get(),nullptr)) && SUCCEEDED(op->PerformOperations()) &&
         SUCCEEDED(op->GetAnyOperationsAborted(&aborted)) && !aborted && !fs::exists(file);

@@ -1,3 +1,4 @@
+#include "dialog.h"
 #include "editor_view.h"
 #include "vault_paths.h"
 #include "note_io.h"
@@ -130,6 +131,6 @@ void EditorView::insertAttachments(HANDLE files,HBITMAP bitmap) {
         text+=L'\r';
         replace(text);
     }
-    if (failed) MessageBoxW(window_,L"Some attachments could not be inserted. Check the vault folder, file type and 64 MB limit.",
-                            L"Striker Note",MB_OK|MB_ICONWARNING);
+    if (failed) ui::notice(GetAncestor(window_,GA_ROOT),
+        L"Some attachments could not be inserted. Check the vault folder, file type and 64 MB limit.");
 }
