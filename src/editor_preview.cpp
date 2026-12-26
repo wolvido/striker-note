@@ -9,20 +9,12 @@ D2D1_COLOR_F color(COLORREF value) {
                        GetBValue(value) / 255.0f);
 }
 
-struct CalloutColors { COLORREF fill; COLORREF accent; };
-CalloutColors calloutColors(std::wstring_view type) {
-    const bool dark = ui::colors().dark;
-    if (type == L"warning" || type == L"caution" || type == L"attention")
-        return dark ? CalloutColors{RGB(56, 46, 34), RGB(236, 186, 118)}
-                    : CalloutColors{RGB(252, 247, 237), RGB(150, 92, 30)};
-    if (type == L"tip" || type == L"hint" || type == L"important" || type == L"success")
-        return dark ? CalloutColors{RGB(35, 54, 47), RGB(141, 212, 170)}
-                    : CalloutColors{RGB(239, 248, 243), RGB(47, 111, 78)};
-    if (type == L"danger" || type == L"error" || type == L"failure" || type == L"bug")
-        return dark ? CalloutColors{RGB(60, 42, 48), RGB(240, 160, 174)}
-                    : CalloutColors{RGB(252, 241, 243), RGB(161, 64, 80)};
-    return dark ? CalloutColors{RGB(35, 49, 56), RGB(147, 202, 213)}
-                : CalloutColors{RGB(239, 245, 250), RGB(53, 91, 124)};
+const ui::Callout& calloutColors(std::wstring_view type) {
+    const auto& p=ui::colors();
+    if (type==L"warning" || type==L"caution" || type==L"attention") return p.warning;
+    if (type==L"tip" || type==L"hint" || type==L"important" || type==L"success") return p.success;
+    if (type==L"danger" || type==L"error" || type==L"failure" || type==L"bug") return p.danger;
+    return p.info;
 }
 
 using Kind = MarkdownBlock::Kind;
@@ -540,7 +532,7 @@ COLORREF EditorView::textColor(const Line& line) const {
     if (block && block->kind == Kind::code &&
         (line.row == 0 || (block->closingFence && line.row + 1 == block->rows.size())))
         return ui::colors().secondary;
-    return ui::colors().text;
+    return line.heading?ui::colors().heading:ui::colors().text;
 }
 
 void EditorView::drawInlineBackgrounds(const Cell& cell, float y) {
@@ -555,8 +547,8 @@ void EditorView::drawInlineBackgrounds(const Cell& cell, float y) {
         if (FAILED(cell.layout->HitTestTextRange(run.start, run.length, x, y, boxes.data(), count, &count)))
             continue;
         const auto tint = run.style == BlockStyle::highlight
-            ? (ui::colors().dark ? RGB(99, 81, 19) : RGB(255, 235, 141))
-            : (ui::colors().dark ? RGB(43, 49, 49) : RGB(232, 237, 240));
+            ? ui::colors().highlight
+            : ui::colors().inlineCode;
         surface_->brush_->SetColor(color(tint));
         for (const auto& box : boxes)
             surface_->target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left - 1, box.top + 2,
@@ -566,14 +558,8 @@ void EditorView::drawInlineBackgrounds(const Cell& cell, float y) {
 
 void EditorView::updateCodeColors() {
     // In CodeColor order. Keep each token legible on both code surfaces.
-    static constexpr COLORREF dark[]{RGB(245, 148, 200), RGB(78, 220, 146), RGB(248, 186, 134),
-                                     RGB(149, 155, 171), RGB(77, 219, 229), RGB(232, 221, 112),
-                                     RGB(249, 112, 125)};
-    static constexpr COLORREF light[]{RGB(104, 48, 159), RGB(42, 107, 54), RGB(155, 71, 27),
-                                      RGB(82, 105, 105), RGB(17, 95, 119), RGB(117, 88, 14),
-                                      RGB(177, 38, 59)};
     for (std::size_t i = 0; i < surface_->syntaxBrushes_.size(); ++i)
-        surface_->syntaxBrushes_[i]->SetColor(color(ui::colors().dark ? dark[i] : light[i]));
+        surface_->syntaxBrushes_[i]->SetColor(color(ui::colors().syntax[i]));
 }
 
 void EditorView::drawCell(const Cell& cell, float y, COLORREF tint) {

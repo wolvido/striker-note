@@ -134,8 +134,7 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
         const float half = hot ? 3 : 2;
         const auto top = static_cast<float>(thumb.top * scale);
         const auto bottom = static_cast<float>((thumb.top + thumb.size) * scale);
-        const auto tint = palette.dark ? (hot ? RGB(135, 152, 147) : RGB(90, 103, 99)) :
-                                         (hot ? RGB(89, 111, 116) : RGB(144, 163, 166));
+        const auto tint = hot ? palette.scrollHot : palette.scroll;
         ink_->SetColor(color(tint));
         target_->FillRoundedRectangle(D2D1::RoundedRect(
             D2D1::RectF(center - half, top, center + half, bottom), half, half), ink_.Get());

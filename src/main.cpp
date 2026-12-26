@@ -1,4 +1,5 @@
 #include "dialog.h"
+#include "appearance.h"
 #include "sidebar_drag.h"
 #include <windows.h>
 #include <windowsx.h>
@@ -253,7 +254,10 @@ public:
 
     HWND hotkeysPage{}, updatesPage{}, keyFilter{}, keyList{}, keyHint{}, changeKey{}, resetKey{};
     ScrollRail keyRail;
-    bool hotkeys = true, keyError = false;
+    Appearance appearance;
+    HWND appearancePage{};
+    UINT settingsPage=hotkeysPageId;
+    bool keyError=false;
     UINT recording{};
 
     Command* selectedBinding() {
@@ -275,7 +279,7 @@ public:
         EnableWindow(resetKey, cmd && cmd->shortcut() != defaultCommands[cmd-commands.data()].shortcut());
         hint(cmd ? L"Double-click a command or press F2 to change its shortcut." :
                    L"No matching commands. Try another name or key.");
-        keyRail.update(hotkeys && settingsSelected() ? keyList : nullptr);
+        keyRail.update(settingsPage==hotkeysPageId && settingsSelected() ? keyList : nullptr);
     }
 
     void filterBindings(UINT keep = 0) {
@@ -381,7 +385,7 @@ public:
     }
 
     bool editShortcut(const MSG& msg) {
-        if (settingsSelected() && hotkeys && !searchPanel.visible()) {
+        if (settingsSelected() && settingsPage==hotkeysPageId && !searchPanel.visible()) {
             if (recording && msg.message == WM_LBUTTONDOWN) bindingSelected();
             if (msg.message == WM_KEYDOWN && msg.hwnd == keyList) {
                 if (recording) {
@@ -560,6 +564,8 @@ public:
         searchButton = control(L"BUTTON", L"Find a note", WS_TABSTOP | BS_OWNERDRAW, searchId);
         settingsButton = control(L"BUTTON", L"Settings", WS_TABSTOP | BS_OWNERDRAW, settingsId);
         settingsTitle = control(L"STATIC", L"Settings", SS_NOPREFIX);
+        appearance.create(window);
+        appearancePage=control(L"BUTTON",L"Appearance",WS_TABSTOP|BS_OWNERDRAW,Appearance::pageId);
         hotkeysPage = control(L"BUTTON", L"Keyboard shortcuts", WS_TABSTOP | BS_OWNERDRAW, hotkeysPageId);
         updatesPage = control(L"BUTTON", L"Updates", WS_TABSTOP | BS_OWNERDRAW, updatesPageId);
         keyFilter = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, filterId);
@@ -571,7 +577,7 @@ public:
         keyHint = control(L"STATIC", L"", SS_NOPREFIX, keyHintId);
         changeKey = control(L"BUTTON", L"Change shortcut", WS_TABSTOP | BS_OWNERDRAW, changeKeyId);
         resetKey = control(L"BUTTON", L"Restore default", WS_TABSTOP | BS_OWNERDRAW, resetKeyId);
-        if (!keyList || !keyFilter || !keyHint || !changeKey || !resetKey || !hotkeysPage || !updatesPage ||
+        if (!keyList || !keyFilter || !keyHint || !changeKey || !resetKey || !appearancePage || !hotkeysPage || !updatesPage ||
             !keyRail.attach(window, instance)) return false;
         SetWindowSubclass(keyList, [](HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
             if (event == WM_NCPAINT) return 0;
@@ -861,13 +867,17 @@ public:
         const int settingsWidth = std::clamp(bodyWidth - px(48), 0, px(750));
         const int settingsLeft = left + (bodyWidth - settingsWidth) / 2;
         const UINT page = settingsSelected() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
-        const UINT keys = settingsSelected() && hotkeys ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
-        const UINT updates = settingsSelected() && !hotkeys ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        const UINT keys = settingsSelected() && settingsPage==hotkeysPageId ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        const UINT updates = settingsSelected() && settingsPage==updatesPageId ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
         const int y = top + px(128);
         const int bottom = top + bodyHeight - px(16);
         place(settingsTitle, settingsLeft, top + px(12), settingsWidth, px(50), page);
-        place(hotkeysPage, settingsLeft, top + px(71), px(169), px(34), page);
-        place(updatesPage, settingsLeft + px(177), top + px(71), px(100), px(34), page);
+        int nav=std::min(px(132),settingsWidth/3);
+        SetWindowTextW(hotkeysPage,nav<px(125)?L"Shortcuts":L"Keyboard shortcuts");
+        int keysWidth=std::min(px(170),settingsWidth-nav*2);
+        place(hotkeysPage,settingsLeft,top+px(71),keysWidth-px(5),px(34),page);
+        place(appearancePage,settingsLeft+keysWidth,top+px(71),nav-px(5),px(34),page);
+        place(updatesPage,settingsLeft+keysWidth+nav,top+px(71),nav-px(5),px(34),page);
         place(keyFilter, settingsLeft, y, settingsWidth, px(26), keys);
         place(keyList, settingsLeft, y + px(36), settingsWidth, std::max(0,bottom-y-px(120)), keys);
         place(keyHint, settingsLeft, bottom-px(78), settingsWidth, px(38), keys);
@@ -885,6 +895,8 @@ public:
             if (damage) DeleteObject(damage);
             return;
         }
+        appearance.layout(settingsLeft,y,settingsWidth,bottom-y,
+                          settingsSelected() && settingsPage==Appearance::pageId,GetDpiForWindow(window));
         if (!previousSidebar)
             SetWindowTextW(maximizeButton, IsZoomed(window) ? L"Restore window" : L"Maximize");
         syncScrollbars();
@@ -992,7 +1004,7 @@ public:
 
     void syncScrollbars() {
         syncTreeSize();
-        keyRail.update(settingsSelected() && hotkeys ? keyList : nullptr);
+        keyRail.update(settingsSelected() && settingsPage==hotkeysPageId ? keyList : nullptr);
         const auto edge = draggingSidebar ? std::optional<int>(workspace().area.right) : std::nullopt;
         editorRail.update(settingsSelected() ? nullptr : editorView(), edge);
     }
@@ -1565,7 +1577,8 @@ public:
     }
 
     void focusSettings() {
-        if (hotkeys) {
+        if (settingsPage==Appearance::pageId) return appearance.focus();
+        if (settingsPage==hotkeysPageId) {
             filterBindings();
             SetFocus(keyFilter);
             SendMessageW(keyFilter, EM_SETSEL, 0, -1);
@@ -1643,7 +1656,7 @@ public:
         if (!confirmCloseAll()) return;
         if (updater.launch(window)) DestroyWindow(window);
         else {
-            hotkeys = false;
+            settingsPage=updatesPageId;
             showSettings();
             SetWindowTextW(updateStatus, L"Windows couldn't open the setup wizard. Choose Install update to retry.");
         }
@@ -1673,11 +1686,20 @@ public:
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 
-    void toggleTheme() {
+    void chooseTheme(UINT id) {
         stopWheel();
-        ui::setDark(!ui::colors().dark);
-        setSetting(L"Theme", ui::colors().dark ? L"dark" : L"light");
+        if (id==themeId) appearance.toggle();
+        else appearance.click(id);
+        setSetting(L"Theme",ui::colors().dark?L"dark":L"light");
+        setSetting(L"LightTheme",appearance.preferred(false));
+        setSetting(L"DarkTheme",appearance.preferred(true));
+        if (id!=themeId) setSetting(L"CustomThemes",appearance.saved());
+        if (settingsSelected()) layout();
         applyTheme(true);
+    }
+
+    void toggleTheme() {
+        chooseTheme(themeId);
         if (current() && !settingsSelected()) SetFocus(editorView());
     }
 
@@ -2960,12 +2982,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             const HWND child = reinterpret_cast<HWND>(lParam);
             const HDC dc = reinterpret_cast<HDC>(wParam);
             const auto& theme = ui::colors();
-            const auto error = theme.dark ? RGB(255, 124, 133) : RGB(170, 29, 43);
+            const auto error = theme.error;
             SetTextColor(dc, child == app->keyHint ? (app->keyError ? error : theme.secondary) :
                          child == app->feedback ? (app->feedbackError ? error : theme.accent) :
                          child == app->updateStatus && (app->updater.state == Updater::State::checkFailed ||
                              app->updater.state == Updater::State::downloadFailed) ? error :
-                         child == app->title ? theme.accent :
+                         child == app->title ? theme.heading :
                          child == app->status || child == app->emptyState || child == app->findStatus
                              ? theme.secondary : theme.text);
             const COLORREF surface = child == app->vaultName
@@ -3017,12 +3039,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 RestoreDC(dc, saved);
                 return TRUE;
             }
+            if (item->CtlID>=Appearance::first && item->CtlID<Appearance::first+Appearance::buttons) {
+                app->appearance.draw(*item,app->uiFont,GetDpiForWindow(window));
+                return TRUE;
+            }
             if (item->CtlID == bindingsId) { app->drawBinding(*item); return TRUE; }
             if (item->CtlType == ODT_BUTTON) {
                 if (!app->drawIconButton(*item))
                     ui::paintButton(*item, app->uiFont, GetDpiForWindow(window),
                                     item->CtlID == undoMoveId || item->CtlID == newNoteId || item->CtlID == changeKeyId ||
-                                    item->CtlID == (app->hotkeys ? hotkeysPageId : updatesPageId), ui::colors().paper);
+                                    item->CtlID == app->settingsPage, ui::colors().paper);
                 return TRUE;
             }
             break;
@@ -3051,8 +3077,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         case WM_COMMAND:
             if (LOWORD(wParam)==undoMoveId) { app->undoMove(); return 0; }
-            if (LOWORD(wParam) == hotkeysPageId || LOWORD(wParam) == updatesPageId) {
-                app->hotkeys = LOWORD(wParam) == hotkeysPageId;
+            if (LOWORD(wParam)>=Appearance::first && LOWORD(wParam)<Appearance::first+Appearance::buttons) {
+                app->chooseTheme(LOWORD(wParam));
+            }
+            else if (LOWORD(wParam)==Appearance::pageId || LOWORD(wParam)==hotkeysPageId || LOWORD(wParam)==updatesPageId) {
+                app->appearance.cancel();
+                app->settingsPage=LOWORD(wParam);
                 app->layout();
                 app->focusSettings();
             }
@@ -3257,7 +3287,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     type.hInstance = instance;
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(appIconId));
-    ui::setDark(getSetting(L"Theme") == L"dark");
+    app.appearance.load(getSetting(L"CustomThemes"),getSetting(L"LightTheme"),
+                        getSetting(L"DarkTheme"),getSetting(L"Theme")==L"dark");
     type.hbrBackground = CreateSolidBrush(ui::colors().paper);
     type.lpszClassName = windowClass;
     RegisterClassW(&type);

@@ -181,7 +181,7 @@ INT_PTR CALLBACK proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
             auto dc=reinterpret_cast<HDC>(w);
             const bool detail=GetDlgCtrlID(reinterpret_cast<HWND>(l))==description;
             auto bg=msg==WM_CTLCOLOREDIT?theme.sidebar:theme.paper;
-            auto red=theme.dark?RGB(255,111,111):RGB(182,28,35);
+            auto red=theme.error;
             SetTextColor(dc,detail?(p->kind==Kind::name || p->destructive || (p->list && !IsWindowEnabled(GetDlgItem(hwnd,IDOK)))?red:theme.secondary):theme.text);
             SetBkColor(dc,bg);
             SetDCBrushColor(dc,bg);

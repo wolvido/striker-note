@@ -618,7 +618,7 @@ void EditorView::paint() {
     surface_->images_.beginFrame();
     surface_->target_->BeginDraw();
     surface_->target_->Clear(color(theme.paper));
-    surface_->linkBrush_->SetColor(color(theme.accent));
+    surface_->linkBrush_->SetColor(color(theme.link));
     surface_->codeBrush_->SetColor(color(theme.code));
     updateCodeColors();
     surface_->target_->PushAxisAlignedClip(D2D1::RectF(0, topInset, viewportWidth(), topInset + page()),
@@ -635,7 +635,7 @@ void EditorView::paint() {
                 const auto first = i - line.row;
                 const auto top = lines_[first].top - viewTop + topInset;
                 const auto bottom = lines_[first + block->rows.size() - 1].bottom - viewTop + topInset;
-                surface_->brush_->SetColor(color(theme.dark ? RGB(13, 15, 16) : RGB(239, 243, 246)));
+                surface_->brush_->SetColor(color(theme.codeBlock));
                 surface_->target_->FillRoundedRectangle(D2D1::RoundedRect(
                     D2D1::RectF(inset_ + nestingInset(line), top, inset_ + layoutWidth_, bottom), 8, 8), surface_->brush_.Get());
             }

@@ -193,8 +193,7 @@ void ScrollRail::paint() const {
         const auto dpi = GetDpiForWindow(window_);
         const int half = std::max(1, MulDiv(hover_ ? 3 : 2, dpi, 96));
         const int center = (area_.right - area_.left) / 2;
-        const auto tint = theme.dark ? (hover_ ? RGB(135, 152, 147) : RGB(90, 103, 99)) :
-                                       (hover_ ? RGB(118, 141, 139) : RGB(177, 190, 188));
+        const auto tint = hover_ ? theme.scrollHot : theme.scroll;
         ui::rounded(dc, {center - half, thumbTop_, center + half, thumbBottom_}, tint, half);
     }
     EndPaint(window_, &state);

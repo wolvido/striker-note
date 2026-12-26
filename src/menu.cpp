@@ -122,8 +122,8 @@ struct Popup {
         }
         auto state=SaveDC(dc);
         SetBkMode(dc,TRANSPARENT);
-        const auto muted=theme.dark?RGB(130,138,140):RGB(135,141,143);
-        const auto danger=theme.dark?RGB(255,100,105):RGB(192,32,43);
+        const auto muted=theme.muted;
+        const auto danger=theme.error;
         auto ink=!item.enabled?muted:item.danger?danger:theme.text;
         auto secondary=!item.enabled || item.danger?ink:theme.secondary;
         constexpr UINT flags=DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX;

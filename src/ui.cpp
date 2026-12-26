@@ -4,21 +4,52 @@
 
 namespace ui {
 namespace {
-constexpr Palette light{
-    RGB(255, 255, 255), RGB(245, 246, 247), RGB(244, 246, 247), RGB(221, 226, 229),
-    RGB(31, 43, 48), RGB(77, 97, 103), RGB(29, 112, 109), RGB(230, 239, 239),
-    RGB(217, 235, 232), RGB(31, 104, 101), RGB(255, 255, 255), RGB(130, 57, 32), false
-};
-constexpr Palette dark{
-    RGB(29, 31, 31), RGB(36, 39, 39), RGB(37, 40, 40), RGB(52, 57, 57),
-    RGB(224, 228, 227), RGB(166, 175, 173), RGB(124, 201, 182), RGB(46, 53, 51),
-    RGB(49, 63, 59), RGB(100, 170, 159), RGB(19, 31, 32), RGB(234, 171, 141), true
-};
-bool darkTheme = false;
-} // namespace
+COLORREF blend(COLORREF a,COLORREF b,int percent) {
+    auto mix=[&](int x,int y){return (x*(100-percent)+y*percent)/100;};
+    return RGB(mix(GetRValue(a),GetRValue(b)),mix(GetGValue(a),GetGValue(b)),mix(GetBValue(a),GetBValue(b)));
+}
+}
 
-const Palette& colors() { return darkTheme ? dark : light; }
-void setDark(bool value) { darkTheme = value; }
+Palette resolve(Palette p) {
+    p.hover=blend(p.sidebar,p.accent,10);
+    p.selection=blend(p.paper,p.accent,p.dark?24:18);
+    p.toolbar=p.sidebar;
+    p.rule=blend(p.sidebar,p.text,13);
+    p.action=p.accent;
+    int brightness=GetRValue(p.accent)*299+GetGValue(p.accent)*587+GetBValue(p.accent)*114;
+    p.actionText=brightness>148000?RGB(12,17,20):RGB(255,255,255);
+    p.codeBlock=blend(p.paper,p.dark?RGB(0,0,0):p.secondary,p.dark?48:8);
+    p.inlineCode=blend(p.paper,p.secondary,15);
+    p.highlight=p.dark?RGB(99,81,19):RGB(255,235,141);
+    p.error=p.dark?RGB(255,124,133):RGB(170,29,43);
+    p.scroll=blend(p.sidebar,p.secondary,47);
+    p.scrollHot=blend(p.sidebar,p.secondary,82);
+    p.muted=blend(p.paper,p.text,52);
+    constexpr std::array<COLORREF,7> dark{RGB(245,148,200),RGB(78,220,146),RGB(248,186,134),
+        RGB(149,155,171),RGB(77,219,229),RGB(232,221,112),RGB(249,112,125)};
+    constexpr std::array<COLORREF,7> light{RGB(104,48,159),RGB(42,107,54),RGB(155,71,27),
+        RGB(82,105,105),RGB(17,95,119),RGB(117,88,14),RGB(177,38,59)};
+    p.syntax=p.dark?dark:light;
+    auto callout=[&](COLORREF ink){return Callout{blend(p.paper,ink,p.dark?13:8),ink};};
+    p.warning=callout(p.dark?RGB(236,186,118):RGB(150,92,30));
+    p.success=callout(p.dark?RGB(141,212,170):RGB(47,111,78));
+    p.danger=callout(p.error);
+    p.info=callout(p.link);
+    return p;
+}
+
+Palette defaultLight() {
+    Palette p{};
+    p.paper=RGB(255,255,255); p.sidebar=RGB(245,246,247);
+    p.text=RGB(31,43,48); p.secondary=RGB(77,97,103);
+    p.heading=p.link=p.accent=RGB(33,122,112); p.code=RGB(130,57,32);
+    return resolve(p);
+}
+namespace {
+Palette current=defaultLight();
+}
+const Palette& colors() {return current;}
+void setPalette(const Palette& palette) {current=palette;}
 
 void fill(HDC dc, const RECT& rect, COLORREF color) {
     const auto brush = GetStockObject(DC_BRUSH);
