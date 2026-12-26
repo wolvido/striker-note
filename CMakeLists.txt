@@ -38,7 +38,7 @@ target_link_libraries(StrikerCore PRIVATE StrikerLexilla ole32)
 
 add_executable(StrikerNote WIN32 src/main.cpp src/explorer.cpp src/workspace.cpp src/navigation.cpp src/editor_view.cpp
   src/editor_images.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/tabs.cpp src/dialog.cpp src/menu.cpp src/ui.cpp src/vault_search.cpp src/search_store.cpp
-  src/search_panel.cpp src/updater.cpp src/vault_tree.cpp src/vault_tree_view.cpp src/windows.rc)
+  src/search_panel.cpp src/updater.cpp src/vault_tree.cpp src/sidebar_drag.cpp src/vault_tree_view.cpp src/windows.rc)
 set_source_files_properties(src/windows.rc PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/striker.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/striker.ico")
 target_link_libraries(StrikerNote PRIVATE StrikerCore comctl32 ole32 shell32 uuid gdi32 advapi32 uxtheme imm32 windowscodecs d2d1 dwrite d3d11 shlwapi $<$<BOOL:${MSVC}>:windowsapp> dwmapi winhttp bcrypt)

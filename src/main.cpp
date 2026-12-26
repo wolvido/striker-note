@@ -1,4 +1,5 @@
 #include "dialog.h"
+#include "sidebar_drag.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
@@ -77,6 +78,8 @@ constexpr UINT newTabId = 128;
 constexpr UINT newNoteId = 129;
 constexpr UINT goToId = 130;
 constexpr UINT loadingId = 131;
+constexpr UINT undoMoveId=146;
+constexpr UINT_PTR undoMoveTimer=7;
 constexpr UINT hotkeysPageId = 139, updatesPageId = 140, filterId = 141, bindingsId = 142,
                changeKeyId = 143, resetKeyId = 144, keyHintId = 145;
 constexpr UINT paletteId = 132, insertLinkId = 138;
@@ -432,7 +435,17 @@ public:
     HWND treeSurface{};
     HWND vaultName{};
     HWND emptyState{}, newNoteButton{}, goToButton{}, loading{};
-    HWND status{};
+    HWND status{},undoMoveButton{};
+    struct MoveRecord {
+        fs::path original,current;
+        DWORD volume,high,low;
+        FILETIME created;
+        bool matches(const BY_HANDLE_FILE_INFORMATION& info) const {
+            return volume==info.dwVolumeSerialNumber && high==info.nFileIndexHigh &&
+                   low==info.nFileIndexLow && CompareFileTime(&created,&info.ftCreationTime)==0;
+        }
+    };
+    std::optional<MoveRecord> recentMove;
     HWND searchButton{};
     HWND findInput{}, findPrevious{}, findNext{}, findClose{}, findStatus{};
     HWND settingsButton{}, settingsTitle{}, settingsVersion{}, updateCheck{}, updateInstall{},
@@ -606,10 +619,11 @@ public:
             TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOSCROLL | TVS_NOTOOLTIPS,
             0, 0, 0, 0, window, nullptr, instance, nullptr);
         emptyState = control(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS);
+        undoMoveButton=control(L"BUTTON",L"Undo",WS_TABSTOP|BS_OWNERDRAW,undoMoveId);
         status = control(L"STATIC", L"", SS_LEFTNOWORDWRAP | SS_CENTERIMAGE | SS_PATHELLIPSIS);
         if (!loading || !newNoteButton || !goToButton || !title || !feedback || !previewButton || !themeButton || !sidebarButton ||
             !minimizeButton || !maximizeButton || !closeWindowButton || !vaultName ||
-            !emptyState || !treeSurface || !tree || !status || !searchButton || !findInput ||
+            !emptyState || !treeSurface || !tree || !undoMoveButton || !status || !searchButton || !findInput ||
             !findPrevious || !findNext || !findClose || !findStatus || !settingsButton ||
             !settingsTitle || !settingsVersion || !updateCheck || !updateInstall || !updateAuto ||
             !updateStatus || !updateProgress)
@@ -807,8 +821,10 @@ public:
         place(emptyState, left + px(20), actionY - px(54),
               std::max(0, bodyWidth - px(40)), px(32),
               !current() && !settingsSelected() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
-        place(status, left + px(20), footer,
-              std::max(0, (view.sidebar ? previewX : settingsX) - left - px(28)), view.footer);
+        const int statusRight=(view.sidebar ? previewX : settingsX)-px(8);
+        place(status,left+px(20),footer,std::max(0,statusRight-left-px(recentMove?92:20)),view.footer);
+        place(undoMoveButton,statusRight-px(65),footer+px(3),px(65),view.footer-px(6),
+              recentMove?SWP_SHOWWINDOW:SWP_HIDEWINDOW);
         const auto inset = px(EditorView::sideInset);
         const auto columnWidth = std::max(0, bodyWidth - 2 * inset);
         place(feedback, left + inset, top + px(current() ? 89 : 32), columnWidth, px(48),
@@ -992,7 +1008,7 @@ public:
     }
 
     void stopFrameClockIfIdle() {
-        if (pendingSidebarWidth || wheel.active() || sidebar.active()) return;
+        if (pendingSidebarWidth || wheel.active() || sidebar.active() || draggingTree()) return;
         if (frameClockArmed) {
             CancelWaitableTimer(frameClock);
             frameClockArmed = false;
@@ -1023,9 +1039,10 @@ public:
             }
         }
         const auto now = SidebarLayout::Clock::now();
-        const bool drawTree = sidebar.active();
+        bool drawTree = sidebar.active();
         const bool drawEditor = current() && wheel.active();
         if (drawTree) sidebar.advance(now);
+        if (draggingTree()) drawTree=dragFrame(now,drawTree);
         if (drawEditor) {
             double offset = 0;
             wheel.advanceView(offset, now);
@@ -1130,15 +1147,8 @@ public:
         return true;
     }
 
-    struct TreeGesture {
-        fs::path source;
-        POINT start;
-        bool dragging=false;
-        fs::path target;
-        ULONGLONG expandAt=0;
-        POINT pointer{};
-    };
-    std::optional<TreeGesture> gesture;
+    std::optional<SidebarDrag> gesture;
+    bool draggingTree() const { return gesture && gesture->active; }
 
     const VaultTree::Node* treeNode(HTREEITEM handle) const {
         TVITEMW item{};
@@ -1148,58 +1158,58 @@ public:
         return reinterpret_cast<const VaultTree::Node*>(item.lParam);
     }
 
-    fs::path dropFolder(POINT pt) const {
-        RECT area{};
-        GetClientRect(treeSurface,&area);
-        auto source=gesture->source;
-        fs::path folder;
-        if (PtInRect(&area,pt) && pt.x<area.right-railWidth()) {
-            auto node=treeNode(sidebar.itemAt(pt.y));
-            if (node && samePath(node->path,source)) return {};
-            folder=!node?root:node->folder?node->path:node->path.parent_path();
-        } else {
-            MapWindowPoints(treeSurface,nullptr,&pt,1);
-            GetWindowRect(vaultName,&area);
-            if (!PtInRect(&area,pt)) return {};
-            folder=root;
+    void dragTree(POINT pt) {
+        const bool started=draggingTree();
+        gesture->move(pt,sidebar,treeNode(sidebar.itemAt(pt.y)),SidebarLayout::Clock::now());
+        if (!draggingTree()) return;
+        if (!started) {
+            stopTreeWheel();
+            armFrameClock();
         }
-        if (withinPath(folder,source) || samePath(source.parent_path(),folder)) return {};
-        return folder;
+        redrawTree();
     }
 
-    void dragTree(POINT pt) {
-        auto& g=*gesture;
-        if (!g.dragging && abs(pt.x-g.start.x)<GetSystemMetrics(SM_CXDRAG) &&
-            abs(pt.y-g.start.y)<GetSystemMetrics(SM_CYDRAG)) return;
-        if (!g.dragging) {
-            stopTreeWheel();
-            SetTimer(treeSurface,71,40,nullptr);
-            g.dragging=true;
+    bool dragFrame(SidebarLayout::Time now,bool changed) {
+        auto& drag=*gesture;
+        changed=drag.scroll(sidebar,now) || changed;
+        auto node=treeNode(sidebar.itemAt(drag.pointer.y));
+        if (changed) drag.move(drag.pointer,sidebar,node,now);
+        if (drag.shouldExpand(node,now) && !(TreeView_GetItemState(tree,node->item,TVIS_EXPANDED)&TVIS_EXPANDED)) {
+            drag.opened.push_back(node->path);
+            openSelected(node->item);
         }
-        g.pointer=pt;
-        auto target=dropFolder(pt);
-        if (g.target!=target) {
-            g.target=std::move(target);
-            g.expandAt=GetTickCount64()+550;
+        return changed;
+    }
+
+    void cancelTreeDrag() {
+        if (!gesture) return;
+        auto opened=std::move(gesture->opened);
+        gesture.reset();
+        for (auto it=opened.rbegin();it!=opened.rend();++it) {
+            auto item=hierarchy.find(*it);
+            auto node=treeNode(item);
+            if (node && node->folder && (node->requested || (TreeView_GetItemState(tree,item,TVIS_EXPANDED)&TVIS_EXPANDED)))
+                openSelected(item);
         }
-        SetCursor(LoadCursorW(nullptr,g.target.empty()?IDC_NO:IDC_SIZEALL));
-        redrawTree();
     }
 
     void endTreeClick(POINT pt) {
-        if (gesture->dragging) gesture->target=dropFolder(pt);
-        auto g=std::move(*gesture);
-        gesture.reset();
+        bool dragged=draggingTree();
+        if (dragged) gesture->move(pt,sidebar,treeNode(sidebar.itemAt(pt.y)),SidebarLayout::Clock::now());
+        auto source=gesture->source;
+        auto target=gesture->target;
+        if (target.empty()) cancelTreeDrag();
+        else gesture.reset();
         ReleaseCapture();
         redrawTree();
-        if (!g.dragging) {
-            auto item=hierarchy.find(g.source);
+        if (!dragged) {
+            auto item=hierarchy.find(source);
             if (item && item==sidebar.itemAt(pt.y)) {
                 TreeView_SelectItem(tree,item);
                 openSelected(item);
                 redrawTree();
             }
-        } else if (!g.target.empty()) treeAction(explorer::move,g.source,g.target);
+        } else if (!target.empty()) treeAction(explorer::move,source,target);
     }
 
     HTREEITEM contextItem{};
@@ -1223,7 +1233,32 @@ public:
         if (action) treeAction(action,path);
     }
 
-    void treeAction(int action,fs::path path,fs::path destination={}) try {
+    static std::optional<BY_HANDLE_FILE_INFORMATION> identity(const fs::path& path) {
+        HANDLE file=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        if (file==INVALID_HANDLE_VALUE) return {};
+        BY_HANDLE_FILE_INFORMATION info{};
+        auto ok=GetFileInformationByHandle(file,&info);
+        CloseHandle(file);
+        if (!ok) return {};
+        return info;
+    }
+
+    void dismissMove() {
+        KillTimer(window,undoMoveTimer);
+        recentMove.reset();
+        layout();
+        refreshFooter();
+    }
+
+    void undoMove() {
+        if (!recentMove) return;
+        auto record=*recentMove;
+        dismissMove();
+        treeAction(explorer::move,record.current,record.original.parent_path(),&record);
+    }
+
+    void treeAction(int action,fs::path path,fs::path destination={},const MoveRecord* undo=nullptr) try {
         using namespace explorer;
         if (!valid(path,root)) return update(L"Choose a visible item inside this vault.",true);
         const bool folder=fs::is_directory(path);
@@ -1272,7 +1307,17 @@ public:
             if (destination.empty()) return;
             if (!valid(destination,root) || !fs::is_directory(destination) || withinPath(destination,path))
                 return update(L"Choose another folder inside this vault, outside the item being moved.",true);
-            target=destination/path.filename();
+            if (samePath(destination,path.parent_path())) return;
+            target=undo?undo->original:destination/path.filename();
+            if (fs::exists(target)) {
+                if (undo) return update(L"Cannot undo. The original name is already in use.",true);
+                auto base=folder?path.filename():path.stem();
+                auto suffix=folder?std::wstring{}:path.extension().wstring();
+                for (int i=2;fs::exists(target);++i)
+                    target=destination/(base.wstring()+L" ("+std::to_wstring(i)+L")"+suffix);
+                if (!ui::confirm(window,L"Name already in use",
+                    L"Keep the existing item and move this one as “"+target.filename().wstring()+L"”?",L"Keep both")) return;
+            }
         } else if (action==recycle) {
             const auto question=L"Delete “"+path.filename().wstring()+(folder?L"” and everything inside it?":L"”?");
             if (!ui::confirm(window,folder?L"Delete folder":L"Delete note",question,L"Delete",true)) return;
@@ -1298,12 +1343,21 @@ public:
             documents.forget(path);
         } else {
             if (target.empty()) return;
+            auto info=identity(path);
+            if (undo && (!info || !undo->matches(*info)))
+                return update(L"Cannot undo. The moved item has changed.",true);
             auto error=documents.relocate(path,target);
             if (!error.empty()) return update(error,true);
             for (auto& doc:tabs()) if (withinPath(doc->path(),target))
                 doc->view.imageLocation(root,doc->path().parent_path());
             resetTitle();
             startRename(path,target,false);
+            if (action==explorer::move && !undo && info) {
+                recentMove=MoveRecord{path,target,info->dwVolumeSerialNumber,info->nFileIndexHigh,
+                                      info->nFileIndexLow,info->ftCreationTime};
+                SetTimer(window,undoMoveTimer,9000,nullptr);
+                layout();
+            }
         }
         setSetting(L"LastNote",current()?note().native():L"");
         catalog.refresh();
@@ -1333,7 +1387,7 @@ public:
         }
         if (auto node=treeNode(sidebar.itemAt(y))) {
             SetCapture(treeSurface);
-            gesture=TreeGesture{node->path,{x,y},false,{}};
+            gesture.emplace(treeSurface,vaultName,root,*node,POINT{x,y},railWidth());
         }
     }
 
@@ -1352,7 +1406,7 @@ public:
     }
 
     void armFrameClock() {
-        if (pendingSidebarWidth || wheel.active() || sidebar.active()) {
+        if (pendingSidebarWidth || wheel.active() || sidebar.active() || draggingTree()) {
             if (frameClockArmed || frameTimerArmed) return;
             if (frameClock) {
                 DWM_TIMING_INFO timing{};
@@ -1400,7 +1454,8 @@ public:
                 const auto dpi = GetDpiForWindow(window);
                 const int iconWidth = MulDiv(23, dpi, 96);
                 const auto& rect = item.rcItem;
-                ui::paintIconButton(item, dpi, ui::Icon::switchVault, theme.sidebar, iconWidth);
+                const bool dropRoot=draggingTree() && gesture->target==root;
+                ui::paintIconButton(item, dpi, ui::Icon::switchVault, dropRoot?theme.selection:theme.sidebar, iconWidth);
                 auto label = rect;
                 label.left += iconWidth;
                 label.right -= MulDiv(5, dpi, 96);
@@ -1408,7 +1463,7 @@ public:
                 SelectObject(item.hDC, headingFont);
                 SetTextColor(item.hDC, theme.text);
                 SetBkMode(item.hDC, TRANSPARENT);
-                const auto name = root.empty() ? L"Open vault" : root.filename().wstring().empty()
+                const auto name = dropRoot ? L"Move to vault root" : root.empty() ? L"Open vault" : root.filename().wstring().empty()
                                   ? root.wstring() : root.filename().wstring();
                 DrawTextW(item.hDC, name.c_str(), -1, &label,
                           DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -1481,12 +1536,21 @@ public:
             feedbackVisible = showFeedback;
             layout();
         }
+        refreshFooter();
+    }
+
+    void refreshFooter() {
         const auto relative = pathInVault(note(), root);
-        const auto footer = current() ? (relative.empty() ? note() : relative).wstring() +
+        auto footer = current() ? (relative.empty() ? note() : relative).wstring() +
             (livePreview ? L"    Live Preview" : L"    Source") +
             (dirty() ? (current()->session.error().empty() ? L"  ·  Saving…" : L"  ·  Unsaved") : L"  ·  UTF-8") :
             root.empty() ? L"Open a vault to start writing." : L"Ctrl+P   Command palette";
-        SetWindowTextW(status, settingsSelected() ? L"" : footer.c_str());
+        if (recentMove) {
+            auto parent=recentMove->current.parent_path();
+            footer=L"Moved "+recentMove->original.filename().wstring()+L" to "+
+                (parent==root?L"vault root":pathInVault(parent,root).generic_wstring());
+        }
+        SetWindowTextW(status,settingsSelected() && !recentMove?L"":footer.c_str());
     }
 
     void showSettings() {
@@ -2580,6 +2644,7 @@ public:
     }
 
     void openRoot(const fs::path& path, const fs::path& restore = {}) {
+        if (recentMove) dismissMove();
         searchPanel.hide();
         finding = false;
         findMatches.clear();
@@ -2772,10 +2837,11 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
         if (message == WM_PAINT) {
             RECT viewport{};
             GetClientRect(sender, &viewport);
-            app.treeView.paint(sender, viewport.right, app.railWidth(), app.sidebar,
-                               app.gesture && app.gesture->dragging ?
-                               app.hierarchy.find(app.gesture->target) : TreeView_GetSelection(app.tree),app.gesture && app.gesture->dragging ?
-                               app.hierarchy.find(app.gesture->target) : app.contextItem);
+            auto drag=app.draggingTree()?&*app.gesture:nullptr;
+            app.treeView.paint(sender,viewport.right,app.railWidth(),app.sidebar,
+                               drag?nullptr:TreeView_GetSelection(app.tree),app.contextItem,app.tree,
+                               drag?app.hierarchy.find(drag->source):nullptr,
+                               drag && drag->target!=app.root?app.hierarchy.find(drag->target):nullptr);
             return 0;
         }
     }
@@ -2785,35 +2851,13 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
     }
     if (message==WM_CAPTURECHANGED) {
-        KillTimer(app.treeSurface,71);
         app.thumbGrab.reset();
-        app.gesture.reset();
+        app.cancelTreeDrag();
         app.redrawTree();
     }
     if (app.gesture && GetCapture()==app.treeSurface) {
         POINT pt{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
-        if (message==WM_TIMER && wParam==71) {
-            pt=app.gesture->pointer;
-            RECT area{};
-            GetClientRect(sender,&area);
-            if (PtInRect(&area,pt)) {
-                auto& g=*app.gesture;
-                if (g.expandAt && GetTickCount64()>=g.expandAt) {
-                    g.expandAt=0;
-                    auto item=app.sidebar.itemAt(pt.y);
-                    auto node=app.treeNode(item);
-                    if (node && node->folder && samePath(node->path,g.target) && !node->requested &&
-                        !TreeView_GetItemState(app.tree,item,TVIS_EXPANDED)) app.openSelected(item);
-                }
-                auto margin=app.sidebar.rowPixels()/2;
-                int direction=pt.y<margin?-1:pt.y>=area.bottom-margin?1:0;
-                if (direction) {
-                    app.sidebar.jump(app.sidebar.offset()+direction*.5);
-                    app.dragTree(pt);
-                }
-            }
-            return 0;
-        }
+        if (message==WM_CANCELMODE || message==WM_RBUTTONDOWN) { ReleaseCapture(); return 0; }
         if (message==WM_MOUSEMOVE) { app.dragTree(pt); return 0; }
         if (message==WM_LBUTTONUP) { app.endTreeClick(pt); return 0; }
         if (message==WM_KEYDOWN && wParam==VK_ESCAPE) { ReleaseCapture(); return 0; }
@@ -2977,7 +3021,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (item->CtlType == ODT_BUTTON) {
                 if (!app->drawIconButton(*item))
                     ui::paintButton(*item, app->uiFont, GetDpiForWindow(window),
-                                    item->CtlID == newNoteId || item->CtlID == changeKeyId ||
+                                    item->CtlID == undoMoveId || item->CtlID == newNoteId || item->CtlID == changeKeyId ||
                                     item->CtlID == (app->hotkeys ? hotkeysPageId : updatesPageId), ui::colors().paper);
                 return TRUE;
             }
@@ -3006,6 +3050,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return DefWindowProcW(window,message,wParam,lParam);
         }
         case WM_COMMAND:
+            if (LOWORD(wParam)==undoMoveId) { app->undoMove(); return 0; }
             if (LOWORD(wParam) == hotkeysPageId || LOWORD(wParam) == updatesPageId) {
                 app->hotkeys = LOWORD(wParam) == hotkeysPageId;
                 app->layout();
@@ -3089,7 +3134,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_TIMER:
-            if (wParam == refreshTimer) app->refresh();
+            if (wParam==undoMoveTimer) app->dismissMove();
+            else if (wParam == refreshTimer) app->refresh();
             else if (wParam == frameTimer) app->stepFrame();
             else if (wParam == autosaveTimer) app->autosave();
             else if (wParam == updateTimer) app->checkUpdates(false);

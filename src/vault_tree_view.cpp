@@ -60,7 +60,7 @@ bool VaultTreeView::createTarget(HWND tree) {
 }
 
 void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& layout,
-                          HTREEITEM selection, HTREEITEM context) {
+                          HTREEITEM selection, HTREEITEM context, HWND model, HTREEITEM source, HTREEITEM destination) {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(tree, &state);
     const auto& palette = ui::colors();
@@ -78,7 +78,7 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
     ScreenToClient(tree, &cursor);
     target_->BeginDraw();
     target_->Clear(color(palette.sidebar));
-    const auto hover = overTree && cursor.x < width - rail ? layout.itemAt(cursor.y) : nullptr;
+    const auto hover = !source && overTree && cursor.x < width - rail ? layout.itemAt(cursor.y) : nullptr;
     for (const auto& pos : layout.visible()) {
         const auto top = static_cast<float>(pos.top * scale);
         const auto bottom = static_cast<float>(pos.bottom * scale);
@@ -87,6 +87,16 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
             target_->PushAxisAlignedClip(D2D1::RectF(0, 0, right, bottom), D2D1_ANTIALIAS_MODE_ALIASED);
         const auto& entry = layout.row(pos.index);
         const bool selected = entry.item == selection;
+        if (destination) {
+            auto ancestor=entry.item;
+            while (ancestor && ancestor!=destination) ancestor=TreeView_GetParent(model,ancestor);
+            if (ancestor) {
+                auto shade=color(palette.accent);
+                shade.a=ancestor==entry.item?.24f:.09f;
+                ink_->SetColor(shade);
+                target_->FillRectangle(D2D1::RectF(1,top,right-1,top+row),ink_.Get());
+            }
+        }
         if (selected || hover == entry.item) {
             ink_->SetColor(color(selected ? palette.selection : palette.hover));
             target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(1, top, right - 1, top + row), 5, 5),
@@ -97,6 +107,7 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
             target_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(2,top+1,right-2,top+row-1),6,6),
                                           ink_.Get(),1.5f);
         }
+        ink_->SetOpacity(entry.item==source?.42f:1.f);
         const auto left = std::min(30.0f + 20.0f * entry.depth, right - 22.0f);
         const auto caret = left - 11.0f;
         const auto mid = top + row / 2.0f;
@@ -113,6 +124,7 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
         target_->DrawText(entry.label.data(), static_cast<UINT32>(entry.label.size()), text_.Get(),
                           D2D1::RectF(left, top, right - 7, top + row), ink_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+        ink_->SetOpacity(1.f);
         if (clipped) target_->PopAxisAlignedClip();
     }
     const auto thumb = layout.thumb();

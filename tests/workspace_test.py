@@ -340,9 +340,88 @@ class Workspace(unittest.TestCase):
         existing=dest/"A.md"
         existing.write_bytes(b"other")
         self.launch(3)
-        self.drag_item(1,0)
-        self.assertEqual(self.a.read_bytes(),b"alpha")
+        for action in (2,1):
+            send(self.surface,0x201,1,((self.row+self.row//2)<<16)|60)
+            pos=((self.row//2)<<16)|60
+            send(self.surface,0x200,1,pos)
+            user.PostMessageW(self.surface,0x202,0,pos)
+            dialog=wait_for("collision dialog",lambda:self.window("#32770"))
+            self.assertEqual(text(user.GetDlgItem(dialog,1)),"Keep both")
+            send(dialog,0x111,action,0)
+            if action==2: self.assertEqual(self.a.read_bytes(),b"alpha")
+        moved=dest/"A (2).md"
+        wait_for("kept both",moved.exists)
         self.assertEqual(existing.read_bytes(),b"other")
+        self.assertEqual(moved.read_bytes(),b"alpha")
+        send(user.GetDlgItem(self.main,146),0xf5,0,0)
+        wait_for("undo with original name",self.a.exists)
+        self.assertFalse(moved.exists())
+
+    def test_undo_folder(self):
+        src=self.root/"Archive"
+        src.mkdir()
+        (src/"Inside.md").write_bytes(b"hello")
+        self.a.write_bytes(b"[[Archive/Inside]]")
+        dest=self.root/"Target"
+        dest.mkdir()
+        self.launch(4)
+        self.drag_item(0,1)
+        wait_for("updated incoming",lambda:"Target/Archive/Inside" in text(self.editor()))
+        self.command(146)
+        wait_for("restored folder",lambda:(src/"Inside.md").exists())
+        wait_for("restored link",lambda:"Target/" not in text(self.editor()))
+
+    def test_undo_blocked(self):
+        dest=self.root/"Archive"
+        dest.mkdir()
+        self.launch(3)
+        self.drag_item(1,0)
+        wait_for("moved",(dest/"A.md").exists)
+        self.a.write_bytes(b"new")
+        self.command(146)
+        self.assertEqual(self.a.read_bytes(),b"new")
+        self.assertEqual((dest/"A.md").read_bytes(),b"alpha")
+
+    def test_drag_edge_scroll(self):
+        for i in range(120):
+            (self.root/f"Note{i:03}.md").write_bytes(b"test")
+        self.launch(122)
+        area=w.RECT()
+        user.GetWindowRect(self.surface,c.byref(area))
+        send(self.surface,0x201,1,((self.row//2)<<16)|60)
+        send(self.surface,0x200,1,((area.bottom-area.top-3)<<16)|60)
+        preview=wait_for("drag preview",lambda:self.window("StrikerNote.DragPreview"))
+        before=w.RECT()
+        user.GetWindowRect(preview,c.byref(before))
+        time.sleep(.7)
+        outside=(self.row<<16)|(area.right-area.left+40)
+        send(self.surface,0x200,1,outside)
+        after=w.RECT()
+        user.GetWindowRect(preview,c.byref(after))
+        self.assertGreater(after.left,before.left)
+        self.assertLess(after.top,before.top)
+        send(self.surface,0x202,0,outside)
+        self.assertTrue(self.a.exists())
+        self.assertFalse(self.window("StrikerNote.DragPreview"))
+        self.click(0)
+        wait_for("scrolled down",lambda:text(self.title).startswith("Note"))
+
+    def test_drag_cancel(self):
+        (self.root/"Archive"/"Child").mkdir(parents=True)
+        self.launch(3)
+        first=send(self.tree,0x110A,0,0)
+        for _ in range(2):
+            send(self.surface,0x201,1,((self.row+self.row//2)<<16)|60)
+            send(self.surface,0x200,1,((self.row//2)<<16)|60)
+            preview=wait_for("drag preview",lambda:self.window("StrikerNote.DragPreview"))
+            self.assertTrue(visible(preview))
+            self.assertEqual(text(preview),"A")
+            wait_for("expanded",lambda:send(self.tree,0x1127,first,32)&32)
+            send(self.tree,256,27,1)
+            self.assertFalse(self.window("StrikerNote.DragPreview"))
+            wait_for("collapsed",lambda:not (send(self.tree,0x1127,first,32)&32))
+            time.sleep(.25)
+        self.assertTrue(self.a.exists())
 
     def two_tabs(self):
         self.launch()

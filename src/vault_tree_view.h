@@ -12,7 +12,7 @@ class VaultTreeView {
 public:
     bool initialize();
     void resize(HWND tree);
-    void paint(HWND tree, int width, int rail, const SidebarLayout& layout, HTREEITEM selection, HTREEITEM context);
+    void paint(HWND tree, int width, int rail, const SidebarLayout& layout, HTREEITEM selection, HTREEITEM context, HWND model, HTREEITEM source, HTREEITEM destination);
 
 private:
     bool createTarget(HWND tree);
