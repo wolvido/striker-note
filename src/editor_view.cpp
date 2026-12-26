@@ -123,6 +123,7 @@ void EditorSurface::discardTarget() {
     brush_.Reset();
     linkBrush_.Reset();
     codeBrush_.Reset();
+    background_.reset();
     target_.Reset();
 }
 
@@ -556,13 +557,16 @@ void EditorView::revealCaret() {
 }
 
 bool EditorSurface::createTarget() {
-    if (target_) return true;
+    if (target_) {
+        if ((target_->GetPixelFormat().alphaMode==D2D1_ALPHA_MODE_PREMULTIPLIED)==glass::live()) return true;
+        discardTarget();
+    }
     RECT area{};
     GetClientRect(window_, &area);
     if (area.right <= 0 || area.bottom <= 0) return false;
     dpi_ = GetDpiForWindow(window_);
     const auto options = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE),
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, glass::live()?D2D1_ALPHA_MODE_PREMULTIPLIED:D2D1_ALPHA_MODE_IGNORE),
         static_cast<float>(dpi_), static_cast<float>(dpi_));
     if (FAILED(d2d_->CreateHwndRenderTarget(options,
             D2D1::HwndRenderTargetProperties(window_, D2D1::SizeU(area.right, area.bottom)),
@@ -579,7 +583,7 @@ bool EditorSurface::createTarget() {
             return false;
         }
     }
-    target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    target_->SetTextAntialiasMode(glass::live()?D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE:D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     return true;
 }
 
@@ -617,7 +621,7 @@ void EditorView::paint() {
     if (!surface_->images_.empty() && !dragging_) refreshImages();
     surface_->images_.beginFrame();
     surface_->target_->BeginDraw();
-    surface_->target_->Clear(color(theme.paper));
+    surface_->background_.paint(window_,*surface_->target_.Get(),theme.paper,false);
     surface_->linkBrush_->SetColor(color(theme.link));
     surface_->codeBrush_->SetColor(color(theme.code));
     updateCodeColors();

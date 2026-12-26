@@ -1,4 +1,5 @@
 #pragma once
+#include "glass.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -18,6 +19,7 @@ private:
     bool createTarget(HWND tree);
     Microsoft::WRL::ComPtr<ID2D1Factory> factory_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> text_;
+    glass::Layer background_;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> ink_;
 };

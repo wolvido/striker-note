@@ -656,6 +656,10 @@ public:
         SetWindowPos(loading, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         setFonts();
         applyTheme(false);
+        const auto source=getSetting(L"GlassSource");
+        auto mode=source==L"wallpaper"?glass::Mode::wallpaper:source==L"behind"?glass::Mode::behind:glass::Mode::solid;
+        int level=_wtoi(getSetting(L"GlassStrength").c_str());
+        glass::apply(window,mode,level?level:2);
         update();
         SetTimer(window, refreshTimer, 1000, nullptr);
         SetTimer(window, updateTimer, 60000, nullptr);
@@ -1688,6 +1692,20 @@ public:
 
     void chooseTheme(UINT id) {
         stopWheel();
+        if (id>=Appearance::first+15 && id<Appearance::first+Appearance::buttons) {
+            auto option=id-Appearance::first-15;
+            auto mode=option==3?glass::mode():static_cast<glass::Mode>(option);
+            int level=option==3?glass::strength()%3+1:glass::strength();
+            if (!glass::apply(window,mode,level)) {
+                ui::notice(window,mode==glass::Mode::wallpaper?
+                    L"Could not load the Windows wallpaper. Choose a picture as your desktop background.":
+                    L"Windows could not switch the window blur effect.");
+            }
+            setSetting(L"GlassSource",glass::live()?L"behind":glass::mode()==glass::Mode::wallpaper?L"wallpaper":L"solid");
+            setSetting(L"GlassStrength",std::to_wstring(glass::strength()));
+            layout();
+            return;
+        }
         if (id==themeId) appearance.toggle();
         else appearance.click(id);
         setSetting(L"Theme",ui::colors().dark?L"dark":L"light");
@@ -2964,6 +2982,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_NCHITTEST: return app->hitFrame({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        case WM_SETTINGCHANGE:
+            if (glass::mode()==glass::Mode::wallpaper && wParam==SPI_SETDESKWALLPAPER) {
+                glass::refreshWallpaper();
+                RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            }
+            break;
+        case WM_MOVE:
+            if (glass::mode()==glass::Mode::wallpaper && !IsIconic(window))
+                RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            break;
         case WM_CREATE:
             return app->createControls() ? 0 : -1;
         case WM_SIZE:

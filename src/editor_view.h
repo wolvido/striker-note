@@ -1,4 +1,5 @@
 #pragma once
+#include "glass.h"
 
 #include <windows.h>
 #include <richedit.h>
@@ -51,6 +52,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> codeLabelFormat_;
     Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis_;
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
+    glass::Layer background_;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> linkBrush_;

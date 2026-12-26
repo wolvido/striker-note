@@ -917,6 +917,33 @@ class Workspace(unittest.TestCase):
         send(ed, 258, 13, 1)
         self.assertTrue(text(ed).endswith("ninth\r"))
 
+    def test_glass_modes(self):
+        self.launch()
+        self.command(122)
+        self.command(147)
+        strength=user.GetDlgItem(self.main,718)
+        self.assertEqual([text(user.GetDlgItem(self.main,i)) for i in range(715,718)],
+                         ["Solid","Wallpaper only","Behind window"])
+        for choice in (717,715,716,715):
+            user.PostMessageW(self.main,0x111,choice,0)
+            wait_for("glass selection",lambda:self.window("#32770") or
+                     bool(user.IsWindowEnabled(strength))==(choice!=715))
+            dialog=self.window("#32770")
+            if dialog:
+                self.assertIn("Windows",text(user.GetDlgItem(dialog,302)))
+                send(dialog,0x111,1,0)
+            elif choice!=715:
+                level=text(strength)
+                self.command(718)
+                self.assertNotEqual(text(strength),level)
+            self.command(107)
+            self.assertEqual(text(self.editor()),"alpha")
+            send(self.editor(),15,0,0)
+            self.command(122)
+            self.command(147)
+        self.assertFalse(user.IsWindowEnabled(strength))
+        self.assertEqual(self.a.read_bytes(),b"alpha")
+
     def test_appearance(self):
         self.launch()
         self.command(122)

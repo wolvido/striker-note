@@ -38,7 +38,7 @@ target_link_libraries(StrikerCore PRIVATE StrikerLexilla ole32)
 
 add_executable(StrikerNote WIN32 src/main.cpp src/explorer.cpp src/workspace.cpp src/navigation.cpp src/editor_view.cpp
   src/editor_images.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/tabs.cpp src/dialog.cpp src/menu.cpp src/ui.cpp src/vault_search.cpp src/search_store.cpp
-  src/search_panel.cpp src/updater.cpp src/vault_tree.cpp src/appearance.cpp src/sidebar_drag.cpp src/vault_tree_view.cpp src/windows.rc)
+  src/search_panel.cpp src/updater.cpp src/vault_tree.cpp src/glass.cpp src/appearance.cpp src/sidebar_drag.cpp src/vault_tree_view.cpp src/windows.rc)
 set_source_files_properties(src/windows.rc PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/striker.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/striker.ico")
 target_link_libraries(StrikerNote PRIVATE StrikerCore comctl32 ole32 shell32 uuid gdi32 advapi32 uxtheme imm32 windowscodecs d2d1 dwrite d3d11 shlwapi $<$<BOOL:${MSVC}>:windowsapp> dwmapi winhttp bcrypt)
@@ -75,12 +75,12 @@ if(BUILD_TESTING)
   striker_test(Document tests/document_test.cpp)
   if(MSVC)
     striker_test(Appearance tests/appearance_test.cpp)
-    target_sources(AppearanceTests PRIVATE src/appearance.cpp src/ui.cpp src/dialog.cpp)
-    target_link_libraries(AppearanceTests PRIVATE windowsapp comctl32 ole32 uuid gdi32)
+    target_sources(AppearanceTests PRIVATE src/glass.cpp src/appearance.cpp src/ui.cpp src/dialog.cpp)
+    target_link_libraries(AppearanceTests PRIVATE windowscodecs dwmapi windowsapp comctl32 ole32 uuid gdi32)
   endif()
   striker_test(EditorLayout tests/editor_layout_test.cpp)
-  target_sources(EditorLayoutTests PRIVATE src/editor_view.cpp src/editor_images.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/dialog.cpp src/menu.cpp src/ui.cpp)
-  target_link_libraries(EditorLayoutTests PRIVATE comctl32 shell32 gdi32 imm32 windowscodecs d2d1 dwrite d3d11 shlwapi $<$<BOOL:${MSVC}>:windowsapp>)
+  target_sources(EditorLayoutTests PRIVATE src/glass.cpp src/editor_view.cpp src/editor_images.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/dialog.cpp src/menu.cpp src/ui.cpp)
+  target_link_libraries(EditorLayoutTests PRIVATE dwmapi comctl32 shell32 gdi32 imm32 windowscodecs d2d1 dwrite d3d11 shlwapi $<$<BOOL:${MSVC}>:windowsapp>)
   add_test(NAME Workspace COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/workspace_test.py" "$<TARGET_FILE:StrikerNote>")
   set_tests_properties(Workspace PROPERTIES TIMEOUT 90)
