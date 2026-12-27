@@ -161,6 +161,16 @@ void drawIcon(HDC dc, RECT rect, UINT dpi, Icon icon, COLORREF tint) {
             stroke({point(2, 2), point(7, 7)});
             break;
         }
+        case Icon::pin:
+            stroke({point(-4,-6),point(4,-6),point(3,-5),point(3,0),point(6,3),point(-6,3),point(-3,0),point(-3,-5),point(-4,-6)});
+            stroke({point(0,3),point(0,8)});
+            break;
+        case Icon::outline:
+            for(int y:{-5,0,5}) {
+                stroke({point(-7,y),point(-5,y)});
+                stroke({point(-3,y),point(7,y)});
+            }
+            break;
         case Icon::collapseSidebar:
         case Icon::expandSidebar: {
             square(-8,-6,8,6);

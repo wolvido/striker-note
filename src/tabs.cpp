@@ -12,7 +12,7 @@ constexpr wchar_t className[] = L"StrikerNote.Tabs";
 }
 
 bool TabStrip::attach(HWND parent, HINSTANCE instance, std::function<void(std::size_t, bool)> click,
-                      std::function<void()> newTab) {
+                      std::function<void()> newTab, std::function<void(std::size_t)> togglePin) {
     WNDCLASSW type{};
     type.lpfnWndProc = windowProc;
     type.hInstance = instance;
@@ -21,6 +21,7 @@ bool TabStrip::attach(HWND parent, HINSTANCE instance, std::function<void(std::s
     if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     click_ = std::move(click);
     newTab_ = std::move(newTab);
+    togglePin_ = std::move(togglePin);
     window_ = CreateWindowExW(0, className, L"Open notes", WS_CHILD | WS_VISIBLE,
                               0, 0, 0, 0, parent, nullptr, instance, this);
     return window_ != nullptr;
@@ -127,7 +128,10 @@ void TabStrip::paint() const {
         SetTextColor(dc, active || hover ? theme.text : theme.secondary);
         DrawTextW(dc, tabs_[i].title.c_str(), -1, &title,
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        if (active || hover) {
+        if (tabs_[i].pinned.value_or(false)) {
+            if(hover && over_.close) ui::rounded(dc,close,theme.selection,px(5));
+            ui::drawIcon(dc,close,dpi_,ui::Icon::pin,theme.accent);
+        } else if (active || hover) {
             if (hover && over_.close) ui::rounded(dc, close, theme.selection, px(5));
             const auto x = (close.left + close.right) / 2;
             const auto y = (close.top + close.bottom) / 2;
@@ -196,7 +200,13 @@ LRESULT CALLBACK TabStrip::windowProc(HWND window, UINT message, WPARAM wParam, 
             ui::Menu menu;
             menu.add(1,L"New tab",ui::Symbol::insert);
             if (index!=noTab) menu.add(2,L"Close tab",ui::Symbol::close);
+            if(index<strip->tabs_.size() && strip->tabs_[index].pinned.has_value()) {
+                menu.divider();
+                const bool pinned=*strip->tabs_[index].pinned;
+                menu.add(3,pinned?L"Unpin":L"Pin",pinned?ui::Symbol::unpin:ui::Symbol::pin);
+            }
             auto action=menu.show(window,point);
+            if (action==3) strip->togglePin_(index);
             if (action==1) strip->newTab_();
             if (action==2 && index<strip->tabs_.size()) strip->click_(index,true);
             return 0;
@@ -205,6 +215,8 @@ LRESULT CALLBACK TabStrip::windowProc(HWND window, UINT message, WPARAM wParam, 
         case WM_MBUTTONUP: {
             const auto hit = strip->hitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             if (hit.add && message == WM_LBUTTONUP) strip->newTab_();
+            else if (hit.close && message==WM_LBUTTONUP && strip->tabs_[hit.index].pinned.value_or(false))
+                strip->togglePin_(hit.index);
             else if (hit.index != noTab)
                 strip->click_(hit.index, hit.close || message == WM_MBUTTONUP);
             return 0;

@@ -6,7 +6,7 @@
 namespace ui {
 // Segoe MDL2 Assets, available on Windows 10 and 11.
 enum class Symbol : wchar_t {
-    none=0, newNote=0xE70F, newFolder=0xE8F4, folder=0xE8B7, tab=0xE8A7,
+    none=0, pin=0xE718, unpin=0xE77A, newNote=0xE70F, newFolder=0xE8F4, folder=0xE8B7, tab=0xE8A7,
     rename=0xE8AC, move=0xE8DE, search=0xE721, copy=0xE8C8, link=0xE71B,
     external=0xE8A7, remove=0xE74D, cut=0xE8C6, paste=0xE77F, select=0xE8B3,
     undo=0xE7A7, redo=0xE7A6, format=0xE8D2, bold=0xE8DD, italic=0xE8DB,

@@ -509,6 +509,46 @@ class Workspace(unittest.TestCase):
                     self.assertEqual(text(self.editor()).encode(), expected)
                     self.command(102)
 
+    def test_outline_navigation(self):
+        self.a.write_text("# First\n~~~\n# ignored\n~~~\n## Second\nBody")
+        self.launch()
+        self.command(154)
+        pane = user.GetDlgItem(self.main, 155)
+        self.assertTrue(visible(pane))
+        self.assertEqual(send(pane, 0x18B, 0, 0), 2)
+        row = send(pane, 0x1A1, 0, 0)
+        point = ((row + row//2) << 16) | 20
+        send(pane, 0x201, 1, point)
+        send(pane, 0x202, 0, point)
+        send(self.editor(), 258, ord("!"), 1)
+        self.assertIn("!## Second", text(self.editor()))
+        wait_for("outline edit", lambda: send(pane, 0x18B, 0, 0) == 1)
+        self.click(1)
+        self.assertEqual(send(pane, 0x18B, 0, 0), 0)
+        self.command(154)
+        self.assertFalse(visible(pane))
+
+    def test_pin_main_tab(self):
+        self.launch()
+        strip = child(self.main, None, "StrikerNote.Tabs", None)
+        user.PostMessageW(strip, 0x7b, strip, -1)
+        wait_for("tab menu", lambda: self.window("#32768"))
+        for key in (40, 40, 40, 13):
+            user.PostMessageW(strip, 256, key, 1)
+        wait_for("pin menu dismissed", lambda: not self.window("#32768"))
+        self.click(1)
+        self.assertEqual(text(self.title), "B")
+        dpi = user.GetDpiForWindow(strip)
+        bar = w.RECT()
+        user.GetClientRect(strip, c.byref(bar))
+        width = min(round(208*dpi/96), (bar.right-round(42*dpi/96))//2)
+        button = (round(28*dpi/96)<<16) | (width-round(14*dpi/96))
+        send(strip, 0x202, 0, button)  # Unpin the background tab.
+        send(strip, 0x202, 0, (round(28*dpi/96)<<16) | 24)
+        self.assertEqual(text(self.title), "A")
+        send(strip, 0x202, 0, button)  # Same spot now closes it.
+        self.assertEqual(text(self.title), "B")
+
     def test_tab_menu(self):
         self.two_tabs()
         strip=child(self.main,None,"StrikerNote.Tabs",None)

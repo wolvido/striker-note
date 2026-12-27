@@ -23,6 +23,7 @@ public:
     Document(const Document&) = delete;
     Document& operator=(const Document&) = delete;
 
+    bool pinned = false;
     DocumentSession session;
     MarkdownPreview preview;
     EditorView view;

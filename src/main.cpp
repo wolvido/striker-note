@@ -59,6 +59,8 @@ constexpr UINT closeTabId = 107;
 constexpr UINT nextTabId = 108;
 constexpr UINT prevTabId = 109;
 constexpr UINT sidebarId = 110;
+constexpr UINT outlineId=154, outlineListId=155;
+constexpr UINT_PTR outlineTimer=27;
 constexpr UINT minimizeId = 111;
 constexpr UINT maximizeId = 112;
 constexpr UINT closeWindowId = 113;
@@ -255,6 +257,11 @@ public:
 
     HWND hotkeysPage{}, updatesPage{}, keyFilter{}, keyList{}, keyHint{}, changeKey{}, resetKey{};
     ScrollRail keyRail;
+    ScrollRail outlineRail;
+    HWND outlineButton{}, outlineList{};
+    bool outlineOpen=false;
+    struct Heading { long start; int level; std::wstring label; };
+    std::vector<Heading> headings;
     Appearance appearance;
     GlassPanel material;
     HWND appearancePage{};
@@ -577,6 +584,12 @@ public:
         SendMessageW(keyFilter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search commands or shortcuts…"));
         SendMessageW(keyFilter, EM_SETLIMITTEXT, 127, 0);
         SendMessageW(keyFilter, EM_SETMARGINS, EC_LEFTMARGIN, 10);
+        outlineButton=control(L"BUTTON",L"Show outline",WS_TABSTOP|BS_OWNERDRAW,outlineId);
+        outlineList=control(L"LISTBOX",L"",WS_TABSTOP|WS_VSCROLL|LBS_OWNERDRAWFIXED|
+                            LBS_HASSTRINGS|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,outlineListId);
+        if(!outlineButton || !outlineList || !outlineRail.attach(window,instance)) return false;
+        ShowWindow(outlineList,SW_HIDE);
+        outlineRail.backdrop=glass::Area::panel;
         keyList = control(L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOINTEGRALHEIGHT |
             LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY, bindingsId);
         keyHint = control(L"STATIC", L"", SS_NOPREFIX, keyHintId);
@@ -584,11 +597,14 @@ public:
         resetKey = control(L"BUTTON", L"Restore default", WS_TABSTOP | BS_OWNERDRAW, resetKeyId);
         if (!keyList || !keyFilter || !keyHint || !changeKey || !resetKey || !appearancePage || !hotkeysPage || !updatesPage ||
             !keyRail.attach(window, instance)) return false;
-        SetWindowSubclass(keyList, [](HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
+        for(auto list:{keyList,outlineList}) SetWindowSubclass(list, [](HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
             if (event == WM_NCPAINT) return 0;
             const auto result = DefSubclassProc(hwnd,event,wp,lp);
-            if (event == WM_VSCROLL || event == WM_MOUSEWHEEL || event == WM_KEYDOWN)
-                reinterpret_cast<App*>(data)->keyRail.update(hwnd);
+            if (event == WM_VSCROLL || event == WM_MOUSEWHEEL || event == WM_KEYDOWN) {
+                auto app=reinterpret_cast<App*>(data);
+                (hwnd==app->keyList?app->keyRail:app->outlineRail).update(hwnd);
+                if(hwnd==app->outlineList && glass::enabled()) InvalidateRect(hwnd,nullptr,FALSE);
+            }
             return result;
         }, 1, reinterpret_cast<DWORD_PTR>(this));
         settingsVersion = control(L"STATIC", (std::wstring(L"Striker Note ") + appVersion).c_str(), SS_NOPREFIX);
@@ -649,7 +665,12 @@ public:
                     else showSettings();
                 } else if (close) closeTab(index);
                 else if (index < tabs().size()) selectTab(index);
-            }, [this] { newTab(); }))
+            }, [this] { newTab(); }, [this](std::size_t index) {
+                if(index>=tabs().size() || tabs()[index]->path().empty()) return;
+                auto& pinned=tabs()[index]->pinned;
+                pinned=!pinned;
+                update();
+            }))
             return false;
         if (!treeView.initialize() ||
             !splitter.attach(window, instance, [this](int x, bool commit) { resizeSidebar(x, commit); }) ||
@@ -683,6 +704,7 @@ public:
             [this, &doc] { if (current() == &doc) queueScrollbars(); },
             [this, &doc] {
                 doc.session.edited(GetTickCount64());
+                if(outlineOpen && current()==&doc) SetTimer(window,outlineTimer,120,nullptr);
                 scheduleAutosave();
                 if (current() == &doc) refreshFind(false);
                 if (current() == &doc && !insertingTag && !suggestionQueued && GetFocus() == editorView()) {
@@ -709,6 +731,8 @@ public:
         for (auto control : {sidebarButton, previewButton, themeButton, tree, status, findInput, findStatus,
                              settingsVersion, updateAuto, updateStatus, keyFilter, keyHint, keyList})
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
+        SendMessageW(outlineList,WM_SETFONT,reinterpret_cast<WPARAM>(uiFont),TRUE);
+        SendMessageW(outlineList,LB_SETITEMHEIGHT,0,MulDiv(30,dpi,96));
         SendMessageW(keyList, LB_SETITEMHEIGHT, 0, MulDiv(42,dpi,96));
         tabStrip.setFont(uiFont);
         SendMessageW(vaultName, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
@@ -733,13 +757,17 @@ public:
         int px(int dip) const { return MulDiv(dip, dpi, 96); }
     };
 
+    int minContentWidth() const {
+        return outlineOpen && current() && !settingsSelected() ? 468 : 366;
+    }
+
     WorkspaceBounds workspace() const {
         RECT area{};
         GetClientRect(window, &area);
         const auto dpi = GetDpiForWindow(window);
         const auto minimum = MulDiv(sidebarMinimum, dpi, 96);
         const auto limit = std::max(minimum, std::min(MulDiv(sidebarMaximum, dpi, 96),
-                             static_cast<int>(area.right) - MulDiv(366, dpi, 96)));
+                             static_cast<int>(area.right) - MulDiv(minContentWidth(), dpi, 96)));
         const int expanded = std::clamp(MulDiv(sidebarWidth, dpi, 96), minimum, limit);
         const double t = sidebarPhase;
         const int side = static_cast<int>(expanded*t*t*(3-2*t)+0.5);
@@ -747,8 +775,71 @@ public:
                 std::max(1, MulDiv(1, dpi, 96))};
     }
 
+    int outlineWidth(const WorkspaceBounds& view) const {
+        if(!outlineOpen || !current() || settingsSelected()) return 0;
+        return std::clamp(int(view.area.right)-view.sidebar-view.px(300),view.px(150),view.px(238));
+    }
+
+    void refreshOutline() {
+        KillTimer(window,outlineTimer);
+        if(!outlineOpen || !current() || settingsSelected()) {
+            headings.clear();
+            SendMessageW(outlineList,LB_RESETCONTENT,0,0);
+            return;
+        }
+        auto& preview=current()->preview;
+        preview.updateSnapshot(current()->view.content());
+        const auto& lines=preview.lines();
+        headings.clear();
+        const auto first=SendMessageW(outlineList,LB_GETTOPINDEX,0,0);
+        SendMessageW(outlineList,WM_SETREDRAW,FALSE,0);
+        SendMessageW(outlineList,LB_RESETCONTENT,0,0);
+        for(size_t i=0;i<lines.size();++i) {
+            const int level=MarkdownPreview::headingLevel(lines,i);
+            if(!level) continue;
+            auto label=preview.formatLine(lines[i]).text;
+            if(label.empty()) continue;
+            SendMessageW(outlineList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(label.c_str()));
+            headings.push_back({lines[i].start,level,std::move(label)});
+        }
+        if(first>0 && static_cast<size_t>(first)<headings.size()) SendMessageW(outlineList,LB_SETTOPINDEX,first,0);
+        SendMessageW(outlineList,WM_SETREDRAW,TRUE,0);
+        InvalidateRect(outlineList,nullptr,FALSE);
+        outlineRail.update(outlineList);
+    }
+
+    void jumpHeading() {
+        auto i=static_cast<size_t>(SendMessageW(outlineList,LB_GETCURSEL,0,0));
+        if(!current() || i>=headings.size()) return;
+        auto from=location();
+        auto pos=headings[i].start;
+        stopWheel();
+        selectText(pos,pos);
+        documents.remember(from,true);
+        SetFocus(editorView());
+    }
+
+    void drawHeading(const DRAWITEMSTRUCT& item) const {
+        auto dc=item.hDC;
+        auto r=item.rcItem;
+        const auto& t=ui::colors();
+        glass::paint(dc,r,glass::Area::panel,t.paper,outlineList);
+        if(item.itemID>=headings.size()) return;
+        const auto& h=headings[item.itemID];
+        auto px=[&](int n){return MulDiv(n,GetDpiForWindow(window),96);};
+        if(item.itemState & ODS_SELECTED) glass::overlay(dc,r,t.accent,20,px(5));
+        r.left+=px(8+(h.level-1)*12);
+        r.right-=px(6);
+        int saved=SaveDC(dc);
+        SetBkMode(dc,TRANSPARENT);
+        SetTextColor(dc,t.text);
+        SelectObject(dc,h.level==1?headingFont:uiFont);
+        DrawTextW(dc,h.label.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        RestoreDC(dc,saved);
+    }
+
     RECT findBounds(const WorkspaceBounds& view) const {
-        const int right = view.area.right - view.px(EditorView::sideInset);
+        const int right = view.area.right - outlineWidth(view) - view.px(EditorView::sideInset);
         const int left = std::max(view.sidebar + view.line + view.px(12), right - view.px(370));
         const int top = view.toolbar + view.line;
         return {left, top + view.px(2), right, top + view.px(32)};
@@ -762,7 +853,8 @@ public:
         const int height = view.area.bottom;
         const int left = view.sidebar ? view.sidebar + view.line : view.line;
         const int top = view.toolbar + view.line;
-        const int bodyWidth = std::max(0, width - left);
+        const int outline=outlineWidth(view);
+        const int bodyWidth = std::max(0, width - left - outline);
         const int bodyHeight = std::max(0, height - top - view.footer - view.line);
         const int captionWidth = px(36);
         const int captionLeft = width - px(5) - captionWidth * 3;
@@ -816,7 +908,10 @@ public:
         place(minimizeButton, captionLeft, px(6), captionWidth, px(34));
         place(maximizeButton, captionLeft + captionWidth, px(6), captionWidth, px(34));
         place(closeWindowButton, captionLeft + 2 * captionWidth, px(6), captionWidth, px(34));
-        place(tabStrip.window(), tabLeft, 0, std::max(0, captionLeft - tabLeft - px(8)), view.toolbar);
+        place(outlineButton,captionLeft-px(38),px(8),px(32),px(32));
+        place(tabStrip.window(), tabLeft, 0, std::max(0, captionLeft - tabLeft - px(42)), view.toolbar);
+        place(outlineList,width-outline+px(8),top+px(43),std::max(0,outline-px(10)),
+              std::max(0,bodyHeight-px(51)),outline?SWP_SHOWWINDOW:SWP_HIDEWINDOW);
         const UINT sideShow = view.sidebar ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
         place(vaultName, slideX + px(9), footer + px(2), view.expandedWidth - px(74) - px(12), view.footer - px(4), sideShow);
         place(treeSurface, slideX + px(10), top + px(3), treeWidth, treeHeight, sideShow);
@@ -867,7 +962,7 @@ public:
                   settingsSelected() ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
             // Keep enough surface for the widest viewport during the drag.
             // Only the logical width changes as the divider moves.
-            const int editorWidth = slideTick ? width - view.line : draggingSidebar
+            const int editorWidth = outline ? bodyWidth : slideTick ? width - view.line : draggingSidebar
                 ? std::max(bodyWidth, width - px(sidebarMinimum) - view.line) : bodyWidth;
             current()->view.setViewportWidth(draggingSidebar || slideTick
                 ? std::optional(std::max(1, bodyWidth - railWidth)) : std::nullopt);
@@ -938,6 +1033,18 @@ public:
             ui::fill(dc, {view.sidebar, 0, view.sidebar + view.line, height}, theme.rule);
         }
         const int footer = height - view.footer;
+        if(int outline=outlineWidth(view)) {
+            const int x=width-outline;
+            glass::paint(dc,{x,view.toolbar,width,footer},glass::Area::panel,theme.paper,window);
+            ui::fill(dc,{x,view.toolbar,x+1,footer},theme.rule);
+            RECT r{x+view.px(16),view.toolbar,width,view.toolbar+view.px(44)};
+            const int saved=SaveDC(dc);
+            SelectObject(dc,headingFont);
+            SetTextColor(dc,theme.text);
+            SetBkMode(dc,TRANSPARENT);
+            DrawTextW(dc,L"Outline",-1,&r,DT_SINGLELINE|DT_VCENTER);
+            RestoreDC(dc,saved);
+        }
         ui::fill(dc, {0, footer - view.line, width, footer}, theme.rule);
         if (finding && current() && !settingsSelected()) {
             auto find = findBounds(view);
@@ -990,7 +1097,7 @@ public:
         const auto view = workspace();
         if (!view.dpi) return;
         const auto available = MulDiv(view.area.right, 96, view.dpi);
-        const auto maximum = std::clamp(available - 366, sidebarMinimum, sidebarMaximum);
+        const auto maximum = std::clamp(available - minContentWidth(), sidebarMinimum, sidebarMaximum);
         const auto next = std::clamp(MulDiv(x, 96, view.dpi), sidebarMinimum, maximum);
         if (!commit) {
             if (!draggingSidebar && next == sidebarWidth) return;
@@ -1023,7 +1130,9 @@ public:
     void syncScrollbars() {
         syncTreeSize();
         keyRail.update(settingsSelected() && settingsPage==hotkeysPageId ? keyList : nullptr);
-        const auto edge = draggingSidebar || slideTick ? std::optional<int>(workspace().area.right) : std::nullopt;
+        const auto bounds=workspace();
+        outlineRail.update(outlineWidth(bounds)?outlineList:nullptr);
+        const auto edge = !outlineWidth(bounds) && (draggingSidebar || slideTick) ? std::optional<int>(workspace().area.right) : std::nullopt;
         editorRail.update(settingsSelected() ? nullptr : editorView(), edge);
     }
 
@@ -1487,6 +1596,7 @@ public:
         ui::Icon glyph{};
         switch (item.CtlID) {
             case searchId: glyph = ui::Icon::search; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
+            case outlineId: glyph=ui::Icon::outline; break;
             case sidebarId: glyph = sidebarVisible ? ui::Icon::collapseSidebar : ui::Icon::expandSidebar; color = sidebarVisible ? theme.sidebar : theme.toolbar; break;
             case themeId: glyph = theme.dark ? ui::Icon::sun : ui::Icon::moon;
                           color = sidebarVisible ? theme.sidebar : theme.paper; break;
@@ -1557,12 +1667,14 @@ public:
         std::vector<TabStrip::Item> labels;
         labels.reserve(tabs().size());
         for (const auto& tab : tabs())
-            labels.push_back({tab->path().empty() ? L"New tab" : tab->path().stem().wstring(), tab->dirty(), !tab->session.error().empty()});
+            labels.push_back({tab->path().empty() ? L"New tab" : tab->path().stem().wstring(), tab->dirty(), !tab->session.error().empty(),
+                              tab->path().empty()?std::nullopt:std::optional(tab->pinned)});
         if (settingsOpen()) labels.push_back({L"Settings", false});
         tabStrip.update(std::move(labels), settingsSelected() ? tabs().size() : tabIndex());
         const auto vaultTitle = root.filename().wstring();
         SetWindowTextW(vaultName, root.empty() ? L"Open vault" :
             (L"Switch vault. Current vault: " + (vaultTitle.empty() ? root.wstring() : vaultTitle)).c_str());
+        EnableWindow(outlineButton, current() && !settingsSelected());
         EnableWindow(previewButton, current() && !settingsSelected());
         if (!current()) {
             SetWindowTextW(emptyState, root.empty() ? L"Striker Note" : L"New tab");
@@ -1630,6 +1742,7 @@ public:
     }
 
     void restoreNoteView() {
+        refreshOutline();
         if (current()) ShowWindow(editorView(), SW_SHOWNA);
         update();
         layout();
@@ -1778,6 +1891,7 @@ public:
                              EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
             }
             doc.view.load(text);
+            if(outlineOpen && current()==&doc) refreshOutline();
             if (livePreview && !preserveSelection && text.starts_with(L"---")) {
                 const auto body=static_cast<long>(frontmatterEnd(*doc.view.content()));
                 doc.view.restoreSelection({body,body});
@@ -2472,6 +2586,7 @@ public:
         if (current()) commitTitle(false);
         documents.select(doc, selectNote);
         editorSurface.present(current() ? &current()->view : nullptr);
+        refreshOutline();
         finding = false;
         findMatches.clear();
         resetTitle();
@@ -3057,6 +3172,17 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             const HWND child = reinterpret_cast<HWND>(lParam);
             const HDC dc = reinterpret_cast<HDC>(wParam);
             const auto& theme = ui::colors();
+            if(child==app->outlineList) {
+                glass::paintListGap(child,dc);
+                if(app->headings.empty()) {
+                    RECT r{}; GetClientRect(child,&r);
+                    r.left+=12;
+                    SetTextColor(dc,theme.secondary);
+                    SetBkMode(dc,TRANSPARENT);
+                    DrawTextW(dc,L"No headings",-1,&r,DT_SINGLELINE|DT_END_ELLIPSIS);
+                }
+                return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+            }
             const auto error = theme.error;
             SetTextColor(dc, child == app->keyHint ? (app->keyError ? error : theme.secondary) :
                          child == app->feedback ? (app->feedbackError ? error : theme.accent) :
@@ -3093,6 +3219,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return DefWindowProcW(window,message,wParam,lParam);
         case WM_DRAWITEM: {
             const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if(item->hwndItem==app->outlineList) { app->drawHeading(*item); return TRUE; }
             if (item->hwndItem == app->suggestions) {
                 app->drawMatches(*item);
                 return TRUE;
@@ -3158,6 +3285,18 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return DefWindowProcW(window,message,wParam,lParam);
         }
         case WM_COMMAND:
+            if(LOWORD(wParam)==outlineId) {
+                if(!app->current() || app->settingsSelected()) return 0;
+                app->outlineOpen=!app->outlineOpen;
+                SetWindowTextW(app->outlineButton,app->outlineOpen?L"Hide outline":L"Show outline");
+                app->layout();
+                app->refreshOutline();
+                return 0;
+            }
+            if(LOWORD(wParam)==outlineListId && HIWORD(wParam)==LBN_SELCHANGE) {
+                app->jumpHeading();
+                return 0;
+            }
             if (LOWORD(wParam)==undoMoveId) { app->undoMove(); return 0; }
             if (LOWORD(wParam)==GlassPanel::page) {
                 app->settingsPage=GlassPanel::page;
@@ -3287,7 +3426,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         }
         case WM_TIMER:
-            if (wParam==undoMoveTimer) app->dismissMove();
+            if (wParam==outlineTimer) app->refreshOutline();
+            else if (wParam==undoMoveTimer) app->dismissMove();
             else if (wParam == refreshTimer) app->refresh();
             else if (wParam == frameTimer) app->stepFrame();
             else if (wParam == autosaveTimer) app->autosave();

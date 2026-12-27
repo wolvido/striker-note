@@ -15,7 +15,7 @@ struct Palette {
     Callout warning,success,danger,info;
 };
 
-enum class Icon { collapseSidebar, expandSidebar, search, add, sun, moon, settings, switchVault, minimize, maximize, restore, close, up, down };
+enum class Icon { pin, outline, collapseSidebar, expandSidebar, search, add, sun, moon, settings, switchVault, minimize, maximize, restore, close, up, down };
 
 const Palette& colors();
 void setPalette(const Palette& palette);
