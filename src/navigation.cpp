@@ -189,7 +189,7 @@ void ScrollRail::paint() const {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(window_, &state);
     const auto& theme = ui::colors();
-    glass::paint(dc,state.rcPaint,glass::Area::editor,theme.paper,window_);
+    glass::paint(dc,state.rcPaint,backdrop,theme.paper,window_);
     if (thumbBottom_ > thumbTop_) {
         const auto dpi = GetDpiForWindow(window_);
         const int half = std::max(1, MulDiv(hover_ ? 3 : 2, dpi, 96));

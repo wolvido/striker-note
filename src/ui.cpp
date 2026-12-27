@@ -52,6 +52,33 @@ Palette current=defaultLight();
 const Palette& colors() {return current;}
 void setPalette(const Palette& palette) {current=palette;}
 
+namespace {
+LRESULT CALLBACK hintProc(HWND edit,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
+    if(msg==WM_NCDESTROY) RemoveWindowSubclass(edit,hintProc,1);
+    if(msg==WM_PAINT && !GetWindowTextLengthW(edit)) {
+        wchar_t hint[256]{};
+        if(SendMessageW(edit,EM_GETCUEBANNER,reinterpret_cast<WPARAM>(hint),256) && *hint) {
+            PAINTSTRUCT ps{};
+            auto dc=BeginPaint(edit,&ps);
+            auto saved=SaveDC(dc);
+            SendMessageW(GetParent(edit),WM_CTLCOLOREDIT,reinterpret_cast<WPARAM>(dc),reinterpret_cast<LPARAM>(edit));
+            RECT r{}; GetClientRect(edit,&r);
+            fill(dc,r,GetBkColor(dc));
+            r.left=LOWORD(SendMessageW(edit,EM_GETMARGINS,0,0))+3;
+            SetTextColor(dc,colors().secondary);
+            SetBkMode(dc,TRANSPARENT);
+            SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(edit,WM_GETFONT,0,0)));
+            DrawTextW(dc,hint,-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+            RestoreDC(dc,saved);
+            EndPaint(edit,&ps);
+            return 0;
+        }
+    }
+    return DefSubclassProc(edit,msg,w,l);
+}
+}
+void themeHint(HWND edit){SetWindowSubclass(edit,hintProc,1,0);}
+
 void fill(HDC dc, const RECT& rect, COLORREF color) {
     const auto brush = GetStockObject(DC_BRUSH);
     const auto previous = SetDCBrushColor(dc, color);
@@ -74,7 +101,7 @@ void paintButton(const DRAWITEMSTRUCT& item, HFONT font, UINT dpi, bool primary,
     const auto dc = item.hDC;
     const auto state = SaveDC(dc);
     RECT rect = item.rcItem;
-    glass::paint(dc,rect,glass::Area::editor,background,item.hwndItem);
+    glass::paint(dc,rect,glass::Area::panel,background,item.hwndItem);
 
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;

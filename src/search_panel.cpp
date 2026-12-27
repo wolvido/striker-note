@@ -42,6 +42,8 @@ bool SearchPanel::attach(HWND owner, HINSTANCE instance,
     excerpt_.bind(markdown_, [](WPARAM) { return false; }, [] {}, [](long) { return false; },
                   [this] { rail_.update(wide_ ? excerpt_.window() : nullptr); });
     previewSurface_.present(&excerpt_);
+    previewSurface_.backdrop=rail_.backdrop=listRail_.backdrop=glass::Area::panel;
+    ui::themeHint(input_);
     excerpt_.setLivePreview(true);
     SendMessageW(input_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Find a note…"));
     SendMessageW(input_, EM_SETLIMITTEXT, 220, 0);
@@ -221,9 +223,10 @@ bool SearchPanel::keyboard(const MSG& msg) {
 void SearchPanel::paintRow(const DRAWITEMSTRUCT& item) const {
     const auto& palette = ui::colors();
     const auto selected = (item.itemState & ODS_SELECTED) != 0;
-    ui::fill(item.hDC,item.rcItem,palette.sidebar);
+    glass::paint(item.hDC,item.rcItem,glass::Area::panel,glass::enabled()?palette.paper:palette.sidebar,list_);
     if (item.itemID >= hits_.size()) return;
-    if (selected) ui::rounded(item.hDC,item.rcItem,palette.selection,5);
+    if(selected && glass::enabled()) glass::overlay(item.hDC,item.rcItem,palette.accent,24,5);
+    else if(selected) ui::rounded(item.hDC,item.rcItem,palette.selection,5);
     const auto& hit = hits_[item.itemID];
     const auto px = [this](int dip) { return MulDiv(dip,dpi_,96); };
     RECT area = item.rcItem;
@@ -274,9 +277,13 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
             GetClientRect(panel_,&rect);
             ui::fill(dc,rect,theme.rule);
             InflateRect(&rect,-1,-1);
-            ui::fill(dc,rect,theme.sidebar);
+            glass::paint(dc,rect,glass::Area::panel,glass::enabled()?theme.paper:theme.sidebar,panel_);
             const auto px = [this](int dip) { return MulDiv(dip,dpi_,96); };
-            ui::rounded(dc,{px(10),px(10),rect.right-px(10),px(49)},theme.paper,px(6));
+            ui::rounded(dc,{px(10),px(10),rect.right-px(10),px(49)},glass::enabled()?theme.hover:theme.paper,px(6));
+            if(glass::enabled() && wide_ && !hits_.empty()) {
+                int divider=rect.right*43/100+px(16);
+                ui::fill(dc,{divider,px(57),divider+1,rect.bottom-px(12)},theme.rule);
+            }
             EndPaint(panel_,&paint);
             return 0;
         }
@@ -285,7 +292,18 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_CTLCOLORLISTBOX: {
             const auto dc = reinterpret_cast<HDC>(wParam);
             const auto& theme = ui::colors();
-            const auto background = reinterpret_cast<HWND>(lParam)==input_ ? theme.paper : theme.sidebar;
+            auto child=reinterpret_cast<HWND>(lParam);
+            if(glass::enabled() && child!=input_) {
+                if(child==list_) glass::paintListGap(child,dc);
+                else {
+                    RECT box{};GetClientRect(child,&box);
+                    glass::paint(dc,box,glass::Area::panel,theme.paper,child);
+                }
+                SetTextColor(dc,theme.text);
+                SetBkMode(dc,TRANSPARENT);
+                return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+            }
+            const auto background = child==input_ ? (glass::enabled()?theme.hover:theme.paper) : theme.sidebar;
             SetTextColor(dc,theme.text);
             SetBkColor(dc,background);
             SetDCBrushColor(dc,background);

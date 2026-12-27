@@ -36,6 +36,7 @@ public:
     ~EditorSurface();
     bool create(HWND parent, HINSTANCE instance);
     void present(EditorView* view);
+    glass::Area backdrop=glass::Area::editor;
 
 private:
     friend class EditorView;

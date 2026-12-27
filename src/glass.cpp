@@ -179,6 +179,7 @@ void produce(std::stop_token token,HWND owner) {
 }
 
 float amount(Area a) {
+    if(a==Area::panel) return std::min(.16f,amount(Area::editor));
     return (config.values[int(a)]*.01f)*(config.material==Material::mica?.48f:1.f);
 }
 COLORREF color(Area area,COLORREF base) {
@@ -275,7 +276,10 @@ void overlay(HDC dc,RECT rect,COLORREF ink,int percent,int radius) {
     SetPixelV(tmp,0,0,ink);
     int saved=SaveDC(dc);
     if(radius) {
-        auto region=CreateRoundRectRgn(rect.left,rect.top,rect.right,rect.bottom,2*radius,2*radius);
+        // Clip regions use device coordinates even for a translated row buffer.
+        POINT corners[]={{rect.left,rect.top},{rect.right,rect.bottom}};
+        LPtoDP(dc,corners,2);
+        auto region=CreateRoundRectRgn(corners[0].x,corners[0].y,corners[1].x,corners[1].y,2*radius,2*radius);
         ExtSelectClipRgn(dc,region,RGN_AND);
         DeleteObject(region);
     }
@@ -285,11 +289,28 @@ void overlay(HDC dc,RECT rect,COLORREF ink,int percent,int radius) {
     SelectObject(tmp,old);DeleteObject(pixel);DeleteDC(tmp);
 }
 void paint(HDC dc,RECT rect,Area area,COLORREF tint,HWND window) {
+    POINT pt{};
+    if(enabled() && frame) {
+        if(window) ClientToScreen(window,&pt);
+        else GetDCOrgEx(dc,&pt);
+    }
+    paintAt(dc,rect,area,tint,pt);
+}
+// Windows requests a list brush during selection changes as well as
+// erasure. Only the space below the owner-drawn rows belongs to the brush.
+void paintListGap(HWND list,HDC dc) {
+    RECT box{},last{};
+    GetClientRect(list,&box);
+    auto count=SendMessageW(list,LB_GETCOUNT,0,0);
+    if(count>0) {
+        if(SendMessageW(list,LB_GETITEMRECT,count-1,reinterpret_cast<LPARAM>(&last))==LB_ERR) return;
+        box.top=std::max(0L,last.bottom);
+    }
+    if(box.top<box.bottom) paint(dc,box,Area::panel,ui::colors().paper,list);
+}
+void paintAt(HDC dc,RECT rect,Area area,COLORREF tint,POINT pt) {
     ui::fill(dc,rect,enabled()?color(area,tint):tint);
     if(!enabled() || !frame || !amount(area)) return;
-    POINT pt{};
-    if(window) ClientToScreen(window,&pt);
-    else GetDCOrgEx(dc,&pt);
     RECT r=frame->bounds;
     OffsetRect(&r,-pt.x,-pt.y);
     int saved=SaveDC(dc);
@@ -302,8 +323,7 @@ void paint(HDC dc,RECT rect,Area area,COLORREF tint,HWND window) {
     RestoreDC(dc,saved);
 }
 
-void Layer::paint(HWND window,ID2D1RenderTarget& target,COLORREF tint,bool sidebar) {
-    auto area=sidebar?Area::sidebar:Area::editor;
+void Layer::paint(HWND window,ID2D1RenderTarget& target,COLORREF tint,Area area) {
     auto c=enabled()?color(area,tint):tint;
     target.Clear(D2D1::ColorF(GetRValue(c)/255.f,GetGValue(c)/255.f,GetBValue(c)/255.f));
     if(!enabled() || !frame || !amount(area)) {reset();return;}

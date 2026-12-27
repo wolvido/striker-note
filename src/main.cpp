@@ -310,12 +310,13 @@ public:
         const auto dpi = GetDpiForWindow(window);
         const auto px = [dpi](int value) { return MulDiv(value,dpi,96); };
         RECT row = item.rcItem;
-        ui::fill(dc, row, theme.paper);
+        glass::paint(dc,row,glass::Area::panel,theme.paper,keyList);
         if (item.itemID == UINT(-1) || item.itemData >= commands.size()) return;
         const auto& cmd = commands[item.itemData];
         const auto selected = item.itemState & ODS_SELECTED;
         InflateRect(&row, -px(2), -px(2));
-        if (selected) ui::rounded(dc, row, theme.selection, px(6));
+        if(selected && glass::enabled()) glass::overlay(dc,row,theme.accent,22,px(6));
+        else if(selected) ui::rounded(dc,row,theme.selection,px(6));
         const auto saved = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT);
         SelectObject(dc, uiFont);
@@ -329,7 +330,8 @@ public:
         pill.right -= px(12);
         pill.left = pill.right - size.cx - px(20);
         InflateRect(&pill, 0, -px(6));
-        ui::rounded(dc,pill,listening ? theme.action : theme.toolbar,px(5));
+        if(glass::enabled() && !listening) glass::overlay(dc,pill,theme.text,10,px(5));
+        else ui::rounded(dc,pill,listening?theme.action:theme.toolbar,px(5));
         SetTextColor(dc,listening ? theme.actionText : cmd.key ? theme.text : theme.secondary);
         constexpr UINT flags = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
         DrawTextW(dc,key.c_str(),-1,&pill,flags | DT_CENTER);
@@ -571,7 +573,9 @@ public:
         appearancePage=control(L"BUTTON",L"Appearance",WS_TABSTOP|BS_OWNERDRAW,Appearance::pageId);
         hotkeysPage = control(L"BUTTON", L"Keyboard shortcuts", WS_TABSTOP | BS_OWNERDRAW, hotkeysPageId);
         updatesPage = control(L"BUTTON", L"Updates", WS_TABSTOP | BS_OWNERDRAW, updatesPageId);
+        keyRail.backdrop=glass::Area::panel;
         keyFilter = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, filterId);
+        ui::themeHint(keyFilter);
         SendMessageW(keyFilter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search commands or shortcuts…"));
         SendMessageW(keyFilter, EM_SETLIMITTEXT, 127, 0);
         SendMessageW(keyFilter, EM_SETMARGINS, EC_LEFTMARGIN, 10);
@@ -886,7 +890,9 @@ public:
         place(appearancePage,settingsLeft+keysWidth,navTop,nav-px(5),px(34),page);
         place(updatesPage,settingsLeft+keysWidth+nav,navTop,nav-px(5),px(34),page);
         place(keyFilter, settingsLeft, y, settingsWidth, px(26), keys);
-        place(keyList, settingsLeft, y + px(36), settingsWidth, std::max(0,bottom-y-px(120)), keys);
+        const int shortcutRow = px(42);
+        const int shortcutRows = std::max(0,bottom-y-px(120)) / shortcutRow;
+        place(keyList, settingsLeft, y + px(36), settingsWidth, shortcutRows * shortcutRow, keys);
         place(keyHint, settingsLeft, bottom-px(78), settingsWidth, px(38), keys);
         place(changeKey, settingsLeft, bottom-px(34), px(146), px(34), keys);
         place(resetKey, settingsLeft + px(154), bottom-px(34), px(136), px(34), keys);
@@ -925,7 +931,7 @@ public:
         const int width = view.area.right;
         const int height = view.area.bottom;
         const auto& theme = ui::colors();
-        glass::paint(dc,state.rcPaint,glass::Area::editor,theme.paper,window);
+        glass::paint(dc,state.rcPaint,settingsSelected()?glass::Area::panel:glass::Area::editor,theme.paper,window);
         glass::paint(dc,{0,0,width,view.toolbar},glass::Area::tabs,theme.toolbar,window);
         if (view.sidebar) {
             glass::paint(dc,{0,0,view.sidebar,height},glass::Area::sidebar,theme.sidebar,window);
@@ -3042,13 +3048,17 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                          child == app->title ? theme.heading :
                          child == app->status || child == app->emptyState || child == app->findStatus
                              ? theme.secondary : theme.text);
+            if(glass::enabled() && child==app->keyList) {
+                glass::paintListGap(child,dc);
+                return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+            }
             const COLORREF surface = child == app->vaultName
-                ? theme.sidebar : child == app->keyFilter || child == app->findInput || child == app->findStatus
+                ? theme.sidebar : (child==app->keyFilter && glass::enabled()) ? theme.hover : child == app->keyFilter || child == app->findInput || child == app->findStatus
                 ? theme.toolbar : theme.paper;
             if(glass::enabled() && (child==app->status || child==app->title || child==app->feedback ||
-               child==app->emptyState || child==app->settingsTitle || (app->settingsPage==GlassPanel::page && message==WM_CTLCOLORSTATIC))) {
+               child==app->emptyState || (app->settingsSelected() && message==WM_CTLCOLORSTATIC))) {
                 RECT box{};GetClientRect(child,&box);
-                glass::paint(dc,box,glass::Area::editor,theme.paper,child);
+                glass::paint(dc,box,app->settingsSelected()?glass::Area::panel:glass::Area::editor,theme.paper,child);
                 SetBkMode(dc,TRANSPARENT);
                 return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
             }
@@ -3217,6 +3227,37 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         case WM_NOTIFY: {
             const auto* notification = reinterpret_cast<const NMHDR*>(lParam);
+            if(notification->hwndFrom==app->updateAuto && notification->code==NM_CUSTOMDRAW) {
+                const auto& d=*reinterpret_cast<NMCUSTOMDRAW*>(lParam);
+                if(d.dwDrawStage!=CDDS_PREPAINT) return CDRF_DODEFAULT;
+                const auto& theme=ui::colors();
+                const auto px=[&](int n){return MulDiv(n,GetDpiForWindow(window),96);};
+                auto dc=d.hdc;
+                auto state=SaveDC(dc);
+                glass::paint(dc,d.rc,glass::Area::panel,theme.paper,app->updateAuto);
+                bool checked=SendMessageW(app->updateAuto,BM_GETCHECK,0,0)==BST_CHECKED;
+                int y=(d.rc.bottom-px(16))/2;
+                RECT box{0,y,px(16),y+px(16)};
+                ui::rounded(dc,box,checked?theme.action:theme.secondary,px(4));
+                if(!checked) {
+                    InflateRect(&box,-1,-1);
+                    ui::rounded(dc,box,theme.paper,px(3));
+                }
+                SetBkMode(dc,TRANSPARENT);
+                SelectObject(dc,app->uiFont);
+                if(checked) {
+                    SetTextColor(dc,theme.actionText);
+                    DrawTextW(dc,L"✓",1,&box,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+                }
+                wchar_t caption[128]{};
+                GetWindowTextW(app->updateAuto,caption,128);
+                RECT label=d.rc; label.left+=px(25);
+                SetTextColor(dc,theme.text);
+                DrawTextW(dc,caption,-1,&label,DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+                if(d.uItemState&CDIS_FOCUS) DrawFocusRect(dc,&label);
+                RestoreDC(dc,state);
+                return CDRF_SKIPDEFAULT;
+            }
             if (notification->hwndFrom != app->tree) break;
             if (notification->code == TVN_DELETEITEMW) {
                 const auto& old = reinterpret_cast<const NMTREEVIEWW*>(lParam)->itemOld;

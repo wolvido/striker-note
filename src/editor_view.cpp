@@ -618,7 +618,7 @@ void EditorView::paint() {
     if (!surface_->images_.empty() && !dragging_) refreshImages();
     surface_->images_.beginFrame();
     surface_->target_->BeginDraw();
-    surface_->background_.paint(window_,*surface_->target_.Get(),theme.paper,false);
+    surface_->background_.paint(window_,*surface_->target_.Get(),theme.paper,surface_->backdrop);
     surface_->linkBrush_->SetColor(color(theme.link));
     surface_->codeBrush_->SetColor(color(theme.code));
     updateCodeColors();

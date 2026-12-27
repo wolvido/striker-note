@@ -51,7 +51,7 @@ LRESULT CALLBACK GlassPanel::track(HWND win,UINT msg,WPARAM wp,LPARAM lp,UINT_PT
     SendMessageW(win,TBM_GETTHUMBRECT,0,reinterpret_cast<LPARAM>(&thumb));
     auto& p=ui::colors();
     int mid=box.bottom/2,pos=(thumb.left+thumb.right)/2;
-    glass::paint(dc,box,glass::Area::editor,p.paper,win);
+    glass::paint(dc,box,glass::Area::panel,p.paper,win);
     RECT bar{px(6),mid-px(2),box.right-px(6),mid+px(2)};
     ui::rounded(dc,bar,p.rule,px(2));
     bar.right=pos;

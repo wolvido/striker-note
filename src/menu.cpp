@@ -20,11 +20,49 @@ namespace {
 // Windows retains focus, navigation, dismissal and submenu placement. Only
 // the item painting and sizing are replaced for the duration of TrackPopupMenu.
 struct Popup {
+    // Native menus draw to an offscreen DC before Windows positions the
+    // popup. Reuse one background for initial painting and all later hovers.
+    struct Panel {
+        POINT anchor{};
+        HMENU menu{};
+        int height{};
+        HDC dc{};
+        HBITMAP bitmap{};
+        HGDIOBJ old{};
+        ~Panel() {
+            if(dc) {SelectObject(dc,old);DeleteDC(dc);}
+            if(bitmap) DeleteObject(bitmap);
+        }
+        void paint(HDC dest,RECT rect,COLORREF base) {
+            if(!glass::enabled()) return fill(dest,rect,base);
+            if(!dc && height>0 && rect.right>0) {
+                bitmap=CreateCompatibleBitmap(dest,rect.right,height);
+                if(bitmap) dc=CreateCompatibleDC(dest);
+                if(bitmap && !dc) {DeleteObject(bitmap);bitmap=nullptr;}
+                if(dc) {
+                    old=SelectObject(dc,bitmap);
+                    MONITORINFO mi{sizeof(mi)};
+                    if(GetMonitorInfoW(MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST),&mi)) {
+                        const auto& r=mi.rcWork;
+                        anchor.x=std::max(r.left,std::min(anchor.x,r.right-rect.right));
+                        anchor.y=std::max(r.top,std::min(anchor.y,r.bottom-height));
+                    }
+                    glass::paintAt(dc,{0,0,rect.right,height},glass::Area::menu,base,anchor);
+                }
+            }
+            if(!dc || rect.bottom>height) return fill(dest,rect,base);
+            BitBlt(dest,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,dc,rect.left,rect.top,SRCCOPY);
+        }
+    };
+    std::deque<Panel> panels;
+    POINT anchor{};
     struct Row {
         MSAAMENUINFO accessible;
         Menu::Item* item;
         UINT width;
         int top,bottom;
+        Panel* panel;
+        UINT height;
     };
     std::deque<Row> rows;
     UINT dpi;
@@ -49,6 +87,9 @@ struct Popup {
     HMENU build(std::vector<Menu::Item>& items,HDC dc) {
         HMENU handle=CreatePopupMenu();
         if (!handle) return nullptr;
+        auto& panel=panels.emplace_back();
+        panel.menu=handle;
+        panel.anchor=anchor;
         if (custom) {
             MENUINFO info{sizeof(info)};
             info.fMask=MIM_BACKGROUND|MIM_STYLE;
@@ -88,7 +129,10 @@ struct Popup {
                 if (m.hSubMenu) width+=px(12);
                 rows.push_back({{MSAA_MENU_SIG,static_cast<DWORD>(count),item.label.data()},&item,
                     static_cast<UINT>(std::max<LONG>(px(138),width)),
-                    &item==&items.front()?px(5):0,&item==&items.back()?px(5):0});
+                    &item==&items.front()?px(5):0,&item==&items.back()?px(5):0,&panel,0});
+                auto& row=rows.back();
+                row.height=px(item.label.empty()?9:25)+row.top+row.bottom;
+                panel.height+=row.height;
                 m.fMask|=MIIM_DATA;
                 m.fType|=MFT_OWNERDRAW;
                 m.dwItemData=reinterpret_cast<ULONG_PTR>(&rows.back());
@@ -103,10 +147,27 @@ struct Popup {
     }
 
     void draw(const DRAWITEMSTRUCT& d,const Row& row) const {
-        auto dc=d.hDC;
+        if(!glass::enabled()) return render(d,row,d.hDC);
+        // Use the same rasterization path for the initial draw and hover,
+        // and present the complete row in a single copy.
+        auto r=d.rcItem;
+        auto dc=CreateCompatibleDC(d.hDC);
+        auto bitmap=CreateCompatibleBitmap(d.hDC,r.right-r.left,r.bottom-r.top);
+        if(dc && bitmap) {
+            auto old=SelectObject(dc,bitmap);
+            SetViewportOrgEx(dc,-r.left,-r.top,nullptr);
+            render(d,row,dc);
+            BitBlt(d.hDC,r.left,r.top,r.right-r.left,r.bottom-r.top,dc,r.left,r.top,SRCCOPY);
+            SelectObject(dc,old);
+        } else render(d,row,d.hDC);
+        if(bitmap) DeleteObject(bitmap);
+        if(dc) DeleteDC(dc);
+    }
+
+    void render(const DRAWITEMSTRUCT& d,const Row& row,HDC dc) const {
         auto rect=d.rcItem;
         auto& item=*row.item;
-        glass::paint(dc,rect,glass::Area::menu,theme.paper);
+        row.panel->paint(dc,rect,theme.paper);
         if(glass::enabled()) {
             fill(dc,{rect.left,rect.top,rect.left+1,rect.bottom},theme.rule);
             fill(dc,{rect.right-1,rect.top,rect.right,rect.bottom},theme.rule);
@@ -153,6 +214,17 @@ struct Popup {
 
     static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR ref) {
         auto& popup=*reinterpret_cast<Popup*>(ref);
+        if(msg==WM_INITMENUPOPUP && glass::enabled()) {
+            auto child=reinterpret_cast<HMENU>(w);
+            for(auto& parent:popup.panels) {
+                if(GetSubMenu(parent.menu,LOWORD(l))!=child) continue;
+                RECT box{};
+                if(GetMenuItemRect(nullptr,parent.menu,LOWORD(l),&box))
+                    for(auto& sub:popup.panels) if(sub.menu==child && !sub.dc)
+                        sub.anchor={box.right,box.top};
+                break;
+            }
+        }
         if (msg==WM_MEASUREITEM || msg==WM_DRAWITEM) {
             auto* m=msg==WM_MEASUREITEM?reinterpret_cast<MEASUREITEMSTRUCT*>(l):nullptr;
             auto* d=msg==WM_DRAWITEM?reinterpret_cast<DRAWITEMSTRUCT*>(l):nullptr;
@@ -161,7 +233,7 @@ struct Popup {
                 for (auto& row:popup.rows) if (&row==ptr) {
                     if (m) {
                         m->itemWidth=row.width;
-                        m->itemHeight=popup.px(row.item->label.empty()?9:25)+row.top+row.bottom;
+                        m->itemHeight=row.height;
                     } else popup.draw(*d,row);
                     return TRUE;
                 }
@@ -175,6 +247,7 @@ struct Popup {
 UINT Menu::show(HWND owner,POINT screen) {
     if (items.empty()) return 0;
     Popup popup(owner);
+    popup.anchor=screen;
     auto id=reinterpret_cast<UINT_PTR>(&popup);
     if (popup.custom) popup.custom=SetWindowSubclass(owner,Popup::proc,id,id)!=FALSE;
     auto dc=GetDC(owner);

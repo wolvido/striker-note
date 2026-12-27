@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include "glass.h"
 #include <chrono>
 #include <functional>
 #include <optional>
@@ -32,6 +33,7 @@ private:
 
 class ScrollRail {
 public:
+    glass::Area backdrop=glass::Area::editor;
     bool attach(HWND parent, HINSTANCE instance);
     void update(HWND target, std::optional<int> rightEdge = {});
 private:

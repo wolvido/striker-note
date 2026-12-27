@@ -79,7 +79,7 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
     const bool overTree = WindowFromPoint(cursor) == tree;
     ScreenToClient(tree, &cursor);
     target_->BeginDraw();
-    background_.paint(tree,*target_.Get(),palette.sidebar,true);
+    background_.paint(tree,*target_.Get(),palette.sidebar,glass::Area::sidebar);
     const auto hover = !source && overTree && cursor.x < width - rail ? layout.itemAt(cursor.y) : nullptr;
     for (const auto& pos : layout.visible()) {
         const auto top = static_cast<float>(pos.top * scale);

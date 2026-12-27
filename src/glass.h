@@ -6,7 +6,7 @@
 
 namespace glass {
 enum class Material {solid,mica,acrylic};
-enum class Area {sidebar,editor,tabs,menu};
+enum class Area {sidebar,editor,tabs,menu,panel};
 struct Settings {
     Material material=Material::solid;
     bool behind=false;
@@ -21,12 +21,14 @@ void changed(HWND window,bool wallpaper=false);
 void receive(HWND window);
 void stop(HWND window);
 void paint(HDC dc,RECT rect,Area area,COLORREF tint,HWND window=nullptr);
+void paintListGap(HWND list,HDC dc);
+void paintAt(HDC dc,RECT rect,Area area,COLORREF tint,POINT origin);
 void overlay(HDC dc,RECT rect,COLORREF color,int percent,int radius=0);
 class Layer {
     Microsoft::WRL::ComPtr<ID2D1Bitmap> image;
     unsigned revision{};
 public:
     void reset(){image.Reset();}
-    void paint(HWND window,ID2D1RenderTarget& target,COLORREF tint,bool sidebar);
+    void paint(HWND window,ID2D1RenderTarget& target,COLORREF tint,Area area);
 };
 }

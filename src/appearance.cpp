@@ -268,7 +268,7 @@ void Appearance::draw(const DRAWITEMSTRUCT& item,HFONT font,UINT dpi) const {
     int w=r.right,h=r.bottom;
     bool selected=!editing && active==page*builtins+i;
     bool focus=(item.itemState&(ODS_FOCUS|ODS_SELECTED|ODS_HOTLIGHT))!=0;
-    glass::paint(dc,r,glass::Area::editor,t.paper,item.hwndItem);
+    glass::paint(dc,r,glass::Area::panel,t.paper,item.hwndItem);
     ui::rounded(dc,r,selected?t.accent:focus?t.secondary:t.rule,px(9));
     int border=selected?px(2):1;
     InflateRect(&r,-border,-border);

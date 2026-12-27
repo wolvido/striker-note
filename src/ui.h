@@ -21,6 +21,7 @@ const Palette& colors();
 void setPalette(const Palette& palette);
 Palette resolve(Palette base);
 Palette defaultLight();
+void themeHint(HWND edit);
 void fill(HDC dc, const RECT& rect, COLORREF color);
 void rounded(HDC dc, const RECT& rect, COLORREF color, int radius);
 void paintButton(const DRAWITEMSTRUCT& item, HFONT font, UINT dpi, bool primary,
