@@ -310,13 +310,12 @@ public:
         const auto dpi = GetDpiForWindow(window);
         const auto px = [dpi](int value) { return MulDiv(value,dpi,96); };
         RECT row = item.rcItem;
-        glass::paint(dc,row,glass::Area::panel,theme.paper,keyList);
+        ui::fill(dc, row, theme.paper);
         if (item.itemID == UINT(-1) || item.itemData >= commands.size()) return;
         const auto& cmd = commands[item.itemData];
         const auto selected = item.itemState & ODS_SELECTED;
         InflateRect(&row, -px(2), -px(2));
-        if(selected && glass::enabled()) glass::overlay(dc,row,theme.accent,22,px(6));
-        else if(selected) ui::rounded(dc,row,theme.selection,px(6));
+        if (selected) ui::rounded(dc, row, theme.selection, px(6));
         const auto saved = SaveDC(dc);
         SetBkMode(dc, TRANSPARENT);
         SelectObject(dc, uiFont);
@@ -330,8 +329,7 @@ public:
         pill.right -= px(12);
         pill.left = pill.right - size.cx - px(20);
         InflateRect(&pill, 0, -px(6));
-        if(glass::enabled() && !listening) glass::overlay(dc,pill,theme.text,10,px(5));
-        else ui::rounded(dc,pill,listening?theme.action:theme.toolbar,px(5));
+        ui::rounded(dc,pill,listening ? theme.action : theme.toolbar,px(5));
         SetTextColor(dc,listening ? theme.actionText : cmd.key ? theme.text : theme.secondary);
         constexpr UINT flags = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
         DrawTextW(dc,key.c_str(),-1,&pill,flags | DT_CENTER);
@@ -573,9 +571,7 @@ public:
         appearancePage=control(L"BUTTON",L"Appearance",WS_TABSTOP|BS_OWNERDRAW,Appearance::pageId);
         hotkeysPage = control(L"BUTTON", L"Keyboard shortcuts", WS_TABSTOP | BS_OWNERDRAW, hotkeysPageId);
         updatesPage = control(L"BUTTON", L"Updates", WS_TABSTOP | BS_OWNERDRAW, updatesPageId);
-        keyRail.backdrop=glass::Area::panel;
         keyFilter = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, filterId);
-        ui::themeHint(keyFilter);
         SendMessageW(keyFilter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search commands or shortcuts…"));
         SendMessageW(keyFilter, EM_SETLIMITTEXT, 127, 0);
         SendMessageW(keyFilter, EM_SETMARGINS, EC_LEFTMARGIN, 10);
@@ -890,9 +886,7 @@ public:
         place(appearancePage,settingsLeft+keysWidth,navTop,nav-px(5),px(34),page);
         place(updatesPage,settingsLeft+keysWidth+nav,navTop,nav-px(5),px(34),page);
         place(keyFilter, settingsLeft, y, settingsWidth, px(26), keys);
-        const int shortcutRow = px(42);
-        const int shortcutRows = std::max(0,bottom-y-px(120)) / shortcutRow;
-        place(keyList, settingsLeft, y + px(36), settingsWidth, shortcutRows * shortcutRow, keys);
+        place(keyList, settingsLeft, y + px(36), settingsWidth, std::max(0,bottom-y-px(120)), keys);
         place(keyHint, settingsLeft, bottom-px(78), settingsWidth, px(38), keys);
         place(changeKey, settingsLeft, bottom-px(34), px(146), px(34), keys);
         place(resetKey, settingsLeft + px(154), bottom-px(34), px(136), px(34), keys);
@@ -3048,12 +3042,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                          child == app->title ? theme.heading :
                          child == app->status || child == app->emptyState || child == app->findStatus
                              ? theme.secondary : theme.text);
-            if(glass::enabled() && child==app->keyList) {
-                glass::paintListGap(child,dc);
-                return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
-            }
             const COLORREF surface = child == app->vaultName
-                ? theme.sidebar : (child==app->keyFilter && glass::enabled()) ? theme.hover : child == app->keyFilter || child == app->findInput || child == app->findStatus
+                ? theme.sidebar : child == app->keyFilter || child == app->findInput || child == app->findStatus
                 ? theme.toolbar : theme.paper;
             if(glass::enabled() && (child==app->status || child==app->title || child==app->feedback ||
                child==app->emptyState || (app->settingsSelected() && message==WM_CTLCOLORSTATIC))) {
