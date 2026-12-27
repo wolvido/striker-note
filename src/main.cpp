@@ -524,6 +524,8 @@ public:
     std::deque<fs::path> launchRequests;
     bool livePreview = getSetting(L"EditorMode") != L"source";
     bool sidebarVisible = true;
+    double sidebarPhase = 1;
+    std::optional<SidebarLayout::Time> slideTick;
     int sidebarWidth = 242, dragStartWidth = 242;
     std::optional<int> pendingSidebarWidth;
     bool draggingSidebar = false;
@@ -722,7 +724,7 @@ public:
     struct WorkspaceBounds {
         RECT area{};
         UINT dpi{};
-        int sidebar{};
+        int sidebar{}, expandedWidth{};
         int toolbar{};
         int footer{};
         int line{};
@@ -737,8 +739,10 @@ public:
         const auto minimum = MulDiv(sidebarMinimum, dpi, 96);
         const auto limit = std::max(minimum, std::min(MulDiv(sidebarMaximum, dpi, 96),
                              static_cast<int>(area.right) - MulDiv(366, dpi, 96)));
-        const auto side = sidebarVisible ? std::clamp(MulDiv(sidebarWidth, dpi, 96), minimum, limit) : 0;
-        return {area, dpi, side, MulDiv(48, dpi, 96), MulDiv(34, dpi, 96),
+        const int expanded = std::clamp(MulDiv(sidebarWidth, dpi, 96), minimum, limit);
+        const double t = sidebarPhase;
+        const int side = static_cast<int>(expanded*t*t*(3-2*t)+0.5);
+        return {area, dpi, side, expanded, MulDiv(48, dpi, 96), MulDiv(34, dpi, 96),
                 std::max(1, MulDiv(1, dpi, 96))};
     }
 
@@ -761,12 +765,14 @@ public:
         const int bodyHeight = std::max(0, height - top - view.footer - view.line);
         const int captionWidth = px(36);
         const int captionLeft = width - px(5) - captionWidth * 3;
-        const int tabLeft = view.sidebar ? left + px(3) : px(89);
+        const int tabLeft = std::max(left + px(3), px(89));
         const int footer = height - view.footer;
         const int previewX = width - px(105);
         const int themeX = view.sidebar ? view.sidebar - px(42) : previewX - px(36);
         const int settingsX = themeX - px(32);
-        const int treeWidth = std::max(0, view.sidebar - px(20));
+        // Slide the full tree offscreen without rewrapping or truncating its rows.
+        const int slideX = view.sidebar - view.expandedWidth;
+        const int treeWidth = view.expandedWidth - px(20);
         const int treeHeight = std::max(0, footer - top - px(8));
         const int railWidth = GetSystemMetricsForDpi(SM_CXVSCROLL, view.dpi);
         const int viewportWidth = std::max(0, treeWidth - railWidth - 1);
@@ -810,13 +816,12 @@ public:
         place(maximizeButton, captionLeft + captionWidth, px(6), captionWidth, px(34));
         place(closeWindowButton, captionLeft + 2 * captionWidth, px(6), captionWidth, px(34));
         place(tabStrip.window(), tabLeft, 0, std::max(0, captionLeft - tabLeft - px(8)), view.toolbar);
-        if (view.sidebar) {
-            place(vaultName, px(9), footer + px(2), settingsX - px(12), view.footer - px(4));
-            place(treeSurface, px(10), top + px(3), treeWidth, treeHeight);
-            place(tree, px(10), top + px(3), viewportWidth, treeHeight);
-            place(splitter.window(), view.sidebar - px(4), top,
-                  px(8) + view.line, std::max(0, footer - top), SWP_SHOWWINDOW);
-        }
+        const UINT sideShow = view.sidebar ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        place(vaultName, slideX + px(9), footer + px(2), view.expandedWidth - px(74) - px(12), view.footer - px(4), sideShow);
+        place(treeSurface, slideX + px(10), top + px(3), treeWidth, treeHeight, sideShow);
+        place(tree, slideX + px(10), top + px(3), viewportWidth, treeHeight, sideShow);
+        place(splitter.window(), view.sidebar - px(4), top, px(8) + view.line,
+              std::max(0, footer - top), slideTick ? SWP_HIDEWINDOW : sideShow);
         place(themeButton, themeX, footer + px(2), px(32), view.footer - px(4));
         place(settingsButton, settingsX, footer + px(2), px(32), view.footer - px(4));
         place(previewButton, previewX, footer + px(4), px(94), view.footer - px(8));
@@ -861,9 +866,9 @@ public:
                   settingsSelected() ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
             // Keep enough surface for the widest viewport during the drag.
             // Only the logical width changes as the divider moves.
-            const int editorWidth = draggingSidebar
+            const int editorWidth = slideTick ? width - view.line : draggingSidebar
                 ? std::max(bodyWidth, width - px(sidebarMinimum) - view.line) : bodyWidth;
-            current()->view.setViewportWidth(draggingSidebar
+            current()->view.setViewportWidth(draggingSidebar || slideTick
                 ? std::optional(std::max(1, bodyWidth - railWidth)) : std::nullopt);
             place(editorView(), left, top + header, editorWidth, std::max(0, bodyHeight - header),
                   settingsSelected() ? SWP_HIDEWINDOW : 0);
@@ -963,16 +968,17 @@ public:
     void toggleSidebar() {
         stopTreeWheel();
         sidebarVisible = !sidebarVisible;
-        const auto show = sidebarVisible ? SW_SHOWNA : SW_HIDE;
-        ShowWindow(treeSurface, show);
-        ShowWindow(tree, show);
-        ShowWindow(vaultName, show);
-        ShowWindow(splitter.window(), show);
+        if (animateTree() && !IsIconic(window)) {
+            slideTick = SidebarLayout::Clock::now();
+            armFrameClock();
+        } else {
+            slideTick.reset();
+            sidebarPhase = sidebarVisible ? 1 : 0;
+            layout();
+        }
         SetWindowTextW(sidebarButton, sidebarVisible ? L"Hide file sidebar" : L"Show file sidebar");
         InvalidateRect(sidebarButton,nullptr,FALSE);
         InvalidateRect(searchButton,nullptr,FALSE);
-        layout();
-        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         if (current() && !settingsSelected()) SetFocus(editorView());
     }
 
@@ -1014,7 +1020,7 @@ public:
     void syncScrollbars() {
         syncTreeSize();
         keyRail.update(settingsSelected() && settingsPage==hotkeysPageId ? keyList : nullptr);
-        const auto edge = draggingSidebar ? std::optional<int>(workspace().area.right) : std::nullopt;
+        const auto edge = draggingSidebar || slideTick ? std::optional<int>(workspace().area.right) : std::nullopt;
         editorRail.update(settingsSelected() ? nullptr : editorView(), edge);
     }
 
@@ -1029,7 +1035,7 @@ public:
     }
 
     void stopFrameClockIfIdle() {
-        if (pendingSidebarWidth || wheel.active() || sidebar.active() || draggingTree()) return;
+        if (slideTick || pendingSidebarWidth || wheel.active() || sidebar.active() || draggingTree()) return;
         if (frameClockArmed) {
             CancelWaitableTimer(frameClock);
             frameClockArmed = false;
@@ -1060,6 +1066,17 @@ public:
             }
         }
         const auto now = SidebarLayout::Clock::now();
+        if (slideTick) {
+            const int previous = workspace().sidebar;
+            const double elapsed = std::chrono::duration<double>(now - *slideTick).count();
+            sidebarPhase = std::clamp(sidebarPhase + (sidebarVisible ? elapsed : -elapsed) / 0.18, 0.0, 1.0);
+            if (sidebarPhase == (sidebarVisible ? 1.0 : 0.0)) slideTick.reset();
+            else slideTick = now;
+            if (!slideTick || previous != workspace().sidebar) {
+                layout(previous);
+                resized = true;
+            }
+        }
         bool drawTree = sidebar.active();
         const bool drawEditor = current() && wheel.active();
         if (drawTree) sidebar.advance(now);
@@ -1427,7 +1444,7 @@ public:
     }
 
     void armFrameClock() {
-        if (pendingSidebarWidth || wheel.active() || sidebar.active() || draggingTree()) {
+        if (slideTick || pendingSidebarWidth || wheel.active() || sidebar.active() || draggingTree()) {
             if (frameClockArmed || frameTimerArmed) return;
             if (frameClock) {
                 DWM_TIMING_INFO timing{};

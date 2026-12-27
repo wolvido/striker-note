@@ -221,6 +221,20 @@ class Workspace(unittest.TestCase):
         wait_for("incoming folder link",lambda:"Target/Archive/Child/Inside" in text(self.editor()))
         wait_for("outgoing folder link",lambda:b"/B.md" in moved.read_bytes())
 
+    def test_sidebar_reverse(self):
+        self.launch()
+        def edge():
+            r = w.RECT()
+            user.GetWindowRect(self.surface, c.byref(r))
+            return r.right if visible(self.surface) else None
+
+        start = edge()
+        self.command(110)
+        wait_for("sidebar moving", lambda: edge() != start)
+        self.command(110)
+        wait_for("sidebar returned to original width", lambda: edge() == start)
+        self.assertEqual(text(self.editor()), "alpha")
+
     def test_sidebar_toggle(self):
         self.launch()
         toggle=user.GetDlgItem(self.main,110)
@@ -1433,9 +1447,9 @@ class Workspace(unittest.TestCase):
         send(bar, 0x201, 1, 4)
         send(bar, 0x200, 1, (-180) & 65535)
         send(bar, 0x202, 0, (-180) & 65535)
-        self.assertFalse(visible(self.surface))
+        wait_for("drag collapse", lambda: not visible(self.surface))
         self.command(110)
-        self.assertTrue(visible(bar) and visible(self.surface))
+        wait_for("sidebar restored", lambda: visible(bar) and visible(self.surface))
         self.assertEqual(text(self.editor()), "alpha")
 
     def test_reopen_loaded_folder(self):
