@@ -109,8 +109,8 @@ void SearchPanel::fit() {
     const auto width = std::clamp(bounds.right - px(48), 1L, static_cast<long>(px(commands_ ? 540 : 880)));
     const int row=px(commands_?36:54);
     const int available=std::max(1L,bounds.bottom-px(96));
-    const int rows=std::min(commands_?11:7,(available-px(127))/row);
-    const int height=rows>0 ? px(127)+rows*row : available;
+    const int rows=std::min(commands_?11:7,(available-px(133))/row);
+    const int height=rows>0 ? px(133)+rows*row : available;
     RECT old{};
     GetClientRect(panel_,&old);
     SetWindowPos(panel_, HWND_TOP, (bounds.right - width) / 2, (bounds.bottom-height)/2, width, height,
@@ -135,7 +135,7 @@ void SearchPanel::fonts() {
     normal_ = make(13,FW_NORMAL);
     bold_ = make(14,FW_SEMIBOLD);
     auto oldQuery=queryFont_;
-    queryFont_=make(17,FW_NORMAL);
+    queryFont_=make(19,FW_NORMAL);
     SendMessageW(input_,WM_SETFONT,reinterpret_cast<WPARAM>(queryFont_),TRUE);
     if(oldQuery) DeleteObject(oldQuery);
     SendMessageW(heading_,WM_SETFONT,reinterpret_cast<WPARAM>(bold_),TRUE);
@@ -157,13 +157,13 @@ void SearchPanel::layout() {
     SendMessageW(list_, LB_SETITEMHEIGHT, 0, row);
     const int listWidth = wide_ ? width * 43 / 100 : width - px(24);
     const int left = px(12) + listWidth + px(8);
-    MoveWindow(input_,px(48),px(16),std::max(1L,width-px(146)),px(24),TRUE);
-    MoveWindow(clear_,width-px(94),px(14),px(27),px(27),TRUE);
+    MoveWindow(input_,px(48),px(17),std::max(1L,width-px(146)),px(27),TRUE);
+    MoveWindow(clear_,width-px(94),px(17),px(27),px(27),TRUE);
     ShowWindow(clear_,GetWindowTextLengthW(input_) ? SW_SHOWNA : SW_HIDE);
-    MoveWindow(list_,px(12),px(86),listWidth,std::max(1L,height-px(127)),TRUE);
-    MoveWindow(empty_,px(20),px(94),listWidth-px(18),px(130),TRUE);
-    MoveWindow(heading_,left+px(32),px(67),std::max(0L,width-left-px(53)),px(24),TRUE);
-    MoveWindow(excerpt_.window(),left,px(93),std::max(1L,width-left-px(12)),std::max(1L,height-px(134)),TRUE);
+    MoveWindow(list_,px(12),px(92),listWidth,std::max(1L,height-px(133)),TRUE);
+    MoveWindow(empty_,px(20),px(100),listWidth-px(18),px(130),TRUE);
+    MoveWindow(heading_,left+px(32),px(73),std::max(0L,width-left-px(53)),px(24),TRUE);
+    MoveWindow(excerpt_.window(),left,px(99),std::max(1L,width-left-px(12)),std::max(1L,height-px(140)),TRUE);
     ShowWindow(list_,hits_.empty() ? SW_HIDE : SW_SHOWNA);
     listRail_.update(hits_.empty() ? nullptr : list_);
     ShowWindow(empty_,hits_.empty() ? SW_SHOWNA : SW_HIDE);
@@ -316,7 +316,7 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
             GetClientRect(panel_,&r);
             const int inset=r.right-GET_X_LPARAM(lParam);
             const int y=GET_Y_LPARAM(lParam);
-            if(y<MulDiv(55,dpi_,96)) {
+            if(y<MulDiv(61,dpi_,96)) {
                 if(inset<=MulDiv(55,dpi_,96)) close_();
                 else SetFocus(input_);
             }
@@ -333,30 +333,30 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
             glass::paint(dc,rect,glass::Area::panel,theme.paper,panel_);
             const auto px = [this](int dip) { return MulDiv(dip,dpi_,96); };
             const int footer=rect.bottom-px(35);
-            ui::fill(dc,{1,px(55),rect.right,px(56)},theme.rule);
+            ui::fill(dc,{1,px(61),rect.right,px(62)},theme.rule);
             ui::fill(dc,{1,footer,rect.right,footer+1},theme.rule);
-            RECT field{px(10),px(8),rect.right-px(61),px(47)};
+            RECT field{px(10),px(8),rect.right-px(61),px(53)};
             const bool focused=GetFocus()==input_;
             ui::rounded(dc,field,focused?theme.accent:theme.rule,px(9));
             const int border=px(1);
             InflateRect(&field,-border,-border);
             ui::rounded(dc,field,theme.toolbar,px(9)-border);
-            ui::drawIcon(dc,{px(14),0,px(46),px(55)},dpi_,ui::Icon::search,theme.secondary);
+            ui::drawIcon(dc,{px(14),0,px(46),px(61)},dpi_,ui::Icon::search,theme.secondary);
             SetBkMode(dc,TRANSPARENT);
             SetTextColor(dc,theme.secondary);
             SelectObject(dc,normal_);
             auto label=[&](RECT r,const std::wstring& value,UINT align=DT_LEFT) {
                 DrawTextW(dc,value.c_str(),-1,&r,DT_SINGLELINE|DT_NOPREFIX|DT_VCENTER|DT_END_ELLIPSIS|align);
             };
-            RECT escape{rect.right-px(51),px(16),rect.right-px(15),px(39)};
+            RECT escape{rect.right-px(51),px(19),rect.right-px(15),px(42)};
             ui::rounded(dc,escape,theme.toolbar,px(5));
             label(escape,L"Esc",DT_CENTER);
             std::wstring section=commands_?L"Commands":query_.empty()?L"Recently opened":L"Results";
             if(!hits_.empty()) section+=L"   ·   "+std::to_wstring(hits_.size());
-            label({px(22),px(56),rect.right-px(20),px(86)},section);
+            label({px(22),px(62),rect.right-px(20),px(92)},section);
             if(wide_ && !hits_.empty()) {
                 int divider=rect.right*43/100+px(16);
-                ui::fill(dc,{divider,px(56),divider+1,footer},theme.rule);
+                ui::fill(dc,{divider,px(62),divider+1,footer},theme.rule);
             }
             label({px(20),footer,rect.right/2,rect.bottom},L"↑ ↓   Navigate");
             label({rect.right/2,footer,rect.right-px(20),rect.bottom},
@@ -407,7 +407,7 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
             if(child==input_ && (HIWORD(wParam)==EN_SETFOCUS || HIWORD(wParam)==EN_KILLFOCUS)) {
                 RECT header{};
                 GetClientRect(panel_,&header);
-                header.bottom=MulDiv(55,dpi_,96);
+                header.bottom=MulDiv(61,dpi_,96);
                 InvalidateRect(panel_,&header,FALSE);
             }
             if (child==input_ && HIWORD(wParam)==EN_CHANGE && !changeSuppressed_) {
