@@ -30,11 +30,13 @@ bool SearchPanel::attach(HWND owner, HINSTANCE instance,
             0, 0, 0, 0, panel_, nullptr, instance, nullptr);
     };
     input_ = child(L"EDIT", WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL);
+    clear_ = child(L"BUTTON", BS_OWNERDRAW | BS_NOTIFY);
+    SetWindowTextW(clear_,L"Clear search");
     list_ = child(L"LISTBOX", WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
                             LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_NOTIFY);
     heading_ = child(L"STATIC", SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS | SS_NOPREFIX);
     empty_ = child(L"STATIC", SS_LEFT | SS_NOPREFIX);
-    if (!input_ || !list_ || !heading_ || !empty_ ||
+    if (!input_ || !clear_ || !list_ || !heading_ || !empty_ ||
         !rail_.attach(panel_, instance) || !listRail_.attach(panel_, instance) ||
         !SetWindowSubclass(list_, listProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
         !previewSurface_.create(panel_, instance))
@@ -45,7 +47,6 @@ bool SearchPanel::attach(HWND owner, HINSTANCE instance,
     previewSurface_.backdrop=rail_.backdrop=listRail_.backdrop=glass::Area::panel;
     ui::themeHint(input_);
     excerpt_.setLivePreview(true);
-    SendMessageW(input_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Find a note…"));
     SendMessageW(input_, EM_SETLIMITTEXT, 220, 0);
     return true;
 }
@@ -83,7 +84,7 @@ void SearchPanel::show(bool commands) {
     if (!panel_) return;
     commands_ = commands;
     KillTimer(panel_, queryTimer);
-    shortcutPrompt(commands ? L"Run a command…    F2 to change shortcut" : L"Find a note, #tag or [property:value]…");
+    shortcutPrompt(commands ? L"Run a command…    F2 to change shortcut" : L"Search notes, tags, or properties…");
     changeSuppressed_ = true;
     SetWindowTextW(input_, L"");
     changeSuppressed_ = false;
@@ -134,7 +135,7 @@ void SearchPanel::fonts() {
     normal_ = make(13,FW_NORMAL);
     bold_ = make(14,FW_SEMIBOLD);
     auto oldQuery=queryFont_;
-    queryFont_=make(18,FW_NORMAL);
+    queryFont_=make(17,FW_NORMAL);
     SendMessageW(input_,WM_SETFONT,reinterpret_cast<WPARAM>(queryFont_),TRUE);
     if(oldQuery) DeleteObject(oldQuery);
     SendMessageW(heading_,WM_SETFONT,reinterpret_cast<WPARAM>(bold_),TRUE);
@@ -156,7 +157,9 @@ void SearchPanel::layout() {
     SendMessageW(list_, LB_SETITEMHEIGHT, 0, row);
     const int listWidth = wide_ ? width * 43 / 100 : width - px(24);
     const int left = px(12) + listWidth + px(8);
-    MoveWindow(input_,px(47),px(15),std::max(1L,width-px(110)),px(26),TRUE);
+    MoveWindow(input_,px(48),px(16),std::max(1L,width-px(146)),px(24),TRUE);
+    MoveWindow(clear_,width-px(94),px(14),px(27),px(27),TRUE);
+    ShowWindow(clear_,GetWindowTextLengthW(input_) ? SW_SHOWNA : SW_HIDE);
     MoveWindow(list_,px(12),px(86),listWidth,std::max(1L,height-px(127)),TRUE);
     MoveWindow(empty_,px(20),px(94),listWidth-px(18),px(130),TRUE);
     MoveWindow(heading_,left+px(32),px(67),std::max(0L,width-left-px(53)),px(24),TRUE);
@@ -332,8 +335,13 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
             const int footer=rect.bottom-px(35);
             ui::fill(dc,{1,px(55),rect.right,px(56)},theme.rule);
             ui::fill(dc,{1,footer,rect.right,footer+1},theme.rule);
-            ui::fill(dc,{1,1,rect.right,px(55)},theme.paper);
-            ui::drawIcon(dc,{px(11),0,px(45),px(55)},dpi_,ui::Icon::search,theme.secondary);
+            RECT field{px(10),px(8),rect.right-px(61),px(47)};
+            const bool focused=GetFocus()==input_;
+            ui::rounded(dc,field,focused?theme.accent:theme.rule,px(9));
+            const int border=px(1);
+            InflateRect(&field,-border,-border);
+            ui::rounded(dc,field,theme.toolbar,px(9)-border);
+            ui::drawIcon(dc,{px(14),0,px(46),px(55)},dpi_,ui::Icon::search,theme.secondary);
             SetBkMode(dc,TRANSPARENT);
             SetTextColor(dc,theme.secondary);
             SelectObject(dc,normal_);
@@ -378,17 +386,30 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
                 SetBkMode(dc,TRANSPARENT);
                 return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
             }
-            const auto background = theme.paper;
+            const auto background = child==input_ ? theme.toolbar : theme.paper;
             SetTextColor(dc,theme.text);
             SetBkColor(dc,background);
             SetDCBrushColor(dc,background);
             return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
         }
         case WM_DRAWITEM:
-            paintRow(*reinterpret_cast<DRAWITEMSTRUCT*>(lParam));
+            if(auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(lParam); item.hwndItem==clear_)
+                ui::paintIconButton(item,dpi_,ui::Icon::close,ui::colors().toolbar);
+            else paintRow(item);
             return TRUE;
         case WM_COMMAND: {
             const auto child = reinterpret_cast<HWND>(lParam);
+            if(child==clear_ && HIWORD(wParam)==BN_CLICKED) {
+                SetFocus(input_);
+                SetWindowTextW(input_,L"");
+                return 0;
+            }
+            if(child==input_ && (HIWORD(wParam)==EN_SETFOCUS || HIWORD(wParam)==EN_KILLFOCUS)) {
+                RECT header{};
+                GetClientRect(panel_,&header);
+                header.bottom=MulDiv(55,dpi_,96);
+                InvalidateRect(panel_,&header,FALSE);
+            }
             if (child==input_ && HIWORD(wParam)==EN_CHANGE && !changeSuppressed_) {
                 if (commands_) { search_(queryText()); return 0; }
                 setHits({}, L"Searching…");

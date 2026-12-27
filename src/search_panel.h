@@ -36,7 +36,7 @@ private:
     void previewSelection();
     void openSelection();
     void fonts();
-    HWND panel_{}, input_{}, list_{}, heading_{}, empty_{};
+    HWND panel_{}, input_{}, clear_{}, list_{}, heading_{}, empty_{};
     HFONT normal_{}, bold_{}, queryFont_{};
     std::wstring query_;
     unsigned dpi_{};
