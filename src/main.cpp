@@ -608,6 +608,7 @@ public:
         findClose = control(L"BUTTON", L"Close Find (Esc)", WS_TABSTOP | BS_OWNERDRAW, findCloseId);
         findStatus = control(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS);
         for (auto child : {findInput, findPrevious, findNext, findClose, findStatus}) ShowWindow(child, SW_HIDE);
+        ui::themeHint(findInput);
         SendMessageW(findInput, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Find in this note…"));
         SendMessageW(findInput, EM_SETLIMITTEXT, 512, 0);
         title = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, titleId);
@@ -847,7 +848,7 @@ public:
         const auto header = px(feedbackVisible ? 142 : 91);
         const bool showFind = finding && current() && !settingsSelected();
         const auto find = findBounds(view);
-        const int findX = find.left + px(10);
+        const int findX = find.left + px(32);
         const int findY = find.top + px(2);
         const int findHeight = find.bottom - px(2) - findY;
         const int closeX = find.right - px(30);
@@ -943,6 +944,8 @@ public:
             ui::rounded(dc, find, theme.rule, view.px(7));
             InflateRect(&find, -view.line, -view.line);
             ui::rounded(dc, find, theme.toolbar, view.px(6));
+            find.right = find.left + view.px(30);
+            ui::drawIcon(dc,find,view.dpi,ui::Icon::search,theme.secondary);
         }
         EndPaint(window, &state);
     }
@@ -1518,7 +1521,8 @@ public:
             default: return false;
         }
         const auto dpi = GetDpiForWindow(window);
-        if(glass::enabled()) {
+        const bool inFind = item.CtlID==findPreviousId || item.CtlID==findNextId || item.CtlID==findCloseId;
+        if(glass::enabled() && !inFind) {
             auto area=(item.CtlID==searchId || item.CtlID==sidebarId || item.CtlID==themeId || item.CtlID==settingsId) &&
                       sidebarVisible?glass::Area::sidebar:color==theme.paper?glass::Area::editor:glass::Area::tabs;
             glass::paint(item.hDC,item.rcItem,area,color,item.hwndItem);
@@ -1977,7 +1981,9 @@ public:
                 const auto relative = pathInVault(path, root);
                 const auto folder = (relative.empty() ? path : relative).parent_path();
                 hits.push_back({path, path.stem().wstring(), folder.wstring(),
-                                {}, L"Recently opened", {}, {}, -1});
+                                {}, L"Closed tab", {}, {}, -1});
+                if(auto* doc=documents.find(path))
+                    hits.back().previewStart(*doc->view.content());
             }
             searchPanel.setHits(std::move(hits), L"Type a title or words from a note.");
             return;

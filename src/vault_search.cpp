@@ -66,6 +66,35 @@ std::wstring compact(std::wstring_view text) {
     return result;
 }
 
+std::wstring summaryText(std::wstring_view text) {
+    // Keep raw Markdown for matching and the preview. Clean only the list label.
+    std::wstring result;
+    while(!text.empty()) {
+        const auto end=text.find_first_of(L"\r\n");
+        auto line=text.substr(0,end);
+        auto hashes=line.find_first_not_of(L'#');
+        if(hashes>0 && hashes<=6 && hashes<line.size() && line[hashes]==L' ') line.remove_prefix(hashes+1);
+        if(line.starts_with(L"- ") || line.starts_with(L"* ")) line.remove_prefix(2);
+        if(!line.empty()) {
+            if(!result.empty()) result+=L"  ·  ";
+            result+=compact(line);
+        }
+        if(end==text.npos) break;
+        text.remove_prefix(end+1);
+    }
+    for(std::wstring_view marker:{L"**",L"~~",L"=="}) {
+        size_t pos=0;
+        while((pos=result.find(marker,pos))!=result.npos) {
+            auto end=result.find(marker,pos+marker.size());
+            if(end==result.npos) break;
+            result.erase(end,marker.size());
+            result.erase(pos,marker.size());
+            pos=end-marker.size();
+        }
+    }
+    return result;
+}
+
 SearchStore::Headings headingsFor(std::wstring_view text) {
     SearchStore::Headings headings;
     MarkdownPreview markdown(false);
@@ -147,7 +176,7 @@ SearchHit passage(const fs::path& path, const fs::path& root, std::wstring_view 
     }
     const auto center = best == text.npos ? std::size_t{0} : best;
     const auto from = center > 68 ? center - 68 : 0;
-    hit.snippet = compact(std::wstring_view(text).substr(from, 150));
+    hit.snippet = summaryText(std::wstring_view(text).substr(from, 150));
     if (from) hit.snippet.insert(0, L"…");
     const auto boundary = center ? text.rfind(L'\r', from) : text.npos;
     const auto excerptStart = boundary != text.npos && center-boundary < 420 ? boundary+1 : from;
@@ -417,6 +446,11 @@ std::vector<std::pair<long, long>> findNoteText(std::wstring_view text, std::wst
     for (auto at = haystack.find(needle); at != haystack.npos; at = haystack.find(needle, at+needle.size()))
         result.emplace_back(static_cast<long>(at), static_cast<long>(at+needle.size()));
     return result;
+}
+
+void SearchHit::previewStart(std::wstring_view text) {
+    excerpt=text.substr(0,1100);
+    snippet=summaryText(text.substr(0,150));
 }
 
 void VaultSearch::setVault(HWND notifyWindow, UINT message, const fs::path& root) {

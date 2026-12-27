@@ -37,7 +37,8 @@ private:
     void openSelection();
     void fonts();
     HWND panel_{}, input_{}, list_{}, heading_{}, empty_{};
-    HFONT normal_{}, bold_{};
+    HFONT normal_{}, bold_{}, queryFont_{};
+    std::wstring query_;
     unsigned dpi_{};
     bool changeSuppressed_ = false;
     bool commands_ = false;

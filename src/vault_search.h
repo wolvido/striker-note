@@ -18,6 +18,7 @@ struct SearchHit {
     long position = -1;
     long excerptStart = 0;
     UINT command = 0;
+    void previewStart(std::wstring_view text);
 };
 
 struct SearchDraft {

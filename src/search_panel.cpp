@@ -106,9 +106,18 @@ void SearchPanel::fit() {
     const auto dpi = GetDpiForWindow(panel_);
     const auto px = [dpi](int dip) { return MulDiv(dip, dpi, 96); };
     const auto width = std::clamp(bounds.right - px(48), 1L, static_cast<long>(px(commands_ ? 540 : 880)));
-    const auto height = std::clamp(bounds.bottom - px(96), 1L, static_cast<long>(px(505)));
-    SetWindowPos(panel_, HWND_TOP, (bounds.right - width) / 2, px(56), width, height,
+    const int row=px(commands_?36:54);
+    const int available=std::max(1L,bounds.bottom-px(96));
+    const int rows=std::min(commands_?11:7,(available-px(127))/row);
+    const int height=rows>0 ? px(127)+rows*row : available;
+    RECT old{};
+    GetClientRect(panel_,&old);
+    SetWindowPos(panel_, HWND_TOP, (bounds.right - width) / 2, (bounds.bottom-height)/2, width, height,
                  SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    if (old.right!=width || old.bottom!=height || dpi!=dpi_) {
+        auto region=CreateRoundRectRgn(0,0,width+1,height+1,px(22),px(22));
+        if(region && !SetWindowRgn(panel_,region,TRUE)) DeleteObject(region);
+    }
     layout();
 }
 
@@ -122,9 +131,12 @@ void SearchPanel::fonts() {
     };
     const auto oldNormal = normal_;
     const auto oldBold = bold_;
-    normal_ = make(14,FW_NORMAL);
-    bold_ = make(16,FW_SEMIBOLD);
-    SendMessageW(input_,WM_SETFONT,reinterpret_cast<WPARAM>(bold_),TRUE);
+    normal_ = make(13,FW_NORMAL);
+    bold_ = make(14,FW_SEMIBOLD);
+    auto oldQuery=queryFont_;
+    queryFont_=make(18,FW_NORMAL);
+    SendMessageW(input_,WM_SETFONT,reinterpret_cast<WPARAM>(queryFont_),TRUE);
+    if(oldQuery) DeleteObject(oldQuery);
     SendMessageW(heading_,WM_SETFONT,reinterpret_cast<WPARAM>(bold_),TRUE);
     SendMessageW(empty_,WM_SETFONT,reinterpret_cast<WPARAM>(normal_),TRUE);
     if (oldNormal) DeleteObject(oldNormal);
@@ -140,14 +152,15 @@ void SearchPanel::layout() {
     const auto width = rect.right;
     const auto height = rect.bottom;
     wide_ = !commands_ && width >= px(700);
-    SendMessageW(list_, LB_SETITEMHEIGHT, 0, px(commands_ ? 38 : 69));
+    const int row=px(commands_ ? 36 : 54);
+    SendMessageW(list_, LB_SETITEMHEIGHT, 0, row);
     const int listWidth = wide_ ? width * 43 / 100 : width - px(24);
     const int left = px(12) + listWidth + px(8);
-    MoveWindow(input_,px(17),px(18),width-px(34),px(26),TRUE);
-    MoveWindow(list_,px(12),px(57),listWidth,height-px(69),TRUE);
-    MoveWindow(empty_,px(20),px(68),listWidth-px(18),px(130),TRUE);
-    MoveWindow(heading_,left+px(15),px(60),std::max(0L,width-left-px(25)),px(28),TRUE);
-    MoveWindow(excerpt_.window(),left,px(88),std::max(0L,width-left-px(12)),height-px(100),TRUE);
+    MoveWindow(input_,px(47),px(15),std::max(1L,width-px(110)),px(26),TRUE);
+    MoveWindow(list_,px(12),px(86),listWidth,std::max(1L,height-px(127)),TRUE);
+    MoveWindow(empty_,px(20),px(94),listWidth-px(18),px(130),TRUE);
+    MoveWindow(heading_,left+px(32),px(67),std::max(0L,width-left-px(53)),px(24),TRUE);
+    MoveWindow(excerpt_.window(),left,px(93),std::max(1L,width-left-px(12)),std::max(1L,height-px(134)),TRUE);
     ShowWindow(list_,hits_.empty() ? SW_HIDE : SW_SHOWNA);
     listRail_.update(hits_.empty() ? nullptr : list_);
     ShowWindow(empty_,hits_.empty() ? SW_SHOWNA : SW_HIDE);
@@ -159,6 +172,7 @@ void SearchPanel::layout() {
 
 void SearchPanel::setHits(std::vector<SearchHit> hits, const wchar_t* empty) {
     if (!panel_) return;
+    query_=queryText();
     hits_ = std::move(hits);
     SendMessageW(list_,WM_SETREDRAW,FALSE,0);
     SendMessageW(list_,LB_RESETCONTENT,0,0);
@@ -176,10 +190,10 @@ void SearchPanel::previewSelection() {
     const auto index = static_cast<std::size_t>(SendMessageW(list_,LB_GETCURSEL,0,0));
     if (index >= hits_.size()) return;
     const auto& hit = hits_[index];
-    auto label = hit.title;
+    auto label = hit.folder.empty() || hit.folder==L"." ? hit.title : hit.folder + L"  ›  " + hit.title;
     if (!hit.heading.empty()) label += L"  ›  " + hit.heading;
     SetWindowTextW(heading_,label.c_str());
-    excerpt_.load(hit.excerpt);
+    excerpt_.load(hit.excerpt.empty() && query_.empty() && !hit.snippet.empty() ? L"Open this note to view its contents." : hit.excerpt);
     const auto start = hit.position < 0 ? static_cast<long>(hit.excerpt.size()) :
         hit.position - hit.excerptStart;
     excerpt_.restoreSelection({start, start + static_cast<long>(hit.matched.size())});
@@ -223,10 +237,13 @@ bool SearchPanel::keyboard(const MSG& msg) {
 void SearchPanel::paintRow(const DRAWITEMSTRUCT& item) const {
     const auto& palette = ui::colors();
     const auto selected = (item.itemState & ODS_SELECTED) != 0;
-    glass::paint(item.hDC,item.rcItem,glass::Area::panel,glass::enabled()?palette.paper:palette.sidebar,list_);
+    glass::paint(item.hDC,item.rcItem,glass::Area::panel,palette.paper,list_);
     if (item.itemID >= hits_.size()) return;
-    if(selected && glass::enabled()) glass::overlay(item.hDC,item.rcItem,palette.accent,24,5);
-    else if(selected) ui::rounded(item.hDC,item.rcItem,palette.selection,5);
+    auto box=item.rcItem;
+    const auto radius=MulDiv(7,dpi_,96);
+    InflateRect(&box,0,-1);
+    if(selected) glass::overlay(item.hDC,box,palette.accent,18,radius);
+    if(selected) ui::rounded(item.hDC,{box.left,box.top+radius,box.left+MulDiv(3,dpi_,96),box.bottom-radius},palette.accent,2);
     const auto& hit = hits_[item.itemID];
     const auto px = [this](int dip) { return MulDiv(dip,dpi_,96); };
     RECT area = item.rcItem;
@@ -247,28 +264,61 @@ void SearchPanel::paintRow(const DRAWITEMSTRUCT& item) const {
         area.right -= px(122);
         SetTextColor(item.hDC,palette.text);
     }
-    DrawTextW(item.hDC,hit.title.c_str(),-1,&area,style);
-    if (commands_) return;
+    if(commands_) {
+        DrawTextW(item.hDC,hit.title.c_str(),-1,&area,style);
+        return;
+    }
+    // Repaint only the matching span so the ellipsis and shaping stay intact.
+    auto line=[&](const std::wstring& text, RECT bounds, const std::wstring& term) {
+        DrawTextW(item.hDC,text.c_str(),-1,&bounds,style);
+        if(term.empty()) return;
+        const int at=FindStringOrdinal(FIND_FROMSTART,text.c_str(),-1,term.c_str(),-1,TRUE);
+        if(at<0) return;
+        SIZE before{},end{};
+        GetTextExtentPoint32W(item.hDC,text.c_str(),at,&before);
+        GetTextExtentPoint32W(item.hDC,text.c_str(),at+static_cast<int>(term.size()),&end);
+        const int saved=SaveDC(item.hDC);
+        IntersectClipRect(item.hDC,bounds.left+before.cx,bounds.top,bounds.left+end.cx,bounds.bottom);
+        SetTextColor(item.hDC,palette.link);
+        DrawTextW(item.hDC,text.c_str(),-1,&bounds,style);
+        RestoreDC(item.hDC,saved);
+    };
+    auto title=area;
+    if(!hit.folder.empty() && hit.folder!=L".") {
+        SelectObject(item.hDC,normal_);
+        SIZE size{};
+        GetTextExtentPoint32W(item.hDC,hit.folder.c_str(),static_cast<int>(hit.folder.size()),&size);
+        auto path=area;
+        path.left=path.right-std::min(size.cx,(area.right-area.left)/3);
+        title.right=path.left-px(10);
+        SetTextColor(item.hDC,palette.secondary);
+        DrawTextW(item.hDC,hit.folder.c_str(),-1,&path,style|DT_RIGHT);
+        SelectObject(item.hDC,bold_);
+        SetTextColor(item.hDC,palette.text);
+    }
+    line(hit.title,title,query_);
     SelectObject(item.hDC,normal_);
     SetTextColor(item.hDC,palette.secondary);
     area.top = area.bottom;
-    area.bottom += px(18);
-    auto context = hit.folder;
-    if (!hit.heading.empty()) {
-        if (!context.empty()) context += L"  ·  ";
-        context += hit.heading;
-    }
-    DrawTextW(item.hDC,context.c_str(),-1,&area,style);
-    area.top = area.bottom;
-    area.bottom += px(18);
-    SetTextColor(item.hDC,selected ? palette.text : palette.secondary);
-    DrawTextW(item.hDC,hit.snippet.c_str(),-1,&area,style);
+    area.bottom += px(19);
+    line(hit.snippet,area,hit.matched.empty()?query_:hit.matched);
 }
 
 LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
         case WM_SIZE: layout(); return 0;
         case WM_ERASEBKGND: return 1;
+        case WM_LBUTTONDOWN: {
+            RECT r{};
+            GetClientRect(panel_,&r);
+            const int inset=r.right-GET_X_LPARAM(lParam);
+            const int y=GET_Y_LPARAM(lParam);
+            if(y<MulDiv(55,dpi_,96)) {
+                if(inset<=MulDiv(55,dpi_,96)) close_();
+                else SetFocus(input_);
+            }
+            return 0;
+        }
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             const auto dc = BeginPaint(panel_,&paint);
@@ -277,13 +327,38 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
             GetClientRect(panel_,&rect);
             ui::fill(dc,rect,theme.rule);
             InflateRect(&rect,-1,-1);
-            glass::paint(dc,rect,glass::Area::panel,glass::enabled()?theme.paper:theme.sidebar,panel_);
+            glass::paint(dc,rect,glass::Area::panel,theme.paper,panel_);
             const auto px = [this](int dip) { return MulDiv(dip,dpi_,96); };
-            ui::rounded(dc,{px(10),px(10),rect.right-px(10),px(49)},glass::enabled()?theme.hover:theme.paper,px(6));
-            if(glass::enabled() && wide_ && !hits_.empty()) {
+            const int footer=rect.bottom-px(35);
+            ui::fill(dc,{1,px(55),rect.right,px(56)},theme.rule);
+            ui::fill(dc,{1,footer,rect.right,footer+1},theme.rule);
+            ui::fill(dc,{1,1,rect.right,px(55)},theme.paper);
+            ui::drawIcon(dc,{px(11),0,px(45),px(55)},dpi_,ui::Icon::search,theme.secondary);
+            SetBkMode(dc,TRANSPARENT);
+            SetTextColor(dc,theme.secondary);
+            SelectObject(dc,normal_);
+            auto label=[&](RECT r,const std::wstring& value,UINT align=DT_LEFT) {
+                DrawTextW(dc,value.c_str(),-1,&r,DT_SINGLELINE|DT_NOPREFIX|DT_VCENTER|DT_END_ELLIPSIS|align);
+            };
+            RECT escape{rect.right-px(51),px(16),rect.right-px(15),px(39)};
+            ui::rounded(dc,escape,theme.toolbar,px(5));
+            label(escape,L"Esc",DT_CENTER);
+            std::wstring section=commands_?L"Commands":query_.empty()?L"Recently opened":L"Results";
+            if(!hits_.empty()) section+=L"   ·   "+std::to_wstring(hits_.size());
+            label({px(22),px(56),rect.right-px(20),px(86)},section);
+            if(wide_ && !hits_.empty()) {
                 int divider=rect.right*43/100+px(16);
-                ui::fill(dc,{divider,px(57),divider+1,rect.bottom-px(12)},theme.rule);
+                ui::fill(dc,{divider,px(56),divider+1,footer},theme.rule);
             }
+            label({px(20),footer,rect.right/2,rect.bottom},L"↑ ↓   Navigate");
+            label({rect.right/2,footer,rect.right-px(20),rect.bottom},
+                  commands_?L"Enter   Run command":L"Enter   Open note",DT_RIGHT);
+            auto previous=SelectObject(dc,GetStockObject(NULL_BRUSH));
+            auto pen=SelectObject(dc,GetStockObject(DC_PEN));
+            SetDCPenColor(dc,theme.rule);
+            RoundRect(dc,0,0,rect.right+1,rect.bottom+1,px(22),px(22));
+            SelectObject(dc,pen);
+            SelectObject(dc,previous);
             EndPaint(panel_,&paint);
             return 0;
         }
@@ -303,7 +378,7 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
                 SetBkMode(dc,TRANSPARENT);
                 return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
             }
-            const auto background = child==input_ ? (glass::enabled()?theme.hover:theme.paper) : theme.sidebar;
+            const auto background = theme.paper;
             SetTextColor(dc,theme.text);
             SetBkColor(dc,background);
             SetDCBrushColor(dc,background);
@@ -331,7 +406,8 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY:
             if (normal_) DeleteObject(normal_);
             if (bold_) DeleteObject(bold_);
-            normal_ = bold_ = nullptr;
+            if(queryFont_) DeleteObject(queryFont_);
+            normal_ = bold_ = queryFont_ = nullptr;
             break;
     }
     return DefWindowProcW(panel_,message,wParam,lParam);
@@ -352,10 +428,14 @@ LRESULT CALLBACK SearchPanel::listProc(HWND window, UINT message, WPARAM wParam,
                                       UINT_PTR id, DWORD_PTR state) {
     if (message == WM_NCDESTROY) RemoveWindowSubclass(window, listProc, id);
     if (message == WM_NCPAINT) return 0;
-    const auto result = DefSubclassProc(window, message, wParam, lParam);
     auto& panel = *reinterpret_cast<SearchPanel*>(state);
-    if (!panel.hits_.empty() && (message == WM_MOUSEWHEEL || message == WM_VSCROLL ||
-        message == WM_KEYDOWN || message == LB_SETCURSEL))
+    const bool scrolling=message==WM_MOUSEWHEEL || message==WM_VSCROLL ||
+                         message==WM_KEYDOWN || message==LB_SETCURSEL;
+    const auto top=scrolling ? SendMessageW(window,LB_GETTOPINDEX,0,0) : 0;
+    const auto result = DefSubclassProc(window, message, wParam, lParam);
+    if(scrolling && glass::enabled() && top!=SendMessageW(window,LB_GETTOPINDEX,0,0))
+        InvalidateRect(window,nullptr,FALSE);
+    if (scrolling && !panel.hits_.empty())
         panel.listRail_.update(window);
     return result;
 }

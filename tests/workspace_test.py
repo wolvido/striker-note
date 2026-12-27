@@ -1373,6 +1373,18 @@ class Workspace(unittest.TestCase):
                 expect("bravo")
         self.assertEqual(self.a.read_bytes(), b"alpha")
 
+    def test_search_recently_opened_first(self):
+        self.launch()
+        self.click(1)
+        self.command(117)
+        panel = child(self.main, None, "StrikerNote.Search", None)
+        field = child(panel, None, "Edit", None)
+        results = child(panel, None, "ListBox", None)
+        wait_for("recent notes", lambda: visible(results) and send(results, 0x18B, 0, 0) == 2)
+        user.PostMessageW(field, 256, 13, 0)
+        wait_for("open newest note", lambda: not visible(panel))
+        self.assertEqual(text(self.title), "B")
+
     def test_search_and_root_converge(self):
         self.launch()
         new = self.root / "Quasarneedle.md"
