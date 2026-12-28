@@ -10,7 +10,7 @@ constexpr wchar_t panelClass[] = L"StrikerNote.Search";
 constexpr UINT_PTR queryTimer = 1;
 }
 
-bool SearchPanel::attach(HWND owner, HINSTANCE instance,
+bool SearchPanel::attach(HWND owner, HINSTANCE instance, PanelList::Wheel scroll,
     std::function<void(std::wstring)> search, std::function<void(SearchHit)> open,
     std::function<void()> close) {
     search_ = std::move(search);
@@ -32,19 +32,29 @@ bool SearchPanel::attach(HWND owner, HINSTANCE instance,
     input_ = child(L"EDIT", WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL);
     clear_ = child(L"BUTTON", BS_OWNERDRAW | BS_NOTIFY);
     SetWindowTextW(clear_,L"Clear search");
-    list_ = child(L"LISTBOX", WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
-                            LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_NOTIFY);
+    list_=results_.create(panel_,instance,0,L"Results",54,std::move(scroll));
+    results_.changed=[this]{previewSelection();};
+    results_.activate=[this]{openSelection();};
+    results_.describe=[this](size_t i,SidebarView::RowState& row) {
+        const auto& hit=hits_[i];
+        row.muted=true;
+        if(commands_) {row.trailing=hit.snippet;return;}
+        row.twoLines=true;
+        row.term=query_;
+        row.detail=hit.snippet;
+        row.detailTerm=hit.matched.empty()?query_:hit.matched;
+        if(hit.folder!=L".") row.trailing=hit.folder;
+    };
     heading_ = child(L"STATIC", SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS | SS_NOPREFIX);
     empty_ = child(L"STATIC", SS_LEFT | SS_NOPREFIX);
     if (!input_ || !clear_ || !list_ || !heading_ || !empty_ ||
-        !rail_.attach(panel_, instance) || !listRail_.attach(panel_, instance) ||
-        !SetWindowSubclass(list_, listProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
+        !rail_.attach(panel_, instance) ||
         !previewSurface_.create(panel_, instance))
         return false;
     excerpt_.bind(markdown_, [](WPARAM) { return false; }, [] {}, [](long) { return false; },
                   [this] { rail_.update(wide_ ? excerpt_.window() : nullptr); });
     previewSurface_.present(&excerpt_);
-    previewSurface_.backdrop=rail_.backdrop=listRail_.backdrop=glass::Area::panel;
+    previewSurface_.backdrop=rail_.backdrop=glass::Area::panel;
     ui::themeHint(input_);
     excerpt_.setLivePreview(true);
     SendMessageW(input_, EM_SETLIMITTEXT, 220, 0);
@@ -62,7 +72,7 @@ std::wstring SearchPanel::queryText() const {
 }
 
 UINT SearchPanel::selectedCommand() const {
-    const auto index = static_cast<std::size_t>(SendMessageW(list_, LB_GETCURSEL, 0, 0));
+    const auto index = results_.selected();
     return index < hits_.size() ? hits_[index].command : 0;
 }
 
@@ -98,6 +108,8 @@ void SearchPanel::hide() {
     if (!visible()) return;
     KillTimer(panel_, queryTimer);
     ShowWindow(panel_, SW_HIDE);
+    hits_.clear();
+    results_.reset({});
 }
 
 void SearchPanel::fit() {
@@ -153,8 +165,7 @@ void SearchPanel::layout() {
     const auto width = rect.right;
     const auto height = rect.bottom;
     wide_ = !commands_ && width >= px(700);
-    const int row=px(commands_ ? 36 : 54);
-    SendMessageW(list_, LB_SETITEMHEIGHT, 0, row);
+    results_.rowHeight(commands_?36:54);
     const int listWidth = wide_ ? width * 43 / 100 : width - px(24);
     const int left = px(12) + listWidth + px(8);
     MoveWindow(input_,px(48),px(17),std::max(1L,width-px(146)),px(27),TRUE);
@@ -165,7 +176,6 @@ void SearchPanel::layout() {
     MoveWindow(heading_,left+px(32),px(73),std::max(0L,width-left-px(53)),px(24),TRUE);
     MoveWindow(excerpt_.window(),left,px(99),std::max(1L,width-left-px(12)),std::max(1L,height-px(140)),TRUE);
     ShowWindow(list_,hits_.empty() ? SW_HIDE : SW_SHOWNA);
-    listRail_.update(hits_.empty() ? nullptr : list_);
     ShowWindow(empty_,hits_.empty() ? SW_SHOWNA : SW_HIDE);
     ShowWindow(heading_,wide_ && !hits_.empty() ? SW_SHOWNA : SW_HIDE);
     ShowWindow(excerpt_.window(),wide_ && !hits_.empty() ? SW_SHOWNA : SW_HIDE);
@@ -175,13 +185,19 @@ void SearchPanel::layout() {
 
 void SearchPanel::setHits(std::vector<SearchHit> hits, const wchar_t* empty) {
     if (!panel_) return;
-    query_=queryText();
-    hits_ = std::move(hits);
-    SendMessageW(list_,WM_SETREDRAW,FALSE,0);
-    SendMessageW(list_,LB_RESETCONTENT,0,0);
-    for (std::size_t i = 0; i < hits_.size(); ++i) SendMessageW(list_,LB_ADDSTRING,0,i);
-    if (!hits_.empty()) SendMessageW(list_,LB_SETCURSEL,0,0);
-    SendMessageW(list_,WM_SETREDRAW,TRUE,0);
+    auto query=queryText();
+    const bool sameRows = query==query_ && std::ranges::equal(hits_,hits,
+        [](const SearchHit& a,const SearchHit& b) {
+            return a.path==b.path && a.command==b.command && a.title==b.title;
+        });
+    query_=std::move(query);
+    hits_=std::move(hits);
+    if(!sameRows) {
+        std::vector<SidebarLayout::Row> rows;
+        rows.reserve(hits_.size());
+        for(const auto& hit:hits_) rows.push_back({nullptr,hit.title,0,false,false});
+        results_.reset(std::move(rows));
+    }
     SetWindowTextW(empty_,empty);
     layout();
     previewSelection();
@@ -190,7 +206,7 @@ void SearchPanel::setHits(std::vector<SearchHit> hits, const wchar_t* empty) {
 
 void SearchPanel::previewSelection() {
     if (commands_) return;
-    const auto index = static_cast<std::size_t>(SendMessageW(list_,LB_GETCURSEL,0,0));
+    const auto index = results_.selected();
     if (index >= hits_.size()) return;
     const auto& hit = hits_[index];
     auto label = hit.folder.empty() || hit.folder==L"." ? hit.title : hit.folder + L"  ›  " + hit.title;
@@ -207,14 +223,14 @@ void SearchPanel::previewSelection() {
 }
 
 void SearchPanel::openSelection() {
-    const auto index = static_cast<std::size_t>(SendMessageW(list_,LB_GETCURSEL,0,0));
+    const auto index = results_.selected();
     if (index < hits_.size()) open_(hits_[index]);
 }
 
 bool SearchPanel::keyboard(const MSG& msg) {
     if (!visible() || msg.message != WM_KEYDOWN || !IsChild(panel_,msg.hwnd)) return false;
     if (!commands_ && msg.wParam==VK_F2) {
-        const auto i=static_cast<std::size_t>(SendMessageW(list_,LB_GETCURSEL,0,0));
+        const auto i=results_.selected();
         if (i<hits_.size() && hits_[i].path.empty() && hits_[i].title.starts_with(L"#"))
             filter(hits_[i].title+L" -> #");
         return true;
@@ -225,86 +241,12 @@ bool SearchPanel::keyboard(const MSG& msg) {
         case VK_UP:
         case VK_DOWN:
             if (msg.hwnd == input_ && !hits_.empty()) {
-                const auto current = static_cast<int>(SendMessageW(list_,LB_GETCURSEL,0,0));
-                const auto next = std::clamp(current+(msg.wParam==VK_UP ? -1 : 1),
-                                             0,static_cast<int>(hits_.size())-1);
-                SendMessageW(list_,LB_SETCURSEL,next,0);
-                previewSelection();
+                results_.navigate(msg.wParam);
                 return true;
             }
             break;
     }
     return false;
-}
-
-void SearchPanel::paintRow(const DRAWITEMSTRUCT& item) const {
-    const auto& palette = ui::colors();
-    const auto selected = (item.itemState & ODS_SELECTED) != 0;
-    glass::paint(item.hDC,item.rcItem,glass::Area::panel,palette.paper,list_);
-    if (item.itemID >= hits_.size()) return;
-    auto box=item.rcItem;
-    const auto radius=MulDiv(7,dpi_,96);
-    InflateRect(&box,0,-1);
-    if(selected) glass::overlay(item.hDC,box,palette.accent,18,radius);
-    if(selected) ui::rounded(item.hDC,{box.left,box.top+radius,box.left+MulDiv(3,dpi_,96),box.bottom-radius},palette.accent,2);
-    const auto& hit = hits_[item.itemID];
-    const auto px = [this](int dip) { return MulDiv(dip,dpi_,96); };
-    RECT area = item.rcItem;
-    area.left += px(10);
-    area.right -= px(10);
-    area.top += px(5);
-    area.bottom = area.top+px(22);
-    SetBkMode(item.hDC,TRANSPARENT);
-    SelectObject(item.hDC,bold_);
-    SetTextColor(item.hDC,palette.text);
-    constexpr UINT style = DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX | DT_VCENTER;
-    if (commands_) {
-        area.top = item.rcItem.top;
-        area.bottom = item.rcItem.bottom;
-        SelectObject(item.hDC,normal_);
-        SetTextColor(item.hDC,palette.secondary);
-        DrawTextW(item.hDC,hit.snippet.c_str(),-1,&area,style | DT_RIGHT);
-        area.right -= px(122);
-        SetTextColor(item.hDC,palette.text);
-    }
-    if(commands_) {
-        DrawTextW(item.hDC,hit.title.c_str(),-1,&area,style);
-        return;
-    }
-    // Repaint only the matching span so the ellipsis and shaping stay intact.
-    auto line=[&](const std::wstring& text, RECT bounds, const std::wstring& term) {
-        DrawTextW(item.hDC,text.c_str(),-1,&bounds,style);
-        if(term.empty()) return;
-        const int at=FindStringOrdinal(FIND_FROMSTART,text.c_str(),-1,term.c_str(),-1,TRUE);
-        if(at<0) return;
-        SIZE before{},end{};
-        GetTextExtentPoint32W(item.hDC,text.c_str(),at,&before);
-        GetTextExtentPoint32W(item.hDC,text.c_str(),at+static_cast<int>(term.size()),&end);
-        const int saved=SaveDC(item.hDC);
-        IntersectClipRect(item.hDC,bounds.left+before.cx,bounds.top,bounds.left+end.cx,bounds.bottom);
-        SetTextColor(item.hDC,palette.link);
-        DrawTextW(item.hDC,text.c_str(),-1,&bounds,style);
-        RestoreDC(item.hDC,saved);
-    };
-    auto title=area;
-    if(!hit.folder.empty() && hit.folder!=L".") {
-        SelectObject(item.hDC,normal_);
-        SIZE size{};
-        GetTextExtentPoint32W(item.hDC,hit.folder.c_str(),static_cast<int>(hit.folder.size()),&size);
-        auto path=area;
-        path.left=path.right-std::min(size.cx,(area.right-area.left)/3);
-        title.right=path.left-px(10);
-        SetTextColor(item.hDC,palette.secondary);
-        DrawTextW(item.hDC,hit.folder.c_str(),-1,&path,style|DT_RIGHT);
-        SelectObject(item.hDC,bold_);
-        SetTextColor(item.hDC,palette.text);
-    }
-    line(hit.title,title,query_);
-    SelectObject(item.hDC,normal_);
-    SetTextColor(item.hDC,palette.secondary);
-    area.top = area.bottom;
-    area.bottom += px(19);
-    line(hit.snippet,area,hit.matched.empty()?query_:hit.matched);
 }
 
 LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
@@ -371,17 +313,13 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORLISTBOX: {
+        case WM_CTLCOLOREDIT: {
             const auto dc = reinterpret_cast<HDC>(wParam);
             const auto& theme = ui::colors();
             auto child=reinterpret_cast<HWND>(lParam);
             if(glass::enabled() && child!=input_) {
-                if(child==list_) glass::paintListGap(child,dc);
-                else {
-                    RECT box{};GetClientRect(child,&box);
-                    glass::paint(dc,box,glass::Area::panel,theme.paper,child);
-                }
+                RECT box{};GetClientRect(child,&box);
+                glass::paint(dc,box,glass::Area::panel,theme.paper,child);
                 SetTextColor(dc,theme.text);
                 SetBkMode(dc,TRANSPARENT);
                 return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
@@ -395,7 +333,6 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
         case WM_DRAWITEM:
             if(auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(lParam); item.hwndItem==clear_)
                 ui::paintIconButton(item,dpi_,ui::Icon::close,ui::colors().toolbar);
-            else paintRow(item);
             return TRUE;
         case WM_COMMAND: {
             const auto child = reinterpret_cast<HWND>(lParam);
@@ -414,8 +351,7 @@ LRESULT SearchPanel::message(UINT message, WPARAM wParam, LPARAM lParam) {
                 if (commands_) { search_(queryText()); return 0; }
                 setHits({}, L"Searching…");
                 SetTimer(panel_,queryTimer,80,nullptr);
-            } else if (child==list_ && HIWORD(wParam)==LBN_SELCHANGE) previewSelection();
-            else if (child==list_ && HIWORD(wParam)==LBN_DBLCLK) openSelection();
+            }
             return 0;
         }
         case WM_TIMER:
@@ -443,20 +379,4 @@ LRESULT CALLBACK SearchPanel::windowProc(HWND window, UINT message, WPARAM wPara
     }
     auto* panel = reinterpret_cast<SearchPanel*>(GetWindowLongPtrW(window,GWLP_USERDATA));
     return panel ? panel->message(message,wParam,lParam) : DefWindowProcW(window,message,wParam,lParam);
-}
-
-LRESULT CALLBACK SearchPanel::listProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
-                                      UINT_PTR id, DWORD_PTR state) {
-    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, listProc, id);
-    if (message == WM_NCPAINT) return 0;
-    auto& panel = *reinterpret_cast<SearchPanel*>(state);
-    const bool scrolling=message==WM_MOUSEWHEEL || message==WM_VSCROLL ||
-                         message==WM_KEYDOWN || message==LB_SETCURSEL;
-    const auto top=scrolling ? SendMessageW(window,LB_GETTOPINDEX,0,0) : 0;
-    const auto result = DefSubclassProc(window, message, wParam, lParam);
-    if(scrolling && glass::enabled() && top!=SendMessageW(window,LB_GETTOPINDEX,0,0))
-        InvalidateRect(window,nullptr,FALSE);
-    if (scrolling && !panel.hits_.empty())
-        panel.listRail_.update(window);
-    return result;
 }

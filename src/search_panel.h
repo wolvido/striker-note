@@ -2,11 +2,14 @@
 
 #include "editor_view.h"
 #include "navigation.h"
+#include "panel_list.h"
 #include "vault_search.h"
 
 class SearchPanel {
 public:
-    bool attach(HWND owner, HINSTANCE instance,
+    bool animating() const {return results_.active();}
+    void advance(SidebarLayout::Time now) {results_.advance(now);}
+    bool attach(HWND owner, HINSTANCE instance, PanelList::Wheel scroll,
                 std::function<void(std::wstring)> search,
                 std::function<void(SearchHit)> open,
                 std::function<void()> close);
@@ -28,11 +31,8 @@ public:
 
 private:
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
-    static LRESULT CALLBACK listProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
-                                     UINT_PTR id, DWORD_PTR state);
     LRESULT message(UINT message, WPARAM wParam, LPARAM lParam);
     void layout();
-    void paintRow(const DRAWITEMSTRUCT& item) const;
     void previewSelection();
     void openSelection();
     void fonts();
@@ -48,7 +48,7 @@ private:
     EditorSurface previewSurface_;
     EditorView excerpt_;
     ScrollRail rail_;
-    ScrollRail listRail_;
+    PanelList results_;
     std::function<void(std::wstring)> search_;
     std::function<void(SearchHit)> open_;
     std::function<void()> close_;

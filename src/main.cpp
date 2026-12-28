@@ -256,11 +256,8 @@ public:
     }
 
     HWND hotkeysPage{}, updatesPage{}, keyFilter{}, keyList{}, keyHint{}, changeKey{}, resetKey{};
-    ScrollRail keyRail;
-    SidebarView outlineView;
-    SidebarLayout outlineRows;
-    std::size_t outlineSelection=SidebarLayout::none;
-    std::optional<double> outlineGrip;
+    PanelList shortcuts, outlinePane;
+    std::vector<size_t> bindingIndices;
     NoteRef outlineNote;
     HWND outlineButton{}, outlineList{};
     bool outlineOpen=false;
@@ -273,10 +270,8 @@ public:
     UINT recording{};
 
     Command* selectedBinding() {
-        const auto row = SendMessageW(keyList, LB_GETCURSEL, 0, 0);
-        if (row == LB_ERR) return nullptr;
-        const auto index = SendMessageW(keyList, LB_GETITEMDATA, row, 0);
-        return static_cast<size_t>(index) < commands.size() ? &commands[index] : nullptr;
+        const auto i=shortcuts.selected();
+        return i<bindingIndices.size()?&commands[bindingIndices[i]]:nullptr;
     }
 
     void hint(const std::wstring& message, bool error = false) {
@@ -291,63 +286,25 @@ public:
         EnableWindow(resetKey, cmd && cmd->shortcut() != defaultCommands[cmd-commands.data()].shortcut());
         hint(cmd ? L"Double-click a command or press F2 to change its shortcut." :
                    L"No matching commands. Try another name or key.");
-        keyRail.update(settingsPage==hotkeysPageId && settingsSelected() ? keyList : nullptr);
+        InvalidateRect(keyList,nullptr,FALSE);
     }
 
     void filterBindings(UINT keep = 0) {
         wchar_t query[128]{};
         GetWindowTextW(keyFilter, query, 128);
-        SendMessageW(keyList, WM_SETREDRAW, FALSE, 0);
-        SendMessageW(keyList, LB_RESETCONTENT, 0, 0);
-        LRESULT selected = 0;
+        std::vector<SidebarLayout::Row> rows;
+        bindingIndices.clear();
+        size_t selected=0;
         for (auto& cmd : commands) {
             if (cmd.id == paletteId) continue;
             const auto name = std::wstring(cmd.label) + L" " + cmd.shortcut();
             if (*query && FindStringOrdinal(FIND_FROMSTART, name.c_str(), -1, query, -1, TRUE) < 0) continue;
-            const auto row = SendMessageW(keyList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
-            SendMessageW(keyList, LB_SETITEMDATA, row, &cmd - commands.data());
-            if (cmd.id == keep) selected = row;
+            if(cmd.id==keep) selected=rows.size();
+            bindingIndices.push_back(&cmd-commands.data());
+            rows.push_back({nullptr,cmd.label,0,false,false});
         }
-        SendMessageW(keyList, LB_SETCURSEL, selected, 0);
-        SendMessageW(keyList, WM_SETREDRAW, TRUE, 0);
+        shortcuts.reset(std::move(rows),selected);
         bindingSelected();
-        InvalidateRect(keyList, nullptr, FALSE);
-    }
-
-    void drawBinding(const DRAWITEMSTRUCT& item) const {
-        const auto& theme = ui::colors();
-        const auto dc = item.hDC;
-        const auto dpi = GetDpiForWindow(window);
-        const auto px = [dpi](int value) { return MulDiv(value,dpi,96); };
-        RECT row = item.rcItem;
-        ui::fill(dc, row, theme.paper);
-        if (item.itemID == UINT(-1) || item.itemData >= commands.size()) return;
-        const auto& cmd = commands[item.itemData];
-        const auto selected = item.itemState & ODS_SELECTED;
-        InflateRect(&row, -px(2), -px(2));
-        if (selected) ui::rounded(dc, row, theme.selection, px(6));
-        const auto saved = SaveDC(dc);
-        SetBkMode(dc, TRANSPARENT);
-        SelectObject(dc, uiFont);
-        auto key = cmd.shortcut();
-        const bool listening = recording == cmd.id;
-        if (listening) key = L"Press keys…";
-        else if (key.empty()) key = L"Unassigned";
-        SIZE size{};
-        GetTextExtentPoint32W(dc,key.data(),static_cast<int>(key.size()),&size);
-        RECT pill = row;
-        pill.right -= px(12);
-        pill.left = pill.right - size.cx - px(20);
-        InflateRect(&pill, 0, -px(6));
-        ui::rounded(dc,pill,listening ? theme.action : theme.toolbar,px(5));
-        SetTextColor(dc,listening ? theme.actionText : cmd.key ? theme.text : theme.secondary);
-        constexpr UINT flags = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
-        DrawTextW(dc,key.c_str(),-1,&pill,flags | DT_CENTER);
-        row.left += px(12);
-        row.right = pill.left - px(8);
-        SetTextColor(dc,theme.text);
-        DrawTextW(dc,cmd.label,-1,&row,flags);
-        RestoreDC(dc,saved);
     }
 
     std::wstring assignShortcut(UINT id, WPARAM key) {
@@ -584,30 +541,34 @@ public:
         hotkeysPage = control(L"BUTTON", L"Keyboard shortcuts", WS_TABSTOP | BS_OWNERDRAW, hotkeysPageId);
         updatesPage = control(L"BUTTON", L"Updates", WS_TABSTOP | BS_OWNERDRAW, updatesPageId);
         keyFilter = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, filterId);
+        ui::themeHint(keyFilter);
         SendMessageW(keyFilter, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search commands or shortcuts…"));
         SendMessageW(keyFilter, EM_SETLIMITTEXT, 127, 0);
         SendMessageW(keyFilter, EM_SETMARGINS, EC_LEFTMARGIN, 10);
         outlineButton=control(L"BUTTON",L"Show outline",WS_TABSTOP|BS_OWNERDRAW,outlineId);
-        outlineList=control(L"STATIC",L"Outline",SS_NOTIFY|WS_TABSTOP,outlineListId);
-        if(!outlineButton || !outlineList || !outlineView.initialize() ||
-           !SetWindowSubclass(outlineList,outlineProc,1,reinterpret_cast<DWORD_PTR>(this))) return false;
-        ShowWindow(outlineList,SW_HIDE);
-        keyList = control(L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOINTEGRALHEIGHT |
-            LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY, bindingsId);
+        PanelList::Wheel scroll=[this](SidebarLayout& rows,HWND surface,WPARAM delta) {
+            return scrollSidebar(rows,surface,delta);
+        };
+        outlineList=outlinePane.create(window,instance,outlineListId,L"Outline",30,scroll);
+        outlinePane.empty=L"No headings";
+        outlinePane.singleClick=true;
+        outlinePane.activate=[this]{jumpHeading(outlinePane.selected());};
+        keyList=shortcuts.create(window,instance,bindingsId,L"Keyboard shortcuts",42,scroll);
+        if(!outlineButton || !outlineList || !keyList) return false;
+        shortcuts.changed=[this]{bindingSelected();};
+        shortcuts.activate=[this]{startRecording();};
+        shortcuts.blur=[this]{if(recording) bindingSelected();};
+        shortcuts.describe=[this](size_t i,SidebarView::RowState& row) {
+            const auto& cmd=commands[bindingIndices[i]];
+            row.badge=true;
+            row.recording=recording==cmd.id;
+            row.muted=!cmd.key;
+            row.trailing=row.recording?L"Press keys…":cmd.key?cmd.shortcut():L"Unassigned";
+        };
         keyHint = control(L"STATIC", L"", SS_NOPREFIX, keyHintId);
         changeKey = control(L"BUTTON", L"Change shortcut", WS_TABSTOP | BS_OWNERDRAW, changeKeyId);
         resetKey = control(L"BUTTON", L"Restore default", WS_TABSTOP | BS_OWNERDRAW, resetKeyId);
-        if (!keyList || !keyFilter || !keyHint || !changeKey || !resetKey || !appearancePage || !hotkeysPage || !updatesPage ||
-            !keyRail.attach(window, instance)) return false;
-        SetWindowSubclass(keyList, [](HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
-            if (event == WM_NCPAINT) return 0;
-            const auto result = DefSubclassProc(hwnd,event,wp,lp);
-            if (event == WM_VSCROLL || event == WM_MOUSEWHEEL || event == WM_KEYDOWN) {
-                auto app=reinterpret_cast<App*>(data);
-                app->keyRail.update(hwnd);
-            }
-            return result;
-        }, 1, reinterpret_cast<DWORD_PTR>(this));
+        if(!keyFilter || !keyHint || !changeKey || !resetKey || !appearancePage || !hotkeysPage || !updatesPage) return false;
         settingsVersion = control(L"STATIC", (std::wstring(L"Striker Note ") + appVersion).c_str(), SS_NOPREFIX);
         updateAuto = control(L"BUTTON", L"Automatically check for updates once a day", WS_TABSTOP | BS_AUTOCHECKBOX, updateAutoId);
         updateCheck = control(L"BUTTON", L"Check for updates", WS_TABSTOP | BS_OWNERDRAW, updateCheckId);
@@ -657,7 +618,7 @@ public:
             !settingsTitle || !settingsVersion || !updateCheck || !updateInstall || !updateAuto ||
             !updateStatus || !updateProgress)
             return false;
-        if (!searchPanel.attach(window, instance, [this](std::wstring query) { requestSearch(std::move(query)); },
+        if (!searchPanel.attach(window, instance, scroll, [this](std::wstring query) { requestSearch(std::move(query)); },
                 [this](SearchHit hit) { openSearchHit(hit); }, [this] { closeSearch(); }))
             return false;
         if (!tabStrip.attach(window, instance, [this](std::size_t index, bool close) {
@@ -730,9 +691,8 @@ public:
         editorFont = makeFont(13, FW_NORMAL, L"Segoe UI");
         titleFont = makeFont(29, FW_BOLD, L"Segoe UI");
         for (auto control : {sidebarButton, previewButton, themeButton, tree, status, findInput, findStatus,
-                             settingsVersion, updateAuto, updateStatus, keyFilter, keyHint, keyList})
+                             settingsVersion, updateAuto, updateStatus, keyFilter, keyHint})
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
-        SendMessageW(keyList, LB_SETITEMHEIGHT, 0, MulDiv(42,dpi,96));
         tabStrip.setFont(uiFont);
         SendMessageW(vaultName, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
         SendMessageW(emptyState, WM_SETFONT, reinterpret_cast<WPARAM>(editorFont), TRUE);
@@ -799,13 +759,9 @@ public:
             }
         }
         headingStarts=std::move(starts);
-        if(ref==outlineNote && outlineRows.matches(rows)) return;
-        if(ref!=outlineNote) outlineRows.jump(0);
+        if(ref==outlineNote && outlinePane.matches(rows)) return;
+        outlinePane.reset(std::move(rows),SidebarLayout::none,ref==outlineNote);
         outlineNote=ref;
-        outlineSelection=SidebarLayout::none;
-        outlineRows.reset(std::move(rows));
-        SetWindowTextW(outlineList,(L"Outline ("+std::to_wstring(headingStarts.size())+L")").c_str());
-        InvalidateRect(outlineList,nullptr,FALSE);
     }
 
     void jumpHeading(size_t index) {
@@ -813,80 +769,9 @@ public:
         auto from=location();
         auto pos=headingStarts[index];
         stopWheel();
-        outlineSelection=index;
-        InvalidateRect(outlineList,nullptr,FALSE);
         selectText(pos,pos);
         documents.remember(from,true);
         SetFocus(editorView());
-    }
-
-    static LRESULT CALLBACK outlineProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
-        auto& app=*reinterpret_cast<App*>(data);
-        auto& rows=app.outlineRows;
-        auto& grip=app.outlineGrip;
-        RECT r{};
-        GetClientRect(hwnd,&r);
-        const auto y=GET_Y_LPARAM(l);
-        switch(msg) {
-        case WM_ERASEBKGND: return 1;
-        case WM_SIZE:
-            app.outlineView.resize(hwnd);
-            rows.resize(MulDiv(30,GetDpiForWindow(hwnd),96),r.bottom);
-            InvalidateRect(hwnd,nullptr,FALSE);
-            return 0;
-        case WM_PAINT: {
-            const auto& t=ui::colors();
-            app.outlineView.paint(hwnd,r.right,app.railWidth(),rows,
-                {glass::Area::panel,t.paper,t.text,8,12,L"No headings"},
-                [&](size_t i){ return SidebarView::RowState{i==app.outlineSelection}; });
-            return 0;
-        }
-        case WM_MOUSEWHEEL:
-            if(app.scrollSidebar(rows,hwnd,w)) return 0;
-            break;
-        case WM_LBUTTONDOWN: {
-            auto thumb=rows.thumb();
-            if(thumb.size && GET_X_LPARAM(l)>=r.right-app.railWidth()) {
-                rows.jump(rows.offset());
-                if(y>=thumb.top && y<thumb.top+thumb.size) {
-                    grip=y-thumb.top;
-                    SetCapture(hwnd);
-                } else rows.jump(rows.offset()+(y<thumb.top?-1:1)*double(r.bottom)/rows.rowPixels());
-                InvalidateRect(hwnd,nullptr,FALSE);
-            } else app.jumpHeading(rows.indexAt(y));
-            return 0;
-        }
-        case WM_MOUSEMOVE: {
-            if(grip) {
-                auto travel=r.bottom-rows.thumb().size;
-                if(travel>0) rows.jump((y-*grip)*rows.maximum()/travel);
-            }
-            TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};
-            TrackMouseEvent(&track);
-            InvalidateRect(hwnd,nullptr,FALSE);
-            return 0;
-        }
-        case WM_MOUSELEAVE: InvalidateRect(hwnd,nullptr,FALSE); return 0;
-        case WM_LBUTTONUP: if(GetCapture()==hwnd) ReleaseCapture(); return 0;
-        case WM_CAPTURECHANGED: grip.reset(); return 0;
-        case WM_GETDLGCODE: return DLGC_WANTARROWS;
-        case WM_KEYDOWN: {
-            if(!rows.size()) break;
-            auto& i=app.outlineSelection;
-            if(w==VK_RETURN) {app.jumpHeading(i); return 0;}
-            if(w==VK_HOME) i=0;
-            else if(w==VK_END) i=rows.size()-1;
-            else if(w==VK_DOWN) i=std::min(i+1,rows.size()-1);
-            else if(w==VK_UP) i=i==SidebarLayout::none?0:i?i-1:0;
-            else break;
-            const double page=double(r.bottom)/rows.rowPixels();
-            if(i<rows.offset()) rows.jump(double(i));
-            else if(i+1>rows.offset()+page) rows.jump(i+1-page);
-            InvalidateRect(hwnd,nullptr,FALSE);
-            return 0;
-        }
-        }
-        return DefSubclassProc(hwnd,msg,w,l);
     }
 
     RECT findBounds(const WorkspaceBounds& view) const {
@@ -1038,7 +923,9 @@ public:
         place(appearancePage,settingsLeft+keysWidth,navTop,nav-px(5),px(34),page);
         place(updatesPage,settingsLeft+keysWidth+nav,navTop,nav-px(5),px(34),page);
         place(keyFilter, settingsLeft, y, settingsWidth, px(26), keys);
-        place(keyList, settingsLeft, y + px(36), settingsWidth, std::max(0,bottom-y-px(120)), keys);
+        const int room=std::max(0,bottom-y-px(120));
+        const int row=px(42);
+        place(keyList, settingsLeft, y + px(36), settingsWidth, room<row?room:room/row*row, keys);
         place(keyHint, settingsLeft, bottom-px(78), settingsWidth, px(38), keys);
         place(changeKey, settingsLeft, bottom-px(34), px(146), px(34), keys);
         place(resetKey, settingsLeft + px(154), bottom-px(34), px(136), px(34), keys);
@@ -1180,7 +1067,6 @@ public:
 
     void syncScrollbars() {
         syncTreeSize();
-        keyRail.update(settingsSelected() && settingsPage==hotkeysPageId ? keyList : nullptr);
         const auto bounds=workspace();
         const auto edge = !outlineWidth(bounds) && (draggingSidebar || slideTick) ? std::optional<int>(workspace().area.right) : std::nullopt;
         editorRail.update(settingsSelected() ? nullptr : editorView(), edge);
@@ -1196,8 +1082,13 @@ public:
         stopFrameClockIfIdle();
     }
 
+    bool framePending() {
+        return slideTick || pendingSidebarWidth || wheel.active() || sidebar.active() || draggingTree()
+            || outlinePane.active() || shortcuts.active() || searchPanel.animating();
+    }
+
     void stopFrameClockIfIdle() {
-        if (slideTick || pendingSidebarWidth || wheel.active() || sidebar.active() || outlineRows.active() || draggingTree()) return;
+        if (framePending()) return;
         if (frameClockArmed) {
             CancelWaitableTimer(frameClock);
             frameClockArmed = false;
@@ -1239,11 +1130,9 @@ public:
                 resized = true;
             }
         }
-        if(outlineRows.active()) {
-            outlineRows.advance(now);
-            InvalidateRect(outlineList,nullptr,FALSE);
-            UpdateWindow(outlineList);
-        }
+        outlinePane.advance(now);
+        shortcuts.advance(now);
+        searchPanel.advance(now);
         bool drawTree = sidebar.active();
         const bool drawEditor = current() && wheel.active();
         if (drawTree) sidebar.advance(now);
@@ -1612,7 +1501,7 @@ public:
     }
 
     void armFrameClock() {
-        if (slideTick || pendingSidebarWidth || wheel.active() || sidebar.active() || outlineRows.active() || draggingTree()) {
+        if (framePending()) {
             if (frameClockArmed || frameTimerArmed) return;
             if (frameClock) {
                 DWM_TIMING_INFO timing{};
@@ -3309,7 +3198,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 app->appearance.draw(*item,app->uiFont,GetDpiForWindow(window));
                 return TRUE;
             }
-            if (item->CtlID == bindingsId) { app->drawBinding(*item); return TRUE; }
             if (item->CtlType == ODT_BUTTON) {
                 if (!app->drawIconButton(*item))
                     ui::paintButton(*item, app->uiFont, GetDpiForWindow(window),
@@ -3371,10 +3259,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 app->focusSettings();
             }
             else if (LOWORD(wParam) == filterId && HIWORD(wParam) == EN_CHANGE) app->filterBindings();
-            else if (LOWORD(wParam) == bindingsId && HIWORD(wParam) == LBN_KILLFOCUS && app->recording)
-                app->bindingSelected();
-            else if (LOWORD(wParam) == bindingsId && HIWORD(wParam) == LBN_SELCHANGE) app->bindingSelected();
-            else if (LOWORD(wParam) == bindingsId && HIWORD(wParam) == LBN_DBLCLK) app->startRecording();
             else if (LOWORD(wParam) == changeKeyId) app->startRecording();
             else if (LOWORD(wParam) == resetKeyId) app->applyBinding(VK_BACK);
             else if (LOWORD(wParam) == tagExplorerId) app->searchPanel.filter(L"#");

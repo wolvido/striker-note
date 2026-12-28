@@ -650,10 +650,10 @@ class Workspace(unittest.TestCase):
         self.command(151)
         panel = child(self.main, None, "StrikerNote.Search", None)
         field = child(panel, None, "Edit", None)
-        results = child(panel, None, "ListBox", None)
-        wait_for("tags including parent", lambda: visible(results) and send(results,0x18B,0,0)==4)
+        results = child(panel, None, "StrikerNote.PanelList", None)
+        wait_for("tags including parent", lambda: visible(results) and text(results) == "Results (4)")
         set_text(field,"[status:in progress]")
-        wait_for("property match", lambda: send(results,0x18B,0,0)==1)
+        wait_for("property match", lambda: text(results) == "Results (1)")
         user.PostMessageW(field,256,13,0)
         wait_for("property navigation",lambda: text(self.title)=="B")
 
@@ -672,13 +672,13 @@ class Workspace(unittest.TestCase):
         self.command(151)
         panel = child(self.main, None, "StrikerNote.Search", None)
         field = child(panel, None, "Edit", None)
-        results = child(panel, None, "ListBox", None)
-        wait_for("tags loaded", lambda: send(results,0x18B,0,0)==4)
+        results = child(panel, None, "StrikerNote.PanelList", None)
+        wait_for("tags loaded", lambda: text(results) == "Results (4)")
         user.PostMessageW(field,256,40,1)
         user.PostMessageW(field,256,113,1)
         wait_for("rename prompt",lambda: text(field)=="#work -> #")
         set_text(field,"#work -> #project")
-        wait_for("rename action",lambda: send(results,0x18B,0,0)==1)
+        wait_for("rename action",lambda: text(results) == "Results (1)")
         user.PostMessageW(field,256,13,1)
         dialog=wait_for("tag confirmation",lambda:self.window("#32770"))
         send(dialog,0x111,6,0)
@@ -974,8 +974,8 @@ class Workspace(unittest.TestCase):
         ctrl("O")
         self.assertTrue(visible(panel))
         set_text(field, "bravo")
-        results = child(panel, None, "ListBox", None)
-        wait_for("quick switch", lambda: visible(results) and send(results, 0x18B, 0, 0) == 1)
+        results = child(panel, None, "StrikerNote.PanelList", None)
+        wait_for("quick switch", lambda: visible(results) and text(results) == "Results (1)")
         user.PostMessageW(field, 256, 13, 0)
         wait_for("switched", lambda: text(self.title) == "B")
 
@@ -1083,13 +1083,27 @@ class Workspace(unittest.TestCase):
         self.assertTrue(visible(control(142)))
         self.assertEqual(self.a.read_bytes(),b"alpha")
 
+    def test_shortcut_scroll_record_cancel(self):
+        self.launch()
+        self.command(122)
+        rows = user.GetDlgItem(self.main, 142)
+        hint = user.GetDlgItem(self.main, 145)
+        send(rows, 256, 0x23, 1)  # End
+        user.PostMessageW(rows, 256, 0x71, 1)
+        wait_for("F2 capture", lambda: "Esc cancels" in text(hint))
+        user.PostMessageW(rows, 256, 27, 1)
+        wait_for("cancel capture", lambda: "Double-click" in text(hint))
+        send(rows, 256, 0x21, 1)  # Page Up
+        send(rows, 0x203, 1, (14 << 16) | 30)
+        wait_for("double-click capture", lambda: "Esc cancels" in text(hint))
+
     def test_settings_keys(self):
         self.launch()
         self.command(122)
         field, rows, hint, change, reset = (user.GetDlgItem(self.main,i) for i in (141,142,145,143,144))
         self.assertTrue(visible(rows))
         set_text(field, "highlight")
-        self.assertEqual(send(rows,0x18B,0,0),1)
+        self.assertEqual(text(rows),"Keyboard shortcuts (1)")
         self.command(143)
         with self.keyboard(rows) as keys:
             keys[0x11] = 0x80
@@ -1100,7 +1114,7 @@ class Workspace(unittest.TestCase):
             user.PostMessageW(rows,256,ord("H"),1)
             wait_for("shortcut assigned",lambda: user.IsWindowEnabled(reset))
         set_text(field,"Ctrl+H")
-        self.assertEqual(send(rows,0x18B,0,0),1)
+        self.assertEqual(text(rows),"Keyboard shortcuts (1)")
         self.command(144)
         self.assertFalse(user.IsWindowEnabled(reset))
         self.command(140)
@@ -1123,7 +1137,7 @@ class Workspace(unittest.TestCase):
             keys[0x11] = 0x80
             user.SetKeyboardState(keys)
             user.PostMessageW(field, 256, ord("H"), 1)
-            results = child(panel, None, "ListBox", None)
+            results = child(panel, None, "StrikerNote.PanelList", None)
             wait_for("assigned", lambda: visible(results))
             user.PostMessageW(field, 256, 27, 1)
             wait_for("closed", lambda: not visible(panel))
@@ -1359,13 +1373,13 @@ class Workspace(unittest.TestCase):
             app.command(117)
             panel = child(app.main, None, "StrikerNote.Search", None)
             field = child(panel, None, "Edit", None)
-            results = child(panel, None, "ListBox", None)
+            results = child(panel, None, "StrikerNote.PanelList", None)
 
             def expect(query, hits=1):
                 if query:
                     set_text(field, query)
                 wait_for("search " + query, lambda: visible(results) and
-                         send(results, 0x18B, 0, 0) == hits)
+                         text(results) == f"Results ({hits})")
             yield app, expect
         finally:
             self.assertTrue(app.doCleanups())
@@ -1438,14 +1452,36 @@ class Workspace(unittest.TestCase):
                 expect("bravo")
         self.assertEqual(self.a.read_bytes(), b"alpha")
 
+    def test_search_result_scroll_and_open(self):
+        for i in range(32):
+            (self.root / f"Project {i:02}.md").write_text(f"Body {i}")
+        self.launch(34)
+        self.command(117)
+        panel = child(self.main, None, "StrikerNote.Search", None)
+        field = child(panel, None, "Edit", None)
+        results = child(panel, None, "StrikerNote.PanelList", None)
+        set_text(field, "Project")
+        wait_for("results", lambda: text(results) == "Results (32)")
+        bounds = w.RECT()
+        user.GetClientRect(results, c.byref(bounds))
+        x = bounds.right - 4
+        send(results, 0x201, 1, (4 << 16) | x)
+        send(results, 0x200, 1, (bounds.bottom << 16) | x)
+        send(results, 0x202, 0, (bounds.bottom << 16) | x)
+        point = ((bounds.bottom-12) << 16) | 24
+        send(results, 0x201, 1, point)
+        send(results, 0x202, 0, point)
+        send(results, 0x203, 1, point)
+        wait_for("last result", lambda: text(self.title) == "Project 31")
+
     def test_search_recently_opened_first(self):
         self.launch()
         self.click(1)
         self.command(117)
         panel = child(self.main, None, "StrikerNote.Search", None)
         field = child(panel, None, "Edit", None)
-        results = child(panel, None, "ListBox", None)
-        wait_for("recent notes", lambda: visible(results) and send(results, 0x18B, 0, 0) == 2)
+        results = child(panel, None, "StrikerNote.PanelList", None)
+        wait_for("recent notes", lambda: visible(results) and text(results) == "Results (2)")
         user.PostMessageW(field, 256, 13, 0)
         wait_for("open newest note", lambda: not visible(panel))
         self.assertEqual(text(self.title), "B")
@@ -1457,9 +1493,9 @@ class Workspace(unittest.TestCase):
         self.command(117)
         panel = child(self.main, None, "StrikerNote.Search", None)
         field = child(panel, None, "Edit", None)
-        results = child(panel, None, "ListBox", None)
+        results = child(panel, None, "StrikerNote.PanelList", None)
         set_text(field, "quasarneedle")
-        wait_for("new result", lambda: visible(results) and send(results, 0x18B, 0, 0) == 1)
+        wait_for("new result", lambda: visible(results) and text(results) == "Results (1)")
         user.PostMessageW(field, 256, 13, 0)
         wait_for("open search hit", lambda: text(self.title) == "Quasarneedle")
         wait_for("sidebar missing new note", lambda: self.count() == 3)
@@ -1485,9 +1521,9 @@ class Workspace(unittest.TestCase):
         panel = child(self.main, None, "StrikerNote.Search", None)
         self.assertTrue(visible(panel))
         field = child(panel, None, "Edit", None)
-        results = child(panel, None, "ListBox", None)
+        results = child(panel, None, "StrikerNote.PanelList", None)
         set_text(field, "bravo")
-        wait_for("search result", lambda: visible(results) and send(results, 0x18B, 0, 0) == 1)
+        wait_for("search result", lambda: visible(results) and text(results) == "Results (1)")
         user.PostMessageW(field, 256, 13, 0)
         wait_for("search opened B", lambda: text(self.title) == "B")
         self.command(108)

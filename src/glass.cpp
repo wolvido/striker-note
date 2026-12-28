@@ -298,16 +298,6 @@ void paint(HDC dc,RECT rect,Area area,COLORREF tint,HWND window) {
 }
 // Windows requests a list brush during selection changes as well as
 // erasure. Only the space below the owner-drawn rows belongs to the brush.
-void paintListGap(HWND list,HDC dc) {
-    RECT box{},last{};
-    GetClientRect(list,&box);
-    auto count=SendMessageW(list,LB_GETCOUNT,0,0);
-    if(count>0) {
-        if(SendMessageW(list,LB_GETITEMRECT,count-1,reinterpret_cast<LPARAM>(&last))==LB_ERR) return;
-        box.top=std::max(0L,last.bottom);
-    }
-    if(box.top<box.bottom) paint(dc,box,Area::panel,ui::colors().paper,list);
-}
 void paintAt(HDC dc,RECT rect,Area area,COLORREF tint,POINT pt) {
     ui::fill(dc,rect,enabled()?color(area,tint):tint);
     if(!enabled() || !frame || !amount(area)) return;

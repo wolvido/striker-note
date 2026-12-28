@@ -23,6 +23,6 @@ Multi-monitor alignment, sustained CPU load on large displays, remote desktops a
 
 ## Scrolling side panels
 
-The vault tree and note outline each own a SidebarLayout and SidebarView. The application frame clock advances both. The view paints the stationary backdrop, visible rows and scrollbar in one Direct2D draw. Hit testing and the thumb use the same layout as the rows. File handles, drag ancestry and note positions stay out of the renderer.
+The vault tree and each PanelList own a SidebarLayout and SidebarView. Use PanelList for flat selections such as search results, command palette entries, and keyboard shortcuts, as well as indented headings in the outline. PanelList handles input, viewport and selection. Its owner supplies labels, row details and activation behavior. The application frame clock advances both. The view paints the stationary backdrop, visible rows and scrollbar in one Direct2D draw. Hit testing and the thumb use the same layout as the rows. File handles, drag ancestry and note positions stay out of the renderer.
 
 For future scrollable glass panels, check this design before introducing a native scrolling control. Test with enough rows to overflow. Compare intermediate wheel frames, sample the uncovered backdrop, drag the thumb to both ends and verify the row selected after scrolling. Check both light and dark materials.

@@ -21,7 +21,6 @@ void changed(HWND window,bool wallpaper=false);
 void receive(HWND window);
 void stop(HWND window);
 void paint(HDC dc,RECT rect,Area area,COLORREF tint,HWND window=nullptr);
-void paintListGap(HWND list,HDC dc);
 void paintAt(HDC dc,RECT rect,Area area,COLORREF tint,POINT origin);
 void overlay(HDC dc,RECT rect,COLORREF color,int percent,int radius=0);
 class Layer {
