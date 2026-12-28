@@ -27,7 +27,7 @@
 #include "ui.h"
 #include "updater.h"
 #include "version.h"
-#include "vault_tree_view.h"
+#include "sidebar_view.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -257,11 +257,14 @@ public:
 
     HWND hotkeysPage{}, updatesPage{}, keyFilter{}, keyList{}, keyHint{}, changeKey{}, resetKey{};
     ScrollRail keyRail;
-    ScrollRail outlineRail;
+    SidebarView outlineView;
+    SidebarLayout outlineRows;
+    std::size_t outlineSelection=SidebarLayout::none;
+    std::optional<double> outlineGrip;
+    NoteRef outlineNote;
     HWND outlineButton{}, outlineList{};
     bool outlineOpen=false;
-    struct Heading { long start; int level; std::wstring label; };
-    std::vector<Heading> headings;
+    std::vector<long> headingStarts;
     Appearance appearance;
     GlassPanel material;
     HWND appearancePage{};
@@ -492,7 +495,7 @@ public:
     SidebarSplitter splitter;
     SidebarLayout sidebar;
     std::optional<double> thumbGrab;
-    VaultTreeView treeView;
+    SidebarView treeView;
     ScrollRail editorRail;
     WheelScroll wheel;
     HANDLE frameClock{};
@@ -585,11 +588,10 @@ public:
         SendMessageW(keyFilter, EM_SETLIMITTEXT, 127, 0);
         SendMessageW(keyFilter, EM_SETMARGINS, EC_LEFTMARGIN, 10);
         outlineButton=control(L"BUTTON",L"Show outline",WS_TABSTOP|BS_OWNERDRAW,outlineId);
-        outlineList=control(L"LISTBOX",L"",WS_TABSTOP|WS_VSCROLL|LBS_OWNERDRAWFIXED|
-                            LBS_HASSTRINGS|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,outlineListId);
-        if(!outlineButton || !outlineList || !outlineRail.attach(window,instance)) return false;
+        outlineList=control(L"STATIC",L"Outline",SS_NOTIFY|WS_TABSTOP,outlineListId);
+        if(!outlineButton || !outlineList || !outlineView.initialize() ||
+           !SetWindowSubclass(outlineList,outlineProc,1,reinterpret_cast<DWORD_PTR>(this))) return false;
         ShowWindow(outlineList,SW_HIDE);
-        outlineRail.backdrop=glass::Area::panel;
         keyList = control(L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | LBS_NOINTEGRALHEIGHT |
             LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY, bindingsId);
         keyHint = control(L"STATIC", L"", SS_NOPREFIX, keyHintId);
@@ -597,13 +599,12 @@ public:
         resetKey = control(L"BUTTON", L"Restore default", WS_TABSTOP | BS_OWNERDRAW, resetKeyId);
         if (!keyList || !keyFilter || !keyHint || !changeKey || !resetKey || !appearancePage || !hotkeysPage || !updatesPage ||
             !keyRail.attach(window, instance)) return false;
-        for(auto list:{keyList,outlineList}) SetWindowSubclass(list, [](HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
+        SetWindowSubclass(keyList, [](HWND hwnd, UINT event, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
             if (event == WM_NCPAINT) return 0;
             const auto result = DefSubclassProc(hwnd,event,wp,lp);
             if (event == WM_VSCROLL || event == WM_MOUSEWHEEL || event == WM_KEYDOWN) {
                 auto app=reinterpret_cast<App*>(data);
-                (hwnd==app->keyList?app->keyRail:app->outlineRail).update(hwnd);
-                if(hwnd==app->outlineList && glass::enabled()) InvalidateRect(hwnd,nullptr,FALSE);
+                app->keyRail.update(hwnd);
             }
             return result;
         }, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -731,8 +732,6 @@ public:
         for (auto control : {sidebarButton, previewButton, themeButton, tree, status, findInput, findStatus,
                              settingsVersion, updateAuto, updateStatus, keyFilter, keyHint, keyList})
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
-        SendMessageW(outlineList,WM_SETFONT,reinterpret_cast<WPARAM>(uiFont),TRUE);
-        SendMessageW(outlineList,LB_SETITEMHEIGHT,0,MulDiv(30,dpi,96));
         SendMessageW(keyList, LB_SETITEMHEIGHT, 0, MulDiv(42,dpi,96));
         tabStrip.setFont(uiFont);
         SendMessageW(vaultName, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
@@ -782,60 +781,112 @@ public:
 
     void refreshOutline() {
         KillTimer(window,outlineTimer);
-        if(!outlineOpen || !current() || settingsSelected()) {
-            headings.clear();
-            SendMessageW(outlineList,LB_RESETCONTENT,0,0);
-            return;
+        auto doc=outlineOpen && !settingsSelected()?current():nullptr;
+        auto ref=doc?doc->reference():NoteRef{};
+        std::vector<SidebarLayout::Row> rows;
+        std::vector<long> starts;
+        if(doc) {
+            auto& preview=doc->preview;
+            preview.updateSnapshot(doc->view.content());
+            const auto& lines=preview.lines();
+            for(size_t i=0;i<lines.size();++i) {
+                const int level=MarkdownPreview::headingLevel(lines,i);
+                if(!level) continue;
+                auto label=preview.formatLine(lines[i]).text;
+                if(label.empty()) continue;
+                rows.push_back({nullptr,std::move(label),level-1,false,false});
+                starts.push_back(lines[i].start);
+            }
         }
-        auto& preview=current()->preview;
-        preview.updateSnapshot(current()->view.content());
-        const auto& lines=preview.lines();
-        headings.clear();
-        const auto first=SendMessageW(outlineList,LB_GETTOPINDEX,0,0);
-        SendMessageW(outlineList,WM_SETREDRAW,FALSE,0);
-        SendMessageW(outlineList,LB_RESETCONTENT,0,0);
-        for(size_t i=0;i<lines.size();++i) {
-            const int level=MarkdownPreview::headingLevel(lines,i);
-            if(!level) continue;
-            auto label=preview.formatLine(lines[i]).text;
-            if(label.empty()) continue;
-            SendMessageW(outlineList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(label.c_str()));
-            headings.push_back({lines[i].start,level,std::move(label)});
-        }
-        if(first>0 && static_cast<size_t>(first)<headings.size()) SendMessageW(outlineList,LB_SETTOPINDEX,first,0);
-        SendMessageW(outlineList,WM_SETREDRAW,TRUE,0);
+        headingStarts=std::move(starts);
+        if(ref==outlineNote && outlineRows.matches(rows)) return;
+        if(ref!=outlineNote) outlineRows.jump(0);
+        outlineNote=ref;
+        outlineSelection=SidebarLayout::none;
+        outlineRows.reset(std::move(rows));
+        SetWindowTextW(outlineList,(L"Outline ("+std::to_wstring(headingStarts.size())+L")").c_str());
         InvalidateRect(outlineList,nullptr,FALSE);
-        outlineRail.update(outlineList);
     }
 
-    void jumpHeading() {
-        auto i=static_cast<size_t>(SendMessageW(outlineList,LB_GETCURSEL,0,0));
-        if(!current() || i>=headings.size()) return;
+    void jumpHeading(size_t index) {
+        if(!current() || index>=headingStarts.size()) return;
         auto from=location();
-        auto pos=headings[i].start;
+        auto pos=headingStarts[index];
         stopWheel();
+        outlineSelection=index;
+        InvalidateRect(outlineList,nullptr,FALSE);
         selectText(pos,pos);
         documents.remember(from,true);
         SetFocus(editorView());
     }
 
-    void drawHeading(const DRAWITEMSTRUCT& item) const {
-        auto dc=item.hDC;
-        auto r=item.rcItem;
-        const auto& t=ui::colors();
-        glass::paint(dc,r,glass::Area::panel,t.paper,outlineList);
-        if(item.itemID>=headings.size()) return;
-        const auto& h=headings[item.itemID];
-        auto px=[&](int n){return MulDiv(n,GetDpiForWindow(window),96);};
-        if(item.itemState & ODS_SELECTED) glass::overlay(dc,r,t.accent,20,px(5));
-        r.left+=px(8+(h.level-1)*12);
-        r.right-=px(6);
-        int saved=SaveDC(dc);
-        SetBkMode(dc,TRANSPARENT);
-        SetTextColor(dc,t.text);
-        SelectObject(dc,h.level==1?headingFont:uiFont);
-        DrawTextW(dc,h.label.c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-        RestoreDC(dc,saved);
+    static LRESULT CALLBACK outlineProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
+        auto& app=*reinterpret_cast<App*>(data);
+        auto& rows=app.outlineRows;
+        auto& grip=app.outlineGrip;
+        RECT r{};
+        GetClientRect(hwnd,&r);
+        const auto y=GET_Y_LPARAM(l);
+        switch(msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_SIZE:
+            app.outlineView.resize(hwnd);
+            rows.resize(MulDiv(30,GetDpiForWindow(hwnd),96),r.bottom);
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        case WM_PAINT: {
+            const auto& t=ui::colors();
+            app.outlineView.paint(hwnd,r.right,app.railWidth(),rows,
+                {glass::Area::panel,t.paper,t.text,8,12,L"No headings"},
+                [&](size_t i){ return SidebarView::RowState{i==app.outlineSelection}; });
+            return 0;
+        }
+        case WM_MOUSEWHEEL:
+            if(app.scrollSidebar(rows,hwnd,w)) return 0;
+            break;
+        case WM_LBUTTONDOWN: {
+            auto thumb=rows.thumb();
+            if(thumb.size && GET_X_LPARAM(l)>=r.right-app.railWidth()) {
+                rows.jump(rows.offset());
+                if(y>=thumb.top && y<thumb.top+thumb.size) {
+                    grip=y-thumb.top;
+                    SetCapture(hwnd);
+                } else rows.jump(rows.offset()+(y<thumb.top?-1:1)*double(r.bottom)/rows.rowPixels());
+                InvalidateRect(hwnd,nullptr,FALSE);
+            } else app.jumpHeading(rows.indexAt(y));
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if(grip) {
+                auto travel=r.bottom-rows.thumb().size;
+                if(travel>0) rows.jump((y-*grip)*rows.maximum()/travel);
+            }
+            TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};
+            TrackMouseEvent(&track);
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        }
+        case WM_MOUSELEAVE: InvalidateRect(hwnd,nullptr,FALSE); return 0;
+        case WM_LBUTTONUP: if(GetCapture()==hwnd) ReleaseCapture(); return 0;
+        case WM_CAPTURECHANGED: grip.reset(); return 0;
+        case WM_GETDLGCODE: return DLGC_WANTARROWS;
+        case WM_KEYDOWN: {
+            if(!rows.size()) break;
+            auto& i=app.outlineSelection;
+            if(w==VK_RETURN) {app.jumpHeading(i); return 0;}
+            if(w==VK_HOME) i=0;
+            else if(w==VK_END) i=rows.size()-1;
+            else if(w==VK_DOWN) i=std::min(i+1,rows.size()-1);
+            else if(w==VK_UP) i=i==SidebarLayout::none?0:i?i-1:0;
+            else break;
+            const double page=double(r.bottom)/rows.rowPixels();
+            if(i<rows.offset()) rows.jump(double(i));
+            else if(i+1>rows.offset()+page) rows.jump(i+1-page);
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        }
+        }
+        return DefSubclassProc(hwnd,msg,w,l);
     }
 
     RECT findBounds(const WorkspaceBounds& view) const {
@@ -1131,7 +1182,6 @@ public:
         syncTreeSize();
         keyRail.update(settingsSelected() && settingsPage==hotkeysPageId ? keyList : nullptr);
         const auto bounds=workspace();
-        outlineRail.update(outlineWidth(bounds)?outlineList:nullptr);
         const auto edge = !outlineWidth(bounds) && (draggingSidebar || slideTick) ? std::optional<int>(workspace().area.right) : std::nullopt;
         editorRail.update(settingsSelected() ? nullptr : editorView(), edge);
     }
@@ -1147,7 +1197,7 @@ public:
     }
 
     void stopFrameClockIfIdle() {
-        if (slideTick || pendingSidebarWidth || wheel.active() || sidebar.active() || draggingTree()) return;
+        if (slideTick || pendingSidebarWidth || wheel.active() || sidebar.active() || outlineRows.active() || draggingTree()) return;
         if (frameClockArmed) {
             CancelWaitableTimer(frameClock);
             frameClockArmed = false;
@@ -1188,6 +1238,11 @@ public:
                 layout(previous);
                 resized = true;
             }
+        }
+        if(outlineRows.active()) {
+            outlineRows.advance(now);
+            InvalidateRect(outlineList,nullptr,FALSE);
+            UpdateWindow(outlineList);
         }
         bool drawTree = sidebar.active();
         const bool drawEditor = current() && wheel.active();
@@ -1285,15 +1340,16 @@ public:
         redrawTree();
     }
 
-    bool scrollTreeWheel(WPARAM movement) {
-        if (!sidebarVisible || (GET_KEYSTATE_WPARAM(movement) & (MK_CONTROL | MK_SHIFT))) return false;
+    bool scrollSidebar(SidebarLayout& rows,HWND surface,WPARAM movement) {
+        if ((GET_KEYSTATE_WPARAM(movement) & (MK_CONTROL | MK_SHIFT))) return false;
         UINT lines = 3;
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
-        const double page = double(sidebar.pagePixels()) / sidebar.rowPixels();
+        const double page = double(rows.pagePixels()) / rows.rowPixels();
         const double step = lines == WHEEL_PAGESCROLL ? std::max(1.0, page - 1) : lines;
-        sidebar.wheel(-GET_WHEEL_DELTA_WPARAM(movement) * step / WHEEL_DELTA,
+        rows.wheel(-GET_WHEEL_DELTA_WPARAM(movement) * step / WHEEL_DELTA,
                       SidebarLayout::Clock::now(), animateTree());
-        redrawTree();
+        InvalidateRect(surface,nullptr,FALSE);
+        if(rows.active()) armFrameClock();
         return true;
     }
 
@@ -1556,7 +1612,7 @@ public:
     }
 
     void armFrameClock() {
-        if (slideTick || pendingSidebarWidth || wheel.active() || sidebar.active() || draggingTree()) {
+        if (slideTick || pendingSidebarWidth || wheel.active() || sidebar.active() || outlineRows.active() || draggingTree()) {
             if (frameClockArmed || frameTimerArmed) return;
             if (frameClock) {
                 DWM_TIMING_INFO timing{};
@@ -3015,14 +3071,27 @@ LRESULT CALLBACK treeProc(HWND sender, UINT message, WPARAM wParam, LPARAM lPara
             RECT viewport{};
             GetClientRect(sender, &viewport);
             auto drag=app.draggingTree()?&*app.gesture:nullptr;
+            auto selection=drag?nullptr:TreeView_GetSelection(app.tree);
+            auto source=drag?app.hierarchy.find(drag->source):nullptr;
+            auto destination=drag && drag->target!=app.root?app.hierarchy.find(drag->target):nullptr;
+            const auto& t=ui::colors();
             app.treeView.paint(sender,viewport.right,app.railWidth(),app.sidebar,
-                               drag?nullptr:TreeView_GetSelection(app.tree),app.contextItem,app.tree,
-                               drag?app.hierarchy.find(drag->source):nullptr,
-                               drag && drag->target!=app.root?app.hierarchy.find(drag->target):nullptr);
+                {glass::Area::sidebar,t.sidebar,t.secondary,30,20,{},!source},
+                [&](size_t index) {
+                    const auto item=app.sidebar.row(index).item;
+                    SidebarView::RowState row{item==selection,item==app.contextItem};
+                    if(item==source) row.opacity=.42f;
+                    if(destination) {
+                        auto ancestor=item;
+                        while(ancestor && ancestor!=destination) ancestor=TreeView_GetParent(app.tree,ancestor);
+                        if(ancestor) row.tint=ancestor==item?.24f:.09f;
+                    }
+                    return row;
+                });
             return 0;
         }
     }
-    if (message == WM_MOUSEWHEEL && app.scrollTreeWheel(wParam)) return 0;
+    if (message == WM_MOUSEWHEEL && app.sidebarVisible && app.scrollSidebar(app.sidebar,app.treeSurface,wParam)) return 0;
     if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
         app.clickTree(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         return 0;
@@ -3172,17 +3241,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             const HWND child = reinterpret_cast<HWND>(lParam);
             const HDC dc = reinterpret_cast<HDC>(wParam);
             const auto& theme = ui::colors();
-            if(child==app->outlineList) {
-                glass::paintListGap(child,dc);
-                if(app->headings.empty()) {
-                    RECT r{}; GetClientRect(child,&r);
-                    r.left+=12;
-                    SetTextColor(dc,theme.secondary);
-                    SetBkMode(dc,TRANSPARENT);
-                    DrawTextW(dc,L"No headings",-1,&r,DT_SINGLELINE|DT_END_ELLIPSIS);
-                }
-                return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
-            }
             const auto error = theme.error;
             SetTextColor(dc, child == app->keyHint ? (app->keyError ? error : theme.secondary) :
                          child == app->feedback ? (app->feedbackError ? error : theme.accent) :
@@ -3219,7 +3277,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return DefWindowProcW(window,message,wParam,lParam);
         case WM_DRAWITEM: {
             const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-            if(item->hwndItem==app->outlineList) { app->drawHeading(*item); return TRUE; }
             if (item->hwndItem == app->suggestions) {
                 app->drawMatches(*item);
                 return TRUE;
@@ -3291,10 +3348,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 SetWindowTextW(app->outlineButton,app->outlineOpen?L"Hide outline":L"Show outline");
                 app->layout();
                 app->refreshOutline();
-                return 0;
-            }
-            if(LOWORD(wParam)==outlineListId && HIWORD(wParam)==LBN_SELCHANGE) {
-                app->jumpHeading();
                 return 0;
             }
             if (LOWORD(wParam)==undoMoveId) { app->undoMove(); return 0; }

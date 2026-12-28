@@ -242,9 +242,14 @@ void SidebarLayout::place(std::size_t first, std::size_t end, double top, double
 }
 
 HTREEITEM SidebarLayout::itemAt(double y) const {
+    const auto index=indexAt(y);
+    return index==none ? nullptr : rows_[index].item;
+}
+
+std::size_t SidebarLayout::indexAt(double y) const {
     for (const auto& pos : visible_)
-        if (y >= pos.top && y < pos.bottom) return pos.interactive ? rows_[pos.index].item : nullptr;
-    return nullptr;
+        if (y >= pos.top && y < pos.bottom && pos.interactive) return pos.index;
+    return none;
 }
 
 SidebarLayout::Thumb SidebarLayout::thumb() const {

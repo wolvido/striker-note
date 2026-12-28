@@ -19,6 +19,7 @@ public:
         bool hasChildren;
         bool expanded;
         bool pending = false;
+        bool operator==(const Row&) const = default;
     };
     struct Placement {
         std::size_t index;
@@ -29,6 +30,7 @@ public:
         double top{}, size{};
     };
 
+    bool matches(const std::vector<Row>& rows) const { return rows_==rows; }
     void reset(std::vector<Row> rows);
     void resize(int rowPixels, int pagePixels);
     void expand(HTREEITEM item, bool expanded, std::vector<Row> children, Time now, bool animate);
@@ -45,6 +47,9 @@ public:
     double offset() const { return offset_; }
     double maximum() const { return maximum_; }
     Thumb thumb() const;
+    static constexpr std::size_t none = static_cast<std::size_t>(-1);
+    std::size_t indexAt(double y) const;
+    std::size_t size() const { return rows_.size(); }
     HTREEITEM itemAt(double y) const;
     const Row& row(std::size_t index) const { return rows_[index]; }
     const std::vector<Placement>& visible() const { return visible_; }

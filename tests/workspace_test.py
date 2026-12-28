@@ -515,18 +515,39 @@ class Workspace(unittest.TestCase):
         self.command(154)
         pane = user.GetDlgItem(self.main, 155)
         self.assertTrue(visible(pane))
-        self.assertEqual(send(pane, 0x18B, 0, 0), 2)
-        row = send(pane, 0x1A1, 0, 0)
+        self.assertEqual(text(pane), "Outline (2)")
+        row = (30*user.GetDpiForWindow(pane)+48)//96
         point = ((row + row//2) << 16) | 20
         send(pane, 0x201, 1, point)
         send(pane, 0x202, 0, point)
         send(self.editor(), 258, ord("!"), 1)
         self.assertIn("!## Second", text(self.editor()))
-        wait_for("outline edit", lambda: send(pane, 0x18B, 0, 0) == 1)
+        wait_for("outline edit", lambda: text(pane) == "Outline (1)")
         self.click(1)
-        self.assertEqual(send(pane, 0x18B, 0, 0), 0)
+        self.assertEqual(text(pane), "Outline (0)")
         self.command(154)
         self.assertFalse(visible(pane))
+
+    def test_outline_scroll_and_jump(self):
+        self.a.write_text("".join(f"## Section {i:03}\nBody\n" for i in range(100)))
+        self.launch()
+        self.command(154)
+        pane = user.GetDlgItem(self.main, 155)
+        bounds = w.RECT()
+        user.GetClientRect(pane, c.byref(bounds))
+        row = (30*user.GetDpiForWindow(pane)+48)//96
+        # Drag the custom thumb to the end, then hit the final visible row.
+        x = bounds.right - 4
+        send(pane, 0x201, 1, (5 << 16) | x)
+        send(pane, 0x200, 1, (bounds.bottom << 16) | x)
+        send(pane, 0x202, 0, (bounds.bottom << 16) | x)
+        point = ((bounds.bottom-row//2) << 16) | 30
+        send(pane, 0x201, 1, point)
+        send(pane, 0x202, 0, point)
+        send(self.editor(), 258, ord("!"), 1)
+        buf = c.create_unicode_buffer(4096)
+        send(self.editor(), 13, len(buf), c.addressof(buf))
+        self.assertIn("!## Section 099", buf.value)
 
     def test_pin_main_tab(self):
         self.launch()

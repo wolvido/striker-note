@@ -1,4 +1,4 @@
-#include "vault_tree_view.h"
+#include "sidebar_view.h"
 #include "ui.h"
 
 #include <algorithm>
@@ -12,7 +12,7 @@ D2D1_COLOR_F color(COLORREF value) {
 }
 }
 
-bool VaultTreeView::initialize() {
+bool SidebarView::initialize() {
     ComPtr<IDWriteFactory> write;
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory_.GetAddressOf())) ||
         FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -28,7 +28,7 @@ bool VaultTreeView::initialize() {
     return SUCCEEDED(text_->SetTrimming(&trimming, ellipsis.Get()));
 }
 
-void VaultTreeView::resize(HWND tree) {
+void SidebarView::resize(HWND tree) {
     if (!target_) return;
     RECT area{};
     GetClientRect(tree, &area);
@@ -41,7 +41,7 @@ void VaultTreeView::resize(HWND tree) {
     }
 }
 
-bool VaultTreeView::createTarget(HWND tree) {
+bool SidebarView::createTarget(HWND tree) {
     if (target_) return true;
     RECT area{};
     GetClientRect(tree, &area);
@@ -61,13 +61,13 @@ bool VaultTreeView::createTarget(HWND tree) {
     return true;
 }
 
-void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& layout,
-                          HTREEITEM selection, HTREEITEM context, HWND model, HTREEITEM source, HTREEITEM destination) {
+void SidebarView::paint(HWND tree, int width, int rail, const SidebarLayout& layout,
+                        const Style& style, const Describe& describe) {
     PAINTSTRUCT state{};
     const auto dc = BeginPaint(tree, &state);
     const auto& palette = ui::colors();
     if (!createTarget(tree)) {
-        ui::fill(dc, state.rcPaint, palette.sidebar);
+        ui::fill(dc, state.rcPaint, style.background);
         EndPaint(tree, &state);
         return;
     }
@@ -79,8 +79,14 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
     const bool overTree = WindowFromPoint(cursor) == tree;
     ScreenToClient(tree, &cursor);
     target_->BeginDraw();
-    background_.paint(tree,*target_.Get(),palette.sidebar,glass::Area::sidebar);
-    const auto hover = !source && overTree && cursor.x < width - rail ? layout.itemAt(cursor.y) : nullptr;
+    background_.paint(tree,*target_.Get(),style.background,style.area);
+    if(!style.emptyLabel.empty() && !layout.size()) {
+        ink_->SetColor(color(palette.secondary));
+        target_->DrawText(style.emptyLabel.data(),static_cast<UINT32>(style.emptyLabel.size()),text_.Get(),
+                          D2D1::RectF(style.inset,0,right,row),ink_.Get());
+    }
+    const auto hover = style.hover && overTree && cursor.x < width - rail
+                     ? layout.indexAt(cursor.y) : SidebarLayout::none;
     for (const auto& pos : layout.visible()) {
         const auto top = static_cast<float>(pos.top * scale);
         const auto bottom = static_cast<float>(pos.bottom * scale);
@@ -88,31 +94,28 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
         if (clipped)
             target_->PushAxisAlignedClip(D2D1::RectF(0, 0, right, bottom), D2D1_ANTIALIAS_MODE_ALIASED);
         const auto& entry = layout.row(pos.index);
-        const bool selected = entry.item == selection;
-        if (destination) {
-            auto ancestor=entry.item;
-            while (ancestor && ancestor!=destination) ancestor=TreeView_GetParent(model,ancestor);
-            if (ancestor) {
-                auto shade=color(palette.accent);
-                shade.a=ancestor==entry.item?.24f:.09f;
-                ink_->SetColor(shade);
-                target_->FillRectangle(D2D1::RectF(1,top,right-1,top+row),ink_.Get());
-            }
+        const auto appearance=describe(pos.index);
+        const bool selected=appearance.selected;
+        if (appearance.tint>0) {
+            auto shade=color(palette.accent);
+            shade.a=appearance.tint;
+            ink_->SetColor(shade);
+            target_->FillRectangle(D2D1::RectF(1,top,right-1,top+row),ink_.Get());
         }
-        if (selected || hover == entry.item) {
+        if (selected || hover == pos.index) {
             auto highlight=color(selected ? palette.selection : palette.hover);
             if(glass::enabled()){highlight=color(palette.accent);highlight.a=selected?.26f:.12f;}
             ink_->SetColor(highlight);
             target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(1, top, right - 1, top + row), 5, 5),
                                           ink_.Get());
         }
-        if (context && entry.item==context) {
+        if (appearance.outlined) {
             ink_->SetColor(color(palette.secondary));
             target_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(2,top+1,right-2,top+row-1),6,6),
                                           ink_.Get(),1.5f);
         }
-        ink_->SetOpacity(entry.item==source?.42f:1.f);
-        const auto left = std::min(30.0f + 20.0f * entry.depth, right - 22.0f);
+        ink_->SetOpacity(appearance.opacity);
+        const auto left = std::min(style.inset + style.indent * entry.depth, right - 22.0f);
         const auto caret = left - 11.0f;
         const auto mid = top + row / 2.0f;
         if (entry.hasChildren) {
@@ -124,7 +127,7 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
             target_->DrawLine(a, b, ink_.Get());
             target_->DrawLine(b, c, ink_.Get());
         }
-        ink_->SetColor(color(selected ? palette.text : palette.secondary));
+        ink_->SetColor(color(selected ? palette.text : style.text));
         target_->DrawText(entry.label.data(), static_cast<UINT32>(entry.label.size()), text_.Get(),
                           D2D1::RectF(left, top, right - 7, top + row), ink_.Get(),
                           D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
@@ -135,7 +138,7 @@ void VaultTreeView::paint(HWND tree, int width, int rail, const SidebarLayout& l
     if (thumb.size > 0) {
         const bool hot = overTree && cursor.x >= width - rail;
         const auto center = (width - rail * 0.5f) * scale;
-        const float half = hot ? 3 : 2;
+        const float half = hot ? 3.f : 2.f;
         const auto top = static_cast<float>(thumb.top * scale);
         const auto bottom = static_cast<float>((thumb.top + thumb.size) * scale);
         const auto tint = hot ? palette.scrollHot : palette.scroll;

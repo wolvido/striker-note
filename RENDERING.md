@@ -20,3 +20,9 @@ Whole-window alpha would also fade foreground content. Replacing the editor, men
 On Windows 10 build 19045 a controlled test window changed the sampled background from gray to white. A sharp boundary measured 160 at 32 px blur and 105 at zero at the same pixel. A stationary test did not produce a feedback loop. Visual checks covered the Midnight settings panel, note, sidebar, tabs and context menu. The workspace test exercises individual slider values, cancelling the live prompt, defaults and preserving note content.
 
 Multi-monitor alignment, sustained CPU load on large displays, remote desktops and screen-sharing products have not been benchmarked. The CPU blur and full-window invalidation on changed frames are the main costs to profile before increasing the live sample rate.
+
+## Scrolling side panels
+
+The vault tree and note outline each own a SidebarLayout and SidebarView. The application frame clock advances both. The view paints the stationary backdrop, visible rows and scrollbar in one Direct2D draw. Hit testing and the thumb use the same layout as the rows. File handles, drag ancestry and note positions stay out of the renderer.
+
+For future scrollable glass panels, check this design before introducing a native scrolling control. Test with enough rows to overflow. Compare intermediate wheel frames, sample the uncovered backdrop, drag the thumb to both ends and verify the row selected after scrolling. Check both light and dark materials.
