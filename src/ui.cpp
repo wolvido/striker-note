@@ -162,9 +162,17 @@ void drawIcon(HDC dc, RECT rect, UINT dpi, Icon icon, COLORREF tint) {
             break;
         }
         case Icon::pin:
-            stroke({point(-4,-6),point(4,-6),point(3,-5),point(3,0),point(6,3),point(-6,3),point(-3,0),point(-3,-5),point(-4,-6)});
+        case Icon::pinned: {
+            const POINT head[]{point(-4,-6),point(4,-6),point(3,-5),point(3,0),
+                               point(6,3),point(-6,3),point(-3,0),point(-3,-5)};
+            if(icon==Icon::pinned) {
+                SelectObject(dc,GetStockObject(DC_BRUSH));
+                SetDCBrushColor(dc,tint);
+            }
+            Polygon(dc,head,8);
             stroke({point(0,3),point(0,8)});
             break;
+        }
         case Icon::outline:
             for(int y:{-5,0,5}) {
                 stroke({point(-7,y),point(-5,y)});

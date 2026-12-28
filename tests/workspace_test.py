@@ -543,10 +543,14 @@ class Workspace(unittest.TestCase):
         user.GetClientRect(strip, c.byref(bar))
         width = min(round(208*dpi/96), (bar.right-round(42*dpi/96))//2)
         button = (round(28*dpi/96)<<16) | (width-round(14*dpi/96))
-        send(strip, 0x202, 0, button)  # Unpin the background tab.
+        pin = button - round(23*dpi/96)
+        send(strip, 0x202, 0, pin)  # Unpin without switching tabs.
+        self.assertEqual(text(self.title), "B")
+        send(strip, 0x202, 0, pin)  # Pin again.
+        self.assertEqual(text(self.title), "B")
         send(strip, 0x202, 0, (round(28*dpi/96)<<16) | 24)
         self.assertEqual(text(self.title), "A")
-        send(strip, 0x202, 0, button)  # Same spot now closes it.
+        send(strip, 0x202, 0, button)  # The separate close button still works.
         self.assertEqual(text(self.title), "B")
 
     def test_tab_menu(self):

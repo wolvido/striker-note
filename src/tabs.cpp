@@ -70,6 +70,12 @@ RECT TabStrip::closeRect(RECT tab) const {
     return {tab.right - px(28), y - px(10), tab.right - px(7), y + px(10)};
 }
 
+RECT TabStrip::pinRect(RECT tab) const {
+    auto pin=closeRect(tab);
+    OffsetRect(&pin,-px(23),0);
+    return pin;
+}
+
 RECT TabStrip::addRect() const {
     const int left = std::max(0, std::min(px(6) + static_cast<int>(tabs_.size()) * tabWidth_ - offset_,
                                          width_ - px(31)));
@@ -89,7 +95,9 @@ TabStrip::Hit TabStrip::hitTest(int x, int y) const {
     const auto tab = tabRect(index);
     if (!PtInRect(&tab, point)) return {};
     const auto close = closeRect(tab);
-    return {index, PtInRect(&close, point) != FALSE};
+    const auto pin=pinRect(tab);
+    return {index, PtInRect(&close, point) != FALSE, false,
+            tabs_[index].pinned.has_value() && PtInRect(&pin,point)!=FALSE};
 }
 
 void TabStrip::paint() const {
@@ -118,7 +126,8 @@ void TabStrip::paint() const {
         const auto close = closeRect(tab);
         auto title = tab;
         title.left += px(11);
-        title.right = close.left - px(4);
+        const auto pin=pinRect(tab);
+        title.right = (tabs_[i].pinned.has_value()?pin.left:close.left) - px(4);
         if (tabs_[i].modified) {
             const auto y = (tab.top + tab.bottom) / 2;
             ui::rounded(dc, {title.left, y - px(3), title.left + px(6), y + px(3)},
@@ -128,10 +137,14 @@ void TabStrip::paint() const {
         SetTextColor(dc, active || hover ? theme.text : theme.secondary);
         DrawTextW(dc, tabs_[i].title.c_str(), -1, &title,
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        if (tabs_[i].pinned.value_or(false)) {
-            if(hover && over_.close) ui::rounded(dc,close,theme.selection,px(5));
-            ui::drawIcon(dc,close,dpi_,ui::Icon::pin,theme.accent);
-        } else if (active || hover) {
+        if (tabs_[i].pinned.has_value()) {
+            const bool pinned=*tabs_[i].pinned;
+            const bool hot=hover && over_.pin;
+            if(hot) ui::rounded(dc,pin,theme.selection,px(5));
+            ui::drawIcon(dc,pin,dpi_,pinned?ui::Icon::pinned:ui::Icon::pin,
+                         pinned?theme.accent:hot?theme.text:theme.secondary);
+        }
+        if (active || hover) {
             if (hover && over_.close) ui::rounded(dc, close, theme.selection, px(5));
             const auto x = (close.left + close.right) / 2;
             const auto y = (close.top + close.bottom) / 2;
@@ -215,7 +228,7 @@ LRESULT CALLBACK TabStrip::windowProc(HWND window, UINT message, WPARAM wParam, 
         case WM_MBUTTONUP: {
             const auto hit = strip->hitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             if (hit.add && message == WM_LBUTTONUP) strip->newTab_();
-            else if (hit.close && message==WM_LBUTTONUP && strip->tabs_[hit.index].pinned.value_or(false))
+            else if (hit.pin && message==WM_LBUTTONUP)
                 strip->togglePin_(hit.index);
             else if (hit.index != noTab)
                 strip->click_(hit.index, hit.close || message == WM_MBUTTONUP);

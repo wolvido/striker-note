@@ -30,6 +30,7 @@ private:
         std::size_t index = noTab;
         bool close = false;
         bool add = false;
+        bool pin = false;
         bool operator==(const Hit&) const = default;
     };
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -38,6 +39,7 @@ private:
     Hit hitTest(int x, int y) const;
     RECT tabRect(std::size_t index) const;
     RECT closeRect(RECT tab) const;
+    RECT pinRect(RECT tab) const;
     RECT addRect() const;
     int px(int dip) const { return MulDiv(dip, dpi_, 96); }
 
