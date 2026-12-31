@@ -278,6 +278,12 @@ void EditorView::prepareRows(std::vector<Line> previous, std::wstring_view oldTe
     for (std::size_t i = 0; i < lines_.size(); ++i) {
         auto& line = lines_[i];
         line.metrics.reset();
+        if (!line.diagram.empty()) {
+            line.pending = false;
+            line.height = surface_->images_.height(line.diagram, {}, layoutWidth_,
+                EditorImages::diagramKind(ui::colors().dark));
+            continue;
+        }
         if (line.graphic) {
             line.pending=false;
             line.height=24+line.graphic->height*line.graphic->scale(layoutWidth_);
@@ -428,7 +434,7 @@ long EditorView::hit(float x, float y) {
     if (y >= lines_.back().bottom) return lines_.back().end;
     const auto index = lineAt(y);
     const auto& line = lines_[index];
-    if (line.graphic) {
+    if (line.drawing()) {
         const auto& block=*blockOf(line);
         return block.rows[block.kind==MarkdownBlock::Kind::code ? 1 : 0].start;
     }
@@ -593,8 +599,11 @@ void EditorView::refreshImages() {
     auto first = lines_.size();
     for (auto i = anchor; i < lines_.size() && lines_[i].top < y + page(); ++i) {
         const auto* block = blockOf(lines_[i]);
-        if (!block || block->kind != MarkdownBlock::Kind::image) continue;
-        const auto height = surface_->images_.height(block->type, block->imageSize, layoutWidth_ - nestingInset(lines_[i]));
+        const auto& diagram = lines_[i].diagram;
+        if (diagram.empty() && (!block || block->kind != MarkdownBlock::Kind::image)) continue;
+        const auto height = diagram.empty()
+            ? surface_->images_.height(block->type, block->imageSize, layoutWidth_ - nestingInset(lines_[i]))
+            : surface_->images_.height(diagram, {}, layoutWidth_, EditorImages::diagramKind(ui::colors().dark));
         if (height == lines_[i].height) continue;
         lines_[i].height = height;
         first = std::min(first, i);
@@ -632,7 +641,7 @@ void EditorView::paint() {
             const auto& line = lines_[i];
             const auto y = line.top - viewTop + topInset;
             if (const auto* block = blockOf(line); block && block->kind == MarkdownBlock::Kind::code &&
-                !line.graphic && (i == firstVisible || line.row == 0)) {
+                !line.drawing() && (i == firstVisible || line.row == 0)) {
                 const auto first = i - line.row;
                 const auto top = lines_[first].top - viewTop + topInset;
                 const auto bottom = lines_[first + block->rows.size() - 1].bottom - viewTop + topInset;
@@ -1762,7 +1771,8 @@ LRESULT CALLBACK EditorSurface::windowProc(HWND window, UINT message, WPARAM wPa
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
     }
     if (message == EditorImages::ready) {
-        surface->images_.finish();
+        const bool failed = surface->images_.finish();
+        if (failed && surface->active_) surface->active_->needsLayout_ = true;
         if (surface->active_) {
             InvalidateRect(window, nullptr, FALSE);
         }

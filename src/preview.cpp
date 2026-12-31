@@ -771,6 +771,7 @@ void MarkdownPreview::updateSnapshot(std::shared_ptr<const std::wstring> text) {
         const auto name = source.substr(opener.start + opener.languageStart, opener.languageLength);
         const auto language = codeLanguage(name);
         block.codeLabel.text = name;
+        if (name.size() == 7 && !_wcsnicmp(name.data(), L"mermaid", 7)) block.codeLabel.text = L"mermaid";
         switch (language) {
             case CodeLanguage::csharp: block.codeLabel.text = L"C#"; break;
             case CodeLanguage::python: block.codeLabel.text = L"Python"; break;

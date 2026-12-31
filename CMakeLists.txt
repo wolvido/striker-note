@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StrikerNote VERSION 1.2.0 LANGUAGES CXX RC)
+project(StrikerNote VERSION 1.3.0 LANGUAGES CXX RC)
 
 include(FetchContent)
 if(POLICY CMP0135)
@@ -25,6 +25,17 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/lexer_catalog.h
   DEPENDS tools/lexer_catalog.py "${lexilla_dir}/include/SciLexer.h" ${scite_properties}
   VERBATIM)
 
+# Pinned native x64 helper. Only used for local, offline Mermaid rendering.
+FetchContent_Declare(mmdr
+  URL https://github.com/1jehuang/mermaid-rs-renderer/releases/download/v0.3.1/mmdr-x86_64-pc-windows-msvc.zip
+  URL_HASH SHA256=11df20c6a2b22c6dad95a8f0176c5530d4dc9de36ef289653ee9fea13027b14c)
+FetchContent_MakeAvailable(mmdr)
+function(bundle_mermaid target)
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${mmdr_SOURCE_DIR}/mmdr.exe"
+      "$<TARGET_FILE_DIR:${target}>/mmdr.exe" VERBATIM)
+endfunction()
+
 configure_file(src/version.h.in generated/version.h @ONLY)
 configure_file(src/striker.manifest.in generated/striker.manifest @ONLY)
 
@@ -37,8 +48,9 @@ target_include_directories(StrikerCore PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/g
 target_link_libraries(StrikerCore PRIVATE StrikerLexilla ole32)
 
 add_executable(StrikerNote WIN32 src/main.cpp src/explorer.cpp src/workspace.cpp src/navigation.cpp src/editor_view.cpp
-  src/editor_images.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/tabs.cpp src/dialog.cpp src/menu.cpp src/ui.cpp src/vault_search.cpp src/search_store.cpp
+  src/editor_images.cpp src/mermaid.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/tabs.cpp src/dialog.cpp src/menu.cpp src/ui.cpp src/vault_search.cpp src/search_store.cpp
   src/search_panel.cpp src/glass_panel.cpp src/updater.cpp src/vault_tree.cpp src/glass.cpp src/appearance.cpp src/sidebar_drag.cpp src/sidebar_view.cpp src/panel_list.cpp src/windows.rc)
+bundle_mermaid(StrikerNote)
 set_source_files_properties(src/windows.rc PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/striker.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/striker.ico")
 target_link_libraries(StrikerNote PRIVATE StrikerCore comctl32 ole32 shell32 uuid gdi32 advapi32 uxtheme imm32 windowscodecs d2d1 dwrite d3d11 shlwapi $<$<BOOL:${MSVC}>:windowsapp> msimg32 dwmapi winhttp bcrypt)
@@ -79,7 +91,8 @@ if(BUILD_TESTING)
     target_link_libraries(AppearanceTests PRIVATE windowscodecs msimg32 dwmapi windowsapp comctl32 ole32 uuid gdi32)
   endif()
   striker_test(EditorLayout tests/editor_layout_test.cpp)
-  target_sources(EditorLayoutTests PRIVATE src/glass.cpp src/editor_view.cpp src/editor_images.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/dialog.cpp src/menu.cpp src/ui.cpp)
+  bundle_mermaid(EditorLayoutTests)
+  target_sources(EditorLayoutTests PRIVATE src/glass.cpp src/editor_view.cpp src/editor_images.cpp src/mermaid.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/dialog.cpp src/menu.cpp src/ui.cpp)
   target_link_libraries(EditorLayoutTests PRIVATE msimg32 dwmapi comctl32 shell32 gdi32 imm32 windowscodecs d2d1 dwrite d3d11 shlwapi $<$<BOOL:${MSVC}>:windowsapp>)
   add_test(NAME Workspace COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/workspace_test.py" "$<TARGET_FILE:StrikerNote>")

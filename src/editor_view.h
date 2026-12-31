@@ -134,6 +134,8 @@ private:
         const EmbedRow* embedded = nullptr;
         std::shared_ptr<Graphic> graphic{};
         long foldEnd=-1;
+        std::wstring diagram{};
+        bool drawing() const { return graphic || !diagram.empty(); }
     };
     struct Cell {
         TextLayout layout;

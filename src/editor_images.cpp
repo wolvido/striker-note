@@ -32,6 +32,10 @@ void EditorImages::Image::decode(const fs::path& root, const fs::path& folder) {
     if (file.empty() || fs::file_size(file, ec) > 64 * 1024 * 1024 || ec) return;
     if (!_wcsicmp(file.extension().c_str(),L".pdf")) return pdf(file,page);
     if (!_wcsicmp(file.extension().c_str(),L".svg")) return svg(file);
+    raster(file);
+}
+
+void EditorImages::Image::raster(const fs::path& file) {
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
@@ -42,7 +46,8 @@ void EditorImages::Image::decode(const fs::path& root, const fs::path& folder) {
         FAILED(decoder->GetFrame(0, &frame))) return;
     UINT w{}, h{};
     if (FAILED(frame->GetSize(&w,&h)) || !w || !h || static_cast<UINT64>(w)*h > 80000000) return;
-    const auto factor = std::min({1., 1200. / w, 800. / h});
+    const auto factor = kind == Kind::file ? std::min({1., 1200. / w, 800. / h})
+                                          : std::min({1., 2400. / w, 2400. / h});
     w = std::max(1u, static_cast<UINT>(w*factor));
     h = std::max(1u, static_cast<UINT>(h*factor));
     ComPtr<IWICBitmapScaler> scaler;
@@ -67,8 +72,9 @@ void EditorImages::discardDevice() {
     for (auto& image : images_) image.bitmap.Reset();
 }
 
-void EditorImages::finish() {
-    if (!worker_.joinable()) return;
+bool EditorImages::finish() {
+    if (!worker_.joinable()) return false;
+    bool failed = false;
     worker_.join();
     if (pendingGeneration_ == generation_) {
         // Keep every visible entry, including missing images, to avoid
@@ -78,33 +84,49 @@ void EditorImages::finish() {
             if (victim == images_.end()) break;
             images_.erase(victim);
         }
+        failed = pending_.kind != Kind::file && !pending_.width;
         images_.push_back(std::move(pending_));
     }
     pending_ = {};
+    return failed;
 }
 
-ImageSize EditorImages::displayed(const std::wstring& name, ImageSize size, float width) const {
-    const auto it=std::ranges::find(images_,name,&Image::name);
+bool EditorImages::failedDiagram(const std::wstring& source, bool dark) const {
+    return std::ranges::any_of(images_, [&](const Image& image) {
+        return !image.width && image.matches(source, diagramKind(dark));
+    });
+}
+
+ImageSize EditorImages::displayed(const std::wstring& name, ImageSize size, float width, Kind kind) const {
+    const auto it=std::ranges::find_if(images_, [&](const Image& image) { return image.matches(name, kind); });
     if (it==images_.end() || !it->width) return {};
+    if (kind != Kind::file) {
+        const float w = std::min(width, float(it->width));
+        return {w, w * it->height / it->width};
+    }
     return size.fit(width,float(it->width),float(it->height));
 }
 
-float EditorImages::height(const std::wstring& name, ImageSize size, float width) const {
-    const auto fit=displayed(name,size,width);
+float EditorImages::height(const std::wstring& name, ImageSize size, float width, Kind kind) const {
+    const auto fit=displayed(name,size,width,kind);
     return fit.height ? 8+fit.height : 32;
 }
 
 void EditorImages::draw(HWND window, ID2D1RenderTarget& target, const fs::path& root,
         const fs::path& folder, const std::wstring& name, ImageSize size, D2D1_RECT_F area,
-        IDWriteTextFormat* font, ID2D1Brush* brush) {
-    auto it = std::ranges::find(images_, name, &Image::name);
-    if (it == images_.end() && !worker_.joinable() && !folder.empty()) {
+        IDWriteTextFormat* font, ID2D1Brush* brush, Kind kind) {
+    auto it = std::ranges::find_if(images_, [&](const Image& image) { return image.matches(name, kind); });
+    if (it == images_.end() && !worker_.joinable() && (kind != Kind::file || !folder.empty())) {
         pendingGeneration_ = generation_;
         pending_.name = name;
+        pending_.kind = kind;
         worker_ = std::jthread([this, root, folder, window] {
             const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             if (SUCCEEDED(hr)) {
-                try { pending_.decode(root, folder); } catch (const std::exception&) {}
+                try {
+                    if (pending_.kind == Kind::file) pending_.decode(root, folder);
+                    else pending_.diagram();
+                } catch (const std::exception&) {}
                 CoUninitialize();
             }
             PostMessageW(window, ready, 0, 0);
@@ -119,10 +141,13 @@ void EditorImages::draw(HWND window, ID2D1RenderTarget& target, const fs::path& 
         if (it->bitmap) {
             area.top += 4;
             area.bottom -= 4;
-            area.right = area.left + size.fit(area.right-area.left, float(it->width), float(it->height)).width;
+            const auto fit = displayed(name, size, area.right-area.left, kind);
+            if (kind != Kind::file) area.left += (area.right-area.left-fit.width) / 2;
+            area.right = area.left + fit.width;
             target.DrawBitmap(it->bitmap.Get(), area);
             return;
         }
     }
-    target.DrawText(name.data(), static_cast<UINT32>(name.size()), font, area, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    const std::wstring_view label = kind == Kind::file ? std::wstring_view(name) : L"Rendering diagram…";
+    target.DrawText(label.data(), static_cast<UINT32>(label.size()), font, area, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }

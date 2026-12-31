@@ -38,7 +38,16 @@ Striker Note is a native Windows Markdown editor for local vaults. Its Win32 edi
 - Live Preview displays numbered lists and clickable task boxes. Press **Enter** at the end of a list item to continue it, or on an empty item to exit.
 - A local image on its own line can use `![[media/photo.png]]` or `![photo](media/photo.png)`. Paths resolve from the note folder first, then the vault root. No remote images are downloaded. Windows decodes the first frame of supported PNG, JPEG, BMP, GIF and WebP files, up to 64 MiB and 80 megapixels.
 - Inline `$x^2 + \pi$` uses a compact text preview. Standalone `$$…$$` equations support stacked fractions, square roots, superscripts, subscripts and common symbols. The two delimiters can also sit on separate lines. Unsupported formulas fall back to the text preview.
-- Fenced `mermaid` blocks render simple acyclic `graph` and `flowchart` diagrams in TD, TB, BT, LR or RL directions. Use `A[Start] --> B{Ready?}` and `B -->|Yes| C(Done)` for labeled shapes and arrows. Cycles, subgraphs and other diagram families remain code. Native drawing is limited to 100 nodes and 8,192 characters per chart or 1,024 characters per equation. Click a drawing to edit its Markdown.
+- In Live Preview, put a Mermaid diagram in a fenced `mermaid` block and move the caret outside it. Click the diagram to edit its Markdown. Examples include flowcharts with cycles and subgraphs, sequence, class, state, ER and pie diagrams. The bundled [mermaid-rs-renderer 0.3.1](https://github.com/1jehuang/mermaid-rs-renderer/tree/v0.3.1) runs offline and can differ from Mermaid.js in syntax and layout. It receives the block through a pipe and writes a temporary PNG that Striker deletes after decoding. Unclosed blocks, blocks over 65,536 UTF-16 units and failed renders stay editable as code. Each render has a five-second timeout and a 384 MiB process limit. Display equations retain their 1,024-character limit.
+
+````markdown
+```mermaid
+sequenceDiagram
+    Alice->>Bob: Ready?
+    Bob-->>Alice: Yes!
+```
+````
+
 - Unordered lists, blockquotes, and tag-only lines render as bullets, inset quotes, and tag chips in Live Preview. Click them to edit their Markdown.
 - Put `___`, `***`, or `---` on a line to draw a divider in Live Preview. Leave a blank line before `---` when it follows a paragraph, because dashes directly below text may make a heading.
 - Set an image width with `![[photo.png|300]]` or specify both dimensions with `![alt|300x200](photo.png)`. The preview fits images within the available width and a maximum height of 520 pixels.
@@ -74,7 +83,7 @@ Choose **Explore tags** in the command palette, or enter `#` in search. Parent c
 
 ## Build
 
-On Windows, use CMake with a C++20 compiler, a Windows resource compiler, and Python 3 to generate lexer settings. The first configuration downloads a pinned SciTE source archive for its native Lexilla library and language settings. The installed editor highlights code offline. [Third-party license](licenses/Scintilla.txt)
+On Windows, use CMake with a C++20 compiler, a Windows resource compiler, and Python 3 to generate lexer settings. The first configuration downloads a pinned SciTE source archive for its native Lexilla library and language settings. CMake also downloads the pinned x64 Mermaid helper and copies it beside the editor. Keep both executables together. The installer includes the helper and its MSVC runtime. [Mermaid renderer license](licenses/mermaid-rs-renderer.txt). The installed editor highlights code offline. [Third-party license](licenses/Scintilla.txt)
 
 ```powershell
 cmake -S . -B build

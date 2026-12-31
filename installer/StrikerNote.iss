@@ -30,6 +30,9 @@ Compression=lzma2
 SolidCompression=yes
 
 [Files]
+Source: "{#AppRuntime}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ExtractFileDir(AppExe)}\mmdr.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\licenses\mermaid-rs-renderer.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "StrikerNote.exe"; Flags: ignoreversion
 Source: "..\src\striker.ico"; DestDir: "{app}"; DestName: "StrikerNote.ico"; Flags: ignoreversion
 Source: "..\licenses\Scintilla.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion

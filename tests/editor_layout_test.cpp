@@ -1,3 +1,4 @@
+#include "ui.h"
 #include "editor_view.h"
 #include "link_edit.h"
 #include <shellapi.h>
@@ -316,11 +317,27 @@ struct EditorLayoutTest {
         const std::wstring source=L"$$\rx = \\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}\r$$\r"
             L"~~~mermaid\rflowchart TD\rA[Start] --> B{Ready?}\rB -->|Yes| C(Done)\rB -->|No| D[Wait]\r~~~\rend";
         load(source);
-        check(view.lines_.size()==3 && view.lines_[0].graphic && view.lines_[1].graphic,"Graphic projection");
+        check(view.lines_.size()==3 && view.lines_[0].graphic && !view.lines_[1].diagram.empty(),"Graphic projection");
         auto& math=*view.lines_[0].graphic;
         check(math.strokes.size()==5 && math.height>45,"Fraction and root layout");
-        auto& chart=*view.lines_[1].graphic;
-        check(chart.frames.size()==5 && chart.strokes.size()==13 && chart.labels.size()==6,"Branch layout");
+        auto render = [&](const std::wstring& body, bool dark) {
+            EditorImages::Image image;
+            image.kind = EditorImages::diagramKind(dark);
+            image.name = body;
+            image.diagram();
+            check(image.width > 20 && image.height > 20 && image.pixels.size() == image.width * image.height * 4,
+                  "Mermaid PNG decoded");
+            return image;
+        };
+        const auto chart = view.lines_[1].diagram;
+        auto dark = render(chart, true);
+        auto light = render(chart, false);
+        check(light.pixels != dark.pixels, "Mermaid theme");
+        auto& images = surface.images_;
+        images.images_.push_back(std::move(dark));
+        images.images_.push_back(std::move(light));
+        view.refreshImages();
+        check(view.lines_[1].height > 32, "Mermaid measured height");
         auto pos=view.hit(45,view.lines_[1].top+12);
         view.restoreSelection({pos,pos});
         view.ensureLayout();
@@ -330,7 +347,42 @@ struct EditorLayoutTest {
         check(view.lines_.size()==10 && view.snapshot()==source,"Unchanged graphic source");
         view.setLivePreview(true);
         load(L"~~~mermaid\rgraph LR; A --> B --> A\r~~~\rend");
-        check(view.lines_.size()==4 && !view.lines_[0].graphic,"Cycle fallback");
+        check(view.lines_.size()==2 && !view.lines_[0].diagram.empty(),"Cycle projection");
+        // Exercise the actual pane, worker notification, reflow and GPU upload.
+        MoveWindow(surface.window_, 0, 0, 640, 500, FALSE);
+        auto paintDiagram = [&] {
+            view.paint();
+            check(images.worker_.joinable(), "Visible diagram queued");
+            MSG ready{};
+            const auto deadline = GetTickCount64()+8000;
+            while (!PeekMessageW(&ready, surface.window_, EditorImages::ready, EditorImages::ready, PM_REMOVE)) {
+                check(GetTickCount64()<deadline, "Mermaid worker notification");
+                Sleep(5);
+            }
+            DispatchMessageW(&ready);
+            view.paint();
+            check(!images.worker_.joinable(), "Diagram cached");
+        };
+        paintDiagram();
+        check(images.images_.back().bitmap && view.lines_[0].height>32, "Cycle drawn");
+        for (auto body : {L"sequenceDiagram\rAlice->>Bob: Hello\rBob-->>Alice: Hi",
+                          L"flowchart LR\rsubgraph Group\rA --> B\rend\rB --> C",
+                          L"classDiagram\rAnimal <|-- Dog",
+                          L"stateDiagram-v2\r[*] --> Ready\rReady --> [*]",
+                          L"erDiagram\rCUSTOMER ||--o{ ORDER : places",
+                          L"pie title Tasks\r\"Open\" : 4\r\"Done\" : 6"}) {
+            load(std::wstring(L"~~~Mermaid\r") + body + L"\r~~~\rend");
+            check(view.lines_.size()==2 && view.lines_[0].diagram==std::wstring(body)+L"\r",
+                  "Mermaid source extraction");
+            render(view.lines_[0].diagram, false);
+        }
+        const std::wstring invalid=L"~~~mermaid\runknown chart\r~~~\rend";
+        load(invalid);
+        paintDiagram();
+        check(view.lines_.size()==4 && !view.lines_[0].drawing() && view.snapshot()==invalid,
+              "Invalid diagram retains source");
+        load(L"~~~mermaid\rgraph TD\rA --> B");
+        check(!view.lines_[0].drawing(),"Unclosed diagram remains code");
         load(L"$$\r\\frac{x}\r$$\rend");
         check(!view.lines_[0].graphic,"Incomplete equation fallback");
         load(L"$$ \\frac{1}{2} $$\rend");
@@ -604,8 +656,8 @@ int main(int argc, char** argv) try {
     EditorLayoutTest{}.navigationFeatures();
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     EditorLayoutTest{}.media();
-    CoUninitialize();
     EditorLayoutTest{}.graphics();
+    CoUninitialize();
     EditorLayoutTest{}.noteEmbeds();
     EditorLayoutTest{}.blockEdits();
     EditorLayoutTest{}.run(true);

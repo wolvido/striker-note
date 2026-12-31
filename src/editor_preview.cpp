@@ -103,7 +103,7 @@ std::vector<EditorView::Cell> EditorView::layoutContent(Line& line, float availa
             layoutCell(*line.formatted, 0, available, line.heading, ColumnAlignment::left, true) :
             Cell{makeLayout(line), nullptr, 0, available}};
     }
-    if (line.graphic) return {};
+    if (line.drawing()) return {};
     if (block->kind == Kind::rule || block->kind == Kind::image) return {};
     if (block->kind==Kind::embed) {
         if (const auto* body=line.embedded)
@@ -247,24 +247,30 @@ void EditorView::rebuildPreview(const std::vector<Line>& previous, std::wstring_
                     ++row;
                 }
             };
-            const bool math=block.kind==Kind::equation;
-            const bool chart=block.kind==Kind::code && block.closingFence && block.codeLabel.text==L"mermaid";
+            const bool hidden = !revealed_.contains(nextBlock);
+            const auto raw = std::wstring_view(text_).substr(block.start, block.lastText - block.start);
             std::shared_ptr<Graphic> graphic;
-            if ((math || chart) && !revealed_.contains(nextBlock)) {
-                const auto raw=std::wstring_view(text_).substr(block.start,block.lastText-block.start);
-                if (auto it=cache.find(raw);it!=cache.end()) graphic=it->second;
+            std::wstring diagram;
+            if (hidden && block.kind == Kind::equation) {
+                if (auto it = cache.find(raw); it != cache.end()) graphic = it->second;
                 else {
-                    const auto first=math ? block.rows.front().start : block.rows[1].start;
-                    auto end=math ? sourceEnd(block.rows.back().start) : block.rows.back().start;
-                    if (math && first<sourceEnd(block.start)) end=block.start+static_cast<long>(raw.rfind(L"$$"));
-                    graphic=makeGraphic(*surface_->write_.Get(),*surface_->format_.Get(),
-                        std::wstring_view(text_).substr(first,end-first),math);
-                    if (graphic) cache.emplace(raw,graphic);
+                    const auto first = block.rows.front().start;
+                    auto end = sourceEnd(block.rows.back().start);
+                    if (first < sourceEnd(block.start)) end = block.start + static_cast<long>(raw.rfind(L"$$"));
+                    graphic = makeFormula(*surface_->write_.Get(), *surface_->format_.Get(),
+                        std::wstring_view(text_).substr(first, end - first));
+                    if (graphic) cache.emplace(raw, graphic);
                 }
+            } else if (hidden && block.kind == Kind::code && block.closingFence &&
+                       block.codeLabel.text == L"mermaid" && block.rows.size() > 2 && raw.size() <= 65536) {
+                const auto first = block.rows[1].start;
+                diagram = text_.substr(first, block.rows.back().start - first);
+                if (surface_->images_.failedDiagram(diagram, ui::colors().dark)) diagram.clear();
             }
-            if (graphic) {
+            if (graphic || !diagram.empty()) {
                 lines_.push_back({block.start,block.lastText,0,0,nextBlock,0,0,{}});
                 lines_.back().graphic=std::move(graphic);
+                lines_.back().diagram=std::move(diagram);
             } else project(project, block);
             if (block.lastText == length) break;
             start = block.end;
@@ -375,6 +381,13 @@ void EditorView::drawDecoration(const Line& line, const std::vector<Cell>& cells
         } else if (parent->kind == Kind::quote) {
             fill(x, y, x+2, y+height, theme.accent);
         }
+    }
+    if (!line.diagram.empty()) {
+        surface_->brush_->SetColor(color(theme.secondary));
+        surface_->images_.draw(window_, *surface_->target_.Get(), {}, {}, line.diagram, {},
+            D2D1::RectF(origin,y,right,y+height), surface_->format_.Get(), surface_->brush_.Get(),
+            EditorImages::diagramKind(theme.dark));
+        return;
     }
     if (line.graphic) {
         line.graphic->draw(*surface_->target_.Get(),*surface_->brush_.Get(),origin,y,right-origin);
@@ -636,7 +649,7 @@ bool EditorView::copyCodeAt(float x, float y) {
         y < 0 || y >= lines_.back().bottom) return false;
     const auto& line = lines_[lineAt(y)];
     const auto* block = blockOf(line);
-    if (line.graphic || !block || block->kind != Kind::code || line.row != 0 || !compactFenceHeight(line)) return false;
+    if (line.drawing() || !block || block->kind != Kind::code || line.row != 0 || !compactFenceHeight(line)) return false;
     std::wstring code;
     const auto end = block->rows.size() - (block->closingFence ? 1 : 0);
     for (std::size_t row = 1; row < end; ++row) {

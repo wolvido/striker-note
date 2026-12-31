@@ -138,155 +138,14 @@ struct Builder {
         out.g.height=out.down;
         return std::move(out.g);
     }
-    Graphic chart();
 };
-
-
-Graphic Builder::chart() {
-    struct Node {
-        View id,title;
-        wchar_t shape=0;
-        int incoming=0,rank=0;
-        float x=0,y=0;
-        Box caption{};
-    };
-    struct Edge { size_t from,to; View title; };
-    std::vector<Node> nodes;
-    std::vector<Edge> edges;
-    auto until=[&](wchar_t end) {
-        auto n=src.find(end);
-        if(!n || n==src.npos) throw Unsupported{};
-        auto title=src.substr(0,n);
-        if(title.find_first_of(L"\r\n")!=View::npos) throw Unsupported{};
-        src.remove_prefix(n+1);
-        if(title.size()>1 && title.front()==L'"' && title.back()==L'"')
-            title=title.substr(1,title.size()-2);
-        return title;
-    };
-    auto node=[&]() {
-        spaces();
-        size_t n=0;
-        while(n<src.size() && (iswalnum(src[n]) || src[n]==L'_')) ++n;
-        if(!n) throw Unsupported{};
-        auto id=src.substr(0,n);
-        if(id==L"subgraph" || id==L"end" || id==L"style" || id==L"class" ||
-           id==L"classDef" || id==L"click" || id==L"linkStyle") throw Unsupported{};
-        src.remove_prefix(n);
-        size_t i=0;
-        while(i<nodes.size() && nodes[i].id!=id) ++i;
-        if(i>=100) throw Unsupported{};
-        if(i==nodes.size()) nodes.push_back({id,id});
-        if(!src.empty() && View(L"[({").find(src.front())!=View::npos) {
-            auto shape=src.front();
-            src.remove_prefix(1);
-            nodes[i].shape=shape;
-            nodes[i].title=until(shape==L'['?L']':shape==L'('?L')':L'}');
-        }
-        return i;
-    };
-    spaces();
-    if(!take(L"graph") && !take(L"flowchart")) throw Unsupported{};
-    spaces();
-    auto direction=src.substr(0,2);
-    bool horizontal=direction==L"LR" || direction==L"RL";
-    if(!horizontal && direction!=L"TD" && direction!=L"TB" && direction!=L"BT") throw Unsupported{};
-    src.remove_prefix(2);
-    auto separator=[&]() {
-        while(take(L" ") || take(L"\t")) {}
-        if(!src.empty() && src.find_first_of(L"\r\n;")!=0 && !src.starts_with(L"%%"))
-            throw Unsupported{};
-    };
-    separator();
-    for(;;) {
-        spaces();
-        if(src.empty()) break;
-        if(take(L";")) continue;
-        if(take(L"%%")) {
-            auto end=src.find_first_of(L"\r\n");
-            if(end==View::npos) break;
-            src.remove_prefix(end);
-            continue;
-        }
-        auto from=node();
-        while(take(L" ") || take(L"\t")) {}
-        while(take(L"-->")) {
-            spaces();
-            View title;
-            if(take(L"|")) title=until(L'|');
-            if(src.empty() || src.front()==L'\r' || src.front()==L'\n') throw Unsupported{};
-            auto to=node();
-            edges.push_back({from,to,title});
-            ++nodes[to].incoming;
-            from=to;
-            while(take(L" ") || take(L"\t")) {}
-        }
-        separator();
-    }
-    if(nodes.empty()) throw Unsupported{};
-    // Assign layers by longest path. A cycle has no topological layout.
-    std::vector<size_t> ready;
-    float w=68,h=42;
-    for(size_t i=0;i<nodes.size();++i) {
-        auto& n=nodes[i];
-        if(!n.incoming) ready.push_back(i);
-        n.caption=label(n.title,16,false);
-        w=std::max(w,n.caption.w*(n.shape==L'{'?2:1)+32);
-        if(n.shape==L'{') h=66;
-    }
-    for(size_t i=0;i<ready.size();++i)
-        for(auto& edge:edges) if(edge.from==ready[i]) {
-            auto& next=nodes[edge.to];
-            next.rank=std::max(next.rank,nodes[edge.from].rank+1);
-            if(!--next.incoming) ready.push_back(edge.to);
-        }
-    if(ready.size()!=nodes.size()) throw Unsupported{};
-    std::vector<int> counts(nodes.size()),used(nodes.size());
-    int ranks=0,lanes=0;
-    for(auto& n:nodes) {
-        ranks=std::max(ranks,n.rank+1);
-        lanes=std::max(lanes,++counts[n.rank]);
-    }
-    Box out;
-    auto& g=out.g;
-    const float dx=w+(horizontal?98:34),dy=h+(horizontal?28:62);
-    g.width=(horizontal?ranks:lanes)*dx-dx+w+4;
-    g.height=(horizontal?lanes:ranks)*dy-dy+h+4;
-    for(auto& n:nodes) {
-        float lane=used[n.rank]+++(lanes-counts[n.rank])*.5f;
-        float rank=static_cast<float>((direction==L"RL" || direction==L"BT")?ranks-1-n.rank:n.rank);
-        n.x=2+w/2+(horizontal?rank:lane)*dx;
-        n.y=2+h/2+(horizontal?lane:rank)*dy;
-        out.place(std::move(n.caption),n.x-n.caption.w/2,n.y);
-        if(n.shape==L'{') {
-            for(float a:{-1.f,1.f}) for(float b:{-1.f,1.f})
-                g.strokes.push_back({n.x+a*w/2,n.y,n.x,n.y+b*h/2});
-        } else g.frames.push_back({n.x-w/2,n.y-h/2,w,h,n.shape==L'('?h/2:5});
-    }
-    for(auto& e:edges) {
-        auto& a=nodes[e.from]; auto& b=nodes[e.to];
-        float sx=horizontal?(b.x>a.x?1.f:-1.f):0.f;
-        float sy=horizontal?0.f:(b.y>a.y?1.f:-1.f);
-        float x=a.x+sx*w/2,y=a.y+sy*h/2,u=b.x-sx*w/2,v=b.y-sy*h/2;
-        float len=std::hypot(u-x,v-y),vx=(u-x)/len,vy=(v-y)/len;
-        g.strokes.push_back({x,y,u,v});
-        for(float sign:{-1.f,1.f})
-            g.strokes.push_back({u,v,u-8*vx+sign*4*vy,v-8*vy-sign*4*vx});
-        if(!e.title.empty()) {
-            auto caption=label(e.title,14,false);
-            float mid=(x+u)/2,cy=(y+v)/2;
-            g.frames.push_back({mid-caption.w/2-4,cy-10,caption.w+8,20,-1});
-            out.place(std::move(caption),mid-caption.w/2,cy);
-        }
-    }
-    return std::move(g);
-}
 }
 
-std::shared_ptr<Graphic> makeGraphic(IDWriteFactory& factory,IDWriteTextFormat& format,View source,bool math) {
-    if(source.size()>(math?1024:8192)) return {};
+std::shared_ptr<Graphic> makeFormula(IDWriteFactory& factory,IDWriteTextFormat& format,View source) {
+    if(source.size()>1024) return {};
     try {
         Builder parser{factory,format,source};
-        return std::make_shared<Graphic>(math?parser.formula():parser.chart());
+        return std::make_shared<Graphic>(parser.formula());
     } catch(const Unsupported&) { return {}; }
 }
 
@@ -300,16 +159,8 @@ void Graphic::draw(ID2D1RenderTarget& target,ID2D1SolidColorBrush& brush,float x
     auto tint=[&](COLORREF c) {
         brush.SetColor(D2D1::ColorF(GetRValue(c)/255.f,GetGValue(c)/255.f,GetBValue(c)/255.f));
     };
-    tint(frames.empty()?theme.text:theme.accent);
-    for(auto s:strokes) target.DrawLine({s.x,s.y},{s.u,s.v},&brush,1.5f);
-    for(auto f:frames) {
-        auto rect=D2D1::RectF(f.x,f.y,f.x+f.w,f.y+f.h);
-        if(f.radius<0) { tint(theme.paper); target.FillRectangle(rect,&brush); continue; }
-        auto box=D2D1::RoundedRect(rect,f.radius,f.radius);
-        tint(theme.sidebar); target.FillRoundedRectangle(box,&brush);
-        tint(theme.accent); target.DrawRoundedRectangle(box,&brush,1.5f);
-    }
     tint(theme.text);
+    for(auto s:strokes) target.DrawLine({s.x,s.y},{s.u,s.v},&brush,1.5f);
     for(auto& item:labels) target.DrawTextLayout({item.x,item.y},item.layout.Get(),&brush);
     target.SetTransform(old);
 }
