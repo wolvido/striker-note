@@ -28,8 +28,13 @@ struct Parser {
         auto n=input.find(quoted ? u"\"" : close);
         if (!n || n==Text::npos || n>1024) return false;
         auto value=input.substr(0,n);
-        if (value.find_first_of(u"\r\n<>&\x60\"")!=Text::npos ||
+        if (value.find_first_of(u"\r\n<>\x60\"")!=Text::npos ||
             (!quoted && value.find_first_of(u"[]{}|")!=Text::npos)) return false;
+        // Preserve literal ampersands. Encoded entities need the full parser.
+        for (auto i=value.find(u'&');i!=Text::npos;i=value.find(u'&',i+1)) {
+            auto end=value.find_first_of(u"; \t&",i+1);
+            if (end!=Text::npos && value[end]==u';') return false;
+        }
         out=value.substr(0,value.find_last_not_of(u" \t")+1);
         input.remove_prefix(n+quoted);
         return !out.empty() && take(close);
@@ -88,8 +93,9 @@ struct Parser {
             while (!separator() && !input.empty()) {
                 Edge e;
                 e.from=a;
-                e.arrow=take(u"-->");
-                if (e.arrow || take(u"---")) {
+                e.dotted=take(u"-.-");
+                e.arrow=e.dotted?take(u">"):take(u"-->");
+                if (e.dotted || e.arrow || take(u"---")) {
                     if (take(u"|") && !label(e.label,u"|")) return false;
                 } else if (take(u"--")) {
                     e.arrow=true;

@@ -13,7 +13,8 @@ class FlowDrawing {
     };
     striker::flow::Chart chart;
     std::vector<Text> labels;
-    Microsoft::WRL::ComPtr<ID2D1PathGeometry> lines, arrows, diamonds;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> lines, dottedLines, arrows, diamonds;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> dots;
     bool prepare(ID2D1Factory& factory);
 public:
     static std::shared_ptr<FlowDrawing> create(std::wstring_view source);

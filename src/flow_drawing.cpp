@@ -12,6 +12,7 @@ std::shared_ptr<FlowDrawing> FlowDrawing::create(std::wstring_view source) {
     auto scene=std::make_shared<FlowDrawing>();
     ComPtr<IDWriteFactory> factory;
     ComPtr<IDWriteTextFormat> formats[2];
+    constexpr float wrapWidth=200.f;
     auto measure=[&](std::u16string_view str,bool edge)->Point {
         if (!factory && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
                 reinterpret_cast<IUnknown**>(factory.GetAddressOf())))) return {};
@@ -21,9 +22,11 @@ std::shared_ptr<FlowDrawing> FlowDrawing::create(std::wstring_view source) {
         std::wstring text(str.begin(),str.end());
         auto& label=scene->labels.emplace_back();
         DWRITE_TEXT_METRICS metrics{};
-        if (FAILED(factory->CreateTextLayout(text.data(),UINT32(text.size()),format.Get(),32768,256,&label.layout)) ||
-            FAILED(label.layout->GetMetrics(&metrics)) || metrics.lineCount!=1) return {};
-        return label.size={metrics.width,metrics.height};
+        if (FAILED(factory->CreateTextLayout(text.data(),UINT32(text.size()),format.Get(),wrapWidth,32768,&label.layout)) ||
+            FAILED(label.layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)) ||
+            FAILED(label.layout->GetMetrics(&metrics)) || metrics.height>2048) return {};
+        label.size={metrics.layoutWidth,metrics.height};
+        return {metrics.width,metrics.height};
     };
     auto result=layout(std::u16string(source.begin(),source.end()),measure);
     if (!result) return {};
@@ -39,11 +42,17 @@ D2D1_RECT_F rect(Point p,Point s) {
 }
 
 bool FlowDrawing::prepare(ID2D1Factory& factory) {
-    ComPtr<ID2D1GeometrySink> line,arrow,diamond;
-    if (FAILED(factory.CreatePathGeometry(&lines)) || FAILED(lines->Open(&line)) ||
+    ComPtr<ID2D1GeometrySink> solid,dotted,arrow,diamond;
+    auto style=D2D1::StrokeStyleProperties();
+    style.dashStyle=D2D1_DASH_STYLE_DASH;
+    style.dashCap=D2D1_CAP_STYLE_ROUND;
+    if (FAILED(factory.CreatePathGeometry(&lines)) || FAILED(lines->Open(&solid)) ||
+        FAILED(factory.CreatePathGeometry(&dottedLines)) || FAILED(dottedLines->Open(&dotted)) ||
+        FAILED(factory.CreateStrokeStyle(style,nullptr,0,&dots)) ||
         FAILED(factory.CreatePathGeometry(&arrows)) || FAILED(arrows->Open(&arrow)) ||
         FAILED(factory.CreatePathGeometry(&diamonds)) || FAILED(diamonds->Open(&diamond))) return false;
     for (auto& e:chart.edges) {
+        auto& line=e.dotted?dotted:solid;
         line->BeginFigure(point(e.start),D2D1_FIGURE_BEGIN_HOLLOW);
         for (auto& c:e.path) line->AddBezier(D2D1::BezierSegment(point(c.first),point(c.second),point(c.end)));
         line->EndFigure(D2D1_FIGURE_END_OPEN);
@@ -65,7 +74,7 @@ bool FlowDrawing::prepare(ID2D1Factory& factory) {
         diamond->AddLine(point({x-w/2,y}));
         diamond->EndFigure(D2D1_FIGURE_END_CLOSED);
     }
-    return SUCCEEDED(line->Close()) && SUCCEEDED(arrow->Close()) && SUCCEEDED(diamond->Close());
+    return SUCCEEDED(solid->Close()) && SUCCEEDED(dotted->Close()) && SUCCEEDED(arrow->Close()) && SUCCEEDED(diamond->Close());
 }
 
 void FlowDrawing::draw(ID2D1RenderTarget& target,D2D1_RECT_F area) {
@@ -85,6 +94,7 @@ void FlowDrawing::draw(ID2D1RenderTarget& target,D2D1_RECT_F area) {
     target.SetTransform(D2D1::Matrix3x2F::Scale(scale,scale)*D2D1::Matrix3x2F::Translation(area.left,area.top)*old);
     const auto& theme=ui::colors();
     target.DrawGeometry(lines.Get(),ink(theme.secondary),1.5f);
+    target.DrawGeometry(dottedLines.Get(),ink(theme.secondary),1.5f,dots.Get());
     target.FillGeometry(arrows.Get(),ink(theme.secondary));
     target.FillGeometry(diamonds.Get(),ink(theme.sidebar));
     target.DrawGeometry(diamonds.Get(),ink(theme.accent),1.4f);

@@ -25,7 +25,12 @@ int main() {
         check(c->edges[0].start.x!=c->edges[1].tip.x || c->edges[0].start.y!=c->edges[1].tip.y,"Distinct ports");
     }
     check(layout(u"graph LR; A((a)) -- go --> B([b]) --- C(\"c\")",measure).has_value(),"Shapes and inline label");
+    auto mixed=layout(u"flowchart TD\nA --> B[\"Research & Development\"]\nB -.->|later| C\nB -.- D",measure);
+    check(mixed && mixed->nodes[1].label==u"Research & Development" && mixed->edges.size()==3 &&
+          !mixed->edges[0].dotted && mixed->edges[1].dotted && mixed->edges[1].arrow &&
+          mixed->edges[1].label==u"later" && mixed->edges[2].dotted && !mixed->edges[2].arrow,
+          "Mixed solid and dotted links preserve labels and arrowheads");
     for (auto bad:{u"graph TD; A -->",u"graph TD; A --> A",u"graph TD; subgraph X; A; end",
-                   u"sequenceDiagram\nAlice->>Bob: Hello",u"graph TD; A --> B:::red"})
+                   u"sequenceDiagram\nAlice->>Bob: Hello",u"graph TD; A --> B:::red",u"graph TD; A[&amp;]"})
         check(!layout(bad,measure),"Unsupported syntax falls back");
 }

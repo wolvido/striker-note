@@ -17,7 +17,7 @@ struct Curve { Point first, second, end; };
 struct Edge {
     int from{}, to{};
     std::u16string label;
-    bool arrow{true};
+    bool arrow{true}, dotted{};
     Point labelCenter, labelSize, start, tip;
     std::vector<Curve> path;
 };

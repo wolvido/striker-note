@@ -333,6 +333,12 @@ struct EditorLayoutTest {
         auto dark = render(chart, true);
         auto light = render(chart, false);
         check(light.flow && dark.flow, "Native chart for either theme");
+        auto branches=render(L"flowchart TD\rA --> B --> C --> E --> F --> G\rA --> D --> G\r"
+                             L"H --> F\rD -.-> W\rG -.-> L[\"Long branch for research & development planning\"]",true);
+        check(branches.flow && branches.pixels.empty(),"Mixed branches stay native");
+        auto wrapped=render(L"flowchart TD\rA[\"Long branch for research & development planning\"]",false);
+        auto shortNode=render(L"flowchart TD\rA[Short]",false);
+        check(wrapped.flow && wrapped.width<=248 && wrapped.height>shortNode.height,"Wrap long native labels");
         const std::wstring sequence=L"sequenceDiagram\rAlice->>Bob: Hello";
         check(render(sequence,true).pixels != render(sequence,false).pixels, "Fallback theme");
         auto& images = surface.images_;
