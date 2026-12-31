@@ -1,4 +1,5 @@
 #include "editor_images.h"
+#include "flow_drawing.h"
 #include "vault_paths.h"
 #include <wincodec.h>
 #include <algorithm>
@@ -134,17 +135,18 @@ void EditorImages::draw(HWND window, ID2D1RenderTarget& target, const fs::path& 
     }
     if (it != images_.end()) it->visible = true;
     if (it != images_.end() && it->width) {
-        if (!it->bitmap)
+        if (!it->flow && !it->bitmap)
             target.CreateBitmap(D2D1::SizeU(it->width,it->height), it->pixels.data(), it->width*4,
                 D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                 D2D1_ALPHA_MODE_PREMULTIPLIED)), it->bitmap.GetAddressOf());
-        if (it->bitmap) {
+        if (it->flow || it->bitmap) {
             area.top += 4;
             area.bottom -= 4;
             const auto fit = displayed(name, size, area.right-area.left, kind);
             if (kind != Kind::file) area.left += (area.right-area.left-fit.width) / 2;
             area.right = area.left + fit.width;
-            target.DrawBitmap(it->bitmap.Get(), area);
+            if (it->flow) it->flow->draw(target, area);
+            else target.DrawBitmap(it->bitmap.Get(), area);
             return;
         }
     }

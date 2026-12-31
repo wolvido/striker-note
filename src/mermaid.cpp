@@ -1,4 +1,5 @@
 #include "editor_images.h"
+#include "flow_drawing.h"
 #include <algorithm>
 #include <array>
 #include <memory>
@@ -96,6 +97,12 @@ bool render(std::wstring_view source, bool dark, const wchar_t* output) {
 }
 
 void EditorImages::Image::diagram() {
+    flow = FlowDrawing::create(name);
+    if (flow) {
+        width = flow->width();
+        height = flow->height();
+        return;
+    }
     wchar_t folder[MAX_PATH];
     const auto size = GetTempPathW(MAX_PATH, folder);
     TempPng png;

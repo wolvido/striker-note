@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StrikerNote VERSION 1.3.0 LANGUAGES CXX RC)
+project(StrikerNote VERSION 1.3.1 LANGUAGES CXX RC)
 
 include(FetchContent)
 if(POLICY CMP0135)
@@ -39,7 +39,7 @@ endfunction()
 configure_file(src/version.h.in generated/version.h @ONLY)
 configure_file(src/striker.manifest.in generated/striker.manifest @ONLY)
 
-add_library(StrikerCore STATIC src/text_buffer.cpp src/preview.cpp src/blocks.cpp src/table_edit.cpp src/note_io.cpp src/document_session.cpp src/vault_paths.cpp
+add_library(StrikerCore STATIC core/flowchart.cpp src/text_buffer.cpp src/preview.cpp src/blocks.cpp src/table_edit.cpp src/note_io.cpp src/document_session.cpp src/vault_paths.cpp
   src/sidebar_layout.cpp src/vault_catalog.cpp src/vault_links.cpp src/link_edit.cpp src/metadata.cpp src/embeds.cpp src/code_syntax.cpp src/lexilla_syntax.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/generated/lexer_catalog.h")
 target_compile_features(StrikerCore PUBLIC cxx_std_20)
@@ -48,7 +48,7 @@ target_include_directories(StrikerCore PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/g
 target_link_libraries(StrikerCore PRIVATE StrikerLexilla ole32)
 
 add_executable(StrikerNote WIN32 src/main.cpp src/explorer.cpp src/workspace.cpp src/navigation.cpp src/editor_view.cpp
-  src/editor_images.cpp src/mermaid.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/tabs.cpp src/dialog.cpp src/menu.cpp src/ui.cpp src/vault_search.cpp src/search_store.cpp
+  src/editor_images.cpp src/mermaid.cpp src/flow_drawing.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/tabs.cpp src/dialog.cpp src/menu.cpp src/ui.cpp src/vault_search.cpp src/search_store.cpp
   src/search_panel.cpp src/glass_panel.cpp src/updater.cpp src/vault_tree.cpp src/glass.cpp src/appearance.cpp src/sidebar_drag.cpp src/sidebar_view.cpp src/panel_list.cpp src/windows.rc)
 bundle_mermaid(StrikerNote)
 set_source_files_properties(src/windows.rc PROPERTIES
@@ -79,6 +79,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ${name} COMMAND ${name}Tests)
   endfunction()
+  striker_test(Flowchart tests/flowchart_test.cpp)
   striker_test(SidebarLayout tests/sidebar_layout_test.cpp)
   striker_test(TextBuffer tests/text_buffer_test.cpp)
   striker_test(Preview tests/preview_test.cpp)
@@ -92,7 +93,7 @@ if(BUILD_TESTING)
   endif()
   striker_test(EditorLayout tests/editor_layout_test.cpp)
   bundle_mermaid(EditorLayoutTests)
-  target_sources(EditorLayoutTests PRIVATE src/glass.cpp src/editor_view.cpp src/editor_images.cpp src/mermaid.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/dialog.cpp src/menu.cpp src/ui.cpp)
+  target_sources(EditorLayoutTests PRIVATE src/glass.cpp src/editor_view.cpp src/editor_images.cpp src/mermaid.cpp src/flow_drawing.cpp src/attachments.cpp src/vector_images.cpp src/graphic.cpp src/editor_preview.cpp src/dialog.cpp src/menu.cpp src/ui.cpp)
   target_link_libraries(EditorLayoutTests PRIVATE msimg32 dwmapi comctl32 shell32 gdi32 imm32 windowscodecs d2d1 dwrite d3d11 shlwapi $<$<BOOL:${MSVC}>:windowsapp>)
   add_test(NAME Workspace COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/workspace_test.py" "$<TARGET_FILE:StrikerNote>")

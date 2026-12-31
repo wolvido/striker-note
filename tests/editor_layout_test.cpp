@@ -325,14 +325,16 @@ struct EditorLayoutTest {
             image.kind = EditorImages::diagramKind(dark);
             image.name = body;
             image.diagram();
-            check(image.width > 20 && image.height > 20 && image.pixels.size() == image.width * image.height * 4,
-                  "Mermaid PNG decoded");
+            check(image.width > 20 && image.height > 20 && (image.flow || image.pixels.size() == image.width * image.height * 4),
+                  "Mermaid scene loaded");
             return image;
         };
         const auto chart = view.lines_[1].diagram;
         auto dark = render(chart, true);
         auto light = render(chart, false);
-        check(light.pixels != dark.pixels, "Mermaid theme");
+        check(light.flow && dark.flow, "Native chart for either theme");
+        const std::wstring sequence=L"sequenceDiagram\rAlice->>Bob: Hello";
+        check(render(sequence,true).pixels != render(sequence,false).pixels, "Fallback theme");
         auto& images = surface.images_;
         images.images_.push_back(std::move(dark));
         images.images_.push_back(std::move(light));
@@ -364,7 +366,7 @@ struct EditorLayoutTest {
             check(!images.worker_.joinable(), "Diagram cached");
         };
         paintDiagram();
-        check(images.images_.back().bitmap && view.lines_[0].height>32, "Cycle drawn");
+        check(images.images_.back().flow && view.lines_[0].height>32, "Cycle drawn");
         for (auto body : {L"sequenceDiagram\rAlice->>Bob: Hello\rBob-->>Alice: Hi",
                           L"flowchart LR\rsubgraph Group\rA --> B\rend\rB --> C",
                           L"classDiagram\rAnimal <|-- Dog",

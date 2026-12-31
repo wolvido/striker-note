@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <memory>
+class FlowDrawing;
 #include <vector>
 #include "blocks.h"
 
@@ -35,6 +37,7 @@ private:
         bool matches(const std::wstring& key, Kind type) const { return kind == type && name == key; }
         void raster(const std::filesystem::path& file);
         void diagram();
+        std::shared_ptr<FlowDrawing> flow;
         UINT width{}, height{};
         bool visible = false;
         std::vector<BYTE> pixels;
